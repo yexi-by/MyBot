@@ -26,6 +26,7 @@ from .contracts import (
     ToolResult,
     remember_generated,
 )
+from .engine import ExecutedCalls, ExecutionHooks, LoopGuard, execute_tool_calls
 from .napcat.arguments import ReadMedia
 from .napcat.media import MediaBatch
 from .prompts import SILENT_RESPONSE, compose_prompt
@@ -34,6 +35,7 @@ from .providers import (
     ContextLimitError,
     MediaInput,
     ModelSession,
+    ProviderCoordinator,
     ProviderError,
     ToolCall,
 )
@@ -70,6 +72,7 @@ class ConversationSession:
     generated_media: OrderedDict[str, GeneratedMedia] = field(default_factory=OrderedDict)
     knowledge: list[tuple[str, str]] = field(default_factory=list)
     skills_catalog: list[tuple[str, str]] = field(default_factory=list)
+    deferred_mcp_catalog: list[tuple[str, int]] = field(default_factory=list)
     updated_at: float = 0
     outcome: str = ""
     retained_bytes: int = 0
@@ -113,11 +116,14 @@ class SubagentHost(Protocol):
     def list_for_scope(
         self, scope_key: str, *, include_finished: bool = True
     ) -> list[JsonValue]: ...
+    def list_workflows_for_scope(
+        self, scope_key: str, *, include_finished: bool = True
+    ) -> list[JsonValue]: ...
+    def blackboard_for_scope(self, scope_key: str) -> JsonObject | None: ...
     async def clear_scope(self, scope_key: str) -> None: ...
 
 
 SessionFactory = Callable[..., ModelSession]
-type ExecutedCalls = dict[str, tuple[str, JsonObject, ToolResult]]
 
 
 class AgentRuntime:
@@ -128,11 +134,13 @@ class AgentRuntime:
         hub: Hub,
         *,
         session_factory: SessionFactory = ModelSession,
+        provider_coordinator: ProviderCoordinator | None = None,
     ) -> None:
         self.store = store
         self.registry = registry
         self.hub = hub
         self.session_factory = session_factory
+        self.provider_coordinator = provider_coordinator or ProviderCoordinator()
         self.pending: dict[str, list[Message]] = {}
         self.workers: dict[str, asyncio.Task[None]] = {}
         self.turns: dict[str, JsonObject] = {}
@@ -154,7 +162,7 @@ class AgentRuntime:
             Callable[[list[JsonObject], NapCatConnection], Awaitable[MediaBatch]] | None
         ) = None
 
-    def record(self, scope_key: str, kind: str, message: str, **extra: str) -> None:
+    def record(self, scope_key: str, kind: str, message: str, **extra: str | int) -> None:
         self.activity.append(
             {
                 "id": uuid.uuid4().hex,
@@ -165,8 +173,31 @@ class AgentRuntime:
                 **extra,
             }
         )
+        log_extra: dict[str, object] = {
+            "scope_key": scope_key,
+            **{
+                k: v
+                for k, v in extra.items()
+                if k in ("tool", "status", "duration_ms", "subagent_id", "workflow_id", "profile")
+            },
+        }
+        details = " ".join(
+            f"{k}={v}"
+            for k, v in (
+                ("tool", extra.get("tool")),
+                ("subagent", extra.get("subagent_id")),
+                ("workflow", extra.get("workflow_id")),
+                ("ms", extra.get("duration_ms")),
+            )
+            if v not in (None, "")
+        )
         logger.info(
-            "harness_event kind=%s scope=%s status=%s", kind, scope_key, extra.get("status", "")
+            "harness_event kind=%s scope=%s status=%s%s",
+            kind,
+            scope_key,
+            extra.get("status", ""),
+            f" {details}" if details else "",
+            extra=log_extra,
         )
 
     def _model_request_event(self, key: str, event: JsonObject) -> None:
@@ -174,6 +205,7 @@ class AgentRuntime:
         kind = event.get("request_kind")
         label = {
             "model": "模型请求",
+            "subagent": "子代理模型请求",
             "compaction": "轮内压缩请求",
             "idle_compaction": "闲时压缩请求",
         }.get(str(kind), "模型请求")
@@ -352,10 +384,12 @@ class AgentRuntime:
                 "step_limit": "达步数上限并唤醒主会话",
                 "timeout": "超时停止并唤醒主会话",
                 "failed": "失败并唤醒主会话",
+                "skipped": "因前置依赖失败已跳过并通知主会话",
                 "check_in": "定时巡检通知主会话",
                 "stall_warning": "停滞告警唤醒主会话",
             }.get(event_type, "事件唤醒主会话")
-            self.record(scope.key, "wake", f"子代理「{title}」{label}", status="ok")
+            subject = title if title.startswith("工作流：") else f"子代理「{title}」"
+            self.record(scope.key, "wake", f"{subject}{label}", status="ok")
             return True
         return False
 
@@ -479,6 +513,12 @@ class AgentRuntime:
                 or retained.idle_tokens < settings.min_tokens
             ):
                 continue
+            compaction_endpoint = self.store.settings.compaction_endpoint(retained.scope)
+            if compaction_endpoint is not None and self.provider_coordinator.is_cooling_down(
+                compaction_endpoint
+            ):
+                # 目标服务商处于 429 限流冷却窗口时延后闲时压缩，不置 idle_compacted 以便后续重试。
+                continue
             retained.idle_compacted = True
             self.compacting.add(key)
             self.turns[key] = {
@@ -504,6 +544,16 @@ class AgentRuntime:
             if endpoint is None:
                 self.record(key, "compaction", "未配置有效模型，跳过闲时压缩", status="error")
                 return
+            if self.provider_coordinator.is_cooling_down(endpoint):
+                retained.idle_compacted = False
+                self.record(
+                    key,
+                    "compaction",
+                    "服务商处于限流冷却期，已延后本次闲时压缩",
+                    status="warning",
+                )
+                return
+            session.coordinator = self.provider_coordinator
             self.record(
                 key,
                 "compaction",
@@ -532,6 +582,7 @@ class AgentRuntime:
                 # 知识库原文此前已在轮内压缩时并入摘要；下次唤醒重新补入当前原文。
                 retained.knowledge = []
             retained.skills_catalog = []
+            retained.deferred_mcp_catalog = []
             retained.idle_tokens = session.idle_compactable_tokens()
             retained.retained_bytes = retained.measure()
             self.record(
@@ -572,11 +623,14 @@ class AgentRuntime:
         executed: ExecutedCalls = {}
         outcome = "error"
         interrupted_call: str | None = None
-        repeat_sig: tuple[str, str, str] | None = None
-        repeat_count = 0
+        loop_guard = LoopGuard(
+            reminder_thresholds=REPEAT_REMINDER_THRESHOLDS,
+            block_threshold=REPEAT_ERROR_BLOCK_THRESHOLD,
+            block_errors_only=True,
+            role_label="主会话",
+        )
 
-        def record_completed(call: ToolCall, result: ToolResult) -> str | None:
-            nonlocal repeat_sig, repeat_count
+        def record_completed(call: ToolCall, result: ToolResult, duration_ms: int) -> str | None:
             assert session is not None
             session.result(call, result)
             executed[call.id] = (
@@ -595,33 +649,25 @@ class AgentRuntime:
                 result.message or "工具执行完成",
                 tool=call.name,
                 status=result.status,
+                duration_ms=duration_ms,
             )
-            if call.name == "qq__search_tools":
-                return None
-            canon_args = json.dumps(call.arguments, sort_keys=True, ensure_ascii=False)
-            # 只有输入相同且结果完全停滞（或连续失败）才计入无进展重复，避免误伤步进状态工具。
-            outcome_fp = (
-                f"err:{result.error_type}:{result.message}"
-                if result.status != "ok"
-                else "ok:" + json.dumps(result.data, sort_keys=True, ensure_ascii=False)[:1024]
-            )
-            sig = (call.name, canon_args, outcome_fp)
-            if sig == repeat_sig:
-                repeat_count += 1
-            else:
-                repeat_sig, repeat_count = sig, 1
-            if repeat_count in REPEAT_REMINDER_THRESHOLDS:
-                if repeat_count == REPEAT_REMINDER_THRESHOLDS[0]:
-                    return (
-                        "循环提醒：你已连续多次以相同参数调用同一工具且返回结果没有变化。"
-                        "请先仔细检查上一条工具结果，尝试更换参数、换用其他工具，或基于已有事实收尾。"
-                    )
-                preview = canon_args if len(canon_args) <= 300 else canon_args[:300] + "…"
-                return (
-                    f"循环警告：工具 {call.name}（参数 {preview}）已连续无进展重复调用 {repeat_count} 次。"
-                    "请勿再次发出完全相同的调用，立即更换方案或结束当前任务。"
-                )
-            return None
+            return loop_guard.observe(call, result)
+
+        def on_exclusive_start(call: ToolCall) -> None:
+            nonlocal interrupted_call
+            interrupted_call = call.id
+
+        def on_exclusive_end(_call: ToolCall, interrupted: bool) -> None:
+            nonlocal interrupted_call
+            if not interrupted:
+                interrupted_call = None
+
+        exec_hooks = ExecutionHooks(
+            is_cancelled=context.cancelled,
+            on_result=record_completed,
+            on_exclusive_start=on_exclusive_start,
+            on_exclusive_end=on_exclusive_end,
+        )
 
         try:
             history, history_error = await self._load_history(scope, config)
@@ -651,6 +697,7 @@ class AgentRuntime:
                 session.begin_turn(conversation)
             self.sessions.move_to_end(key)
             self.turns[key]["session_id"] = retained.session_id
+            session.coordinator = self.provider_coordinator
             session.on_context_event = partial(self._context_event, key, session)
             session.on_request_event = lambda event: self._model_request_event(key, event)
             self._add_background(session, retained, batch, history, config)
@@ -672,7 +719,7 @@ class AgentRuntime:
                             )
                         )
                         await self._add_media(session, context, mid_batch, self.store.settings)
-                        repeat_sig, repeat_count = None, 0
+                        loop_guard.reset()
                         self.record(
                             key, "wake", f"轮中实时并入 {len(mid_batch)} 条新消息", status="ok"
                         )
@@ -705,88 +752,15 @@ class AgentRuntime:
                     return
 
                 # 每个调用完整回填一次：连续的纯只读工具并发执行并按原序回填，副作用工具独占执行。
-                reminders: list[str] = []
-                calls = reply.calls
-                idx = 0
-                while idx < len(calls):
-                    call = calls[idx]
-                    if call.id in executed:
-                        old_name, old_args, prev_result = executed[call.id]
-                        result = (
-                            ToolResult.failure("模型复用了工具调用 ID 且参数不同", "DuplicateCall")
-                            if (old_name, old_args) != (call.name, call.arguments)
-                            else prev_result
-                        )
-                        if note := record_completed(call, result):
-                            reminders.append(note)
-                        idx += 1
-                        continue
-                    if call.invalid:
-                        result = ToolResult.failure(
-                            "工具参数不是有效 JSON 对象", "InvalidArguments"
-                        )
-                        if note := record_completed(call, result):
-                            reminders.append(note)
-                        idx += 1
-                        continue
-
-                    tool_def = self.registry.tools.get(call.name)
-                    canon_args = json.dumps(call.arguments, sort_keys=True, ensure_ascii=False)
-                    is_stuck_error = (
-                        repeat_sig is not None
-                        and repeat_sig[0] == call.name
-                        and repeat_sig[1] == canon_args
-                        and repeat_sig[2].startswith("err:")
-                        and repeat_count >= REPEAT_ERROR_BLOCK_THRESHOLD - 1
-                    )
-                    if is_stuck_error:
-                        result = ToolResult.failure(
-                            f"已拦截连续第 {repeat_count + 1} 次完全相同的失败调用；请修正参数、改换方法或直接结束。",
-                            "RepeatedToolCallBlocked",
-                        )
-                        if note := record_completed(call, result):
-                            reminders.append(note)
-                        idx += 1
-                        continue
-
-                    if tool_def is not None and tool_def.concurrency_safe:
-                        parallel_batch = [call]
-                        idx += 1
-                        while idx < len(calls) and len(parallel_batch) < MAX_PARALLEL_READ_TOOLS:
-                            nxt = calls[idx]
-                            if nxt.id in executed or nxt.invalid:
-                                break
-                            ntool = self.registry.tools.get(nxt.name)
-                            if ntool is None or not ntool.concurrency_safe:
-                                break
-                            parallel_batch.append(nxt)
-                            idx += 1
-                        if len(parallel_batch) == 1:
-                            single = parallel_batch[0]
-                            res = await self.registry.execute(
-                                context, single.name, single.arguments
-                            )
-                            if note := record_completed(single, res):
-                                reminders.append(note)
-                        else:
-                            batch_results = await asyncio.gather(
-                                *(
-                                    self.registry.execute(context, item.name, item.arguments)
-                                    for item in parallel_batch
-                                )
-                            )
-                            for item, res in zip(parallel_batch, batch_results, strict=True):
-                                if note := record_completed(item, res):
-                                    reminders.append(note)
-                        continue
-
-                    interrupted_call = call.id
-                    result = await self.registry.execute(context, call.name, call.arguments)
-                    interrupted_call = None
-                    if note := record_completed(call, result):
-                        reminders.append(note)
-                    idx += 1
-
+                reminders = await execute_tool_calls(
+                    reply.calls,
+                    registry=self.registry,
+                    context=context,
+                    loop_guard=loop_guard,
+                    hooks=exec_hooks,
+                    max_parallel=MAX_PARALLEL_READ_TOOLS,
+                    executed=executed,
+                )
                 for reminder in reminders:
                     session.add_notice(reminder)
         except ContextLimitError as exc:
@@ -982,6 +956,22 @@ class AgentRuntime:
                 )
                 retained.skills_catalog = skills
 
+        deferred_mcp = self.registry.deferred_mcp_summary(scope)
+        if deferred_mcp and deferred_mcp != retained.deferred_mcp_catalog:
+            session.add_background(
+                json.dumps(
+                    {
+                        "按需MCP工具目录": [
+                            {"服务": server, "工具数": count} for server, count in deferred_mcp
+                        ],
+                        "说明": "上述 MCP 服务已连接且工具按需懒加载，调用 qq__search_tools（传入关键词或 category='mcp.<服务名>'）即可按需加载使用。",
+                    },
+                    ensure_ascii=False,
+                ),
+                "background",
+            )
+            retained.deferred_mcp_catalog = deferred_mcp
+
         current_ids = {message.message_id for message in batch}
         waiting_ids = {message.message_id for message in self.pending.get(key, [])}
         known_ids = current_ids | waiting_ids | retained.message_ids.keys()
@@ -1098,6 +1088,7 @@ class AgentRuntime:
         retained.session_id = uuid.uuid4().hex
         retained.knowledge = []
         retained.skills_catalog = []
+        retained.deferred_mcp_catalog = []
         retained.discovered_tools.clear()
         retained.generated_media.clear()
         # 清空已读历史，下次唤醒像新会话一样补入近期 QQ 历史。
@@ -1166,6 +1157,8 @@ class AgentRuntime:
                 for message in self.pending.get(key, [])
             ],
             "subagents": self.subagents.list_for_scope(key) if self.subagents else [],
+            "workflows": self.subagents.list_workflows_for_scope(key) if self.subagents else [],
+            "blackboard": self.subagents.blackboard_for_scope(key) if self.subagents else None,
             "available_tools": [name for name in self.registry.available(retained.scope)],
             "entries": entries,
         }

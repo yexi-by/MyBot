@@ -158,6 +158,15 @@ export const runtimeSection: SectionDef = {
       help: "不同会话可以并行；同一会话的消息始终按顺序处理。",
     },
     {
+      key: "max_active_subagents",
+      label: "全局并行子代理上限",
+      type: "number",
+      min: 1,
+      max: 64,
+      integer: true,
+      help: "所有会话同时在后台执行的子代理总上限；超出后自动排队调度，不拒收任务。",
+    },
+    {
       key: "history_count",
       label: "读取历史消息数",
       type: "number",
@@ -262,6 +271,15 @@ export const providerRequestSection: SectionDef = {
       min: 0,
       integer: true,
       help: "首次请求失败后最多重试的次数，默认 10 次（合计最多 11 次请求）；0 表示不重试。用于临时服务错误、限流、连接异常和超时。",
+    },
+    {
+      key: "max_concurrent_requests",
+      label: "最大并发请求数",
+      type: "number",
+      min: 0,
+      max: 64,
+      integer: true,
+      help: "限制同时发往该服务商的在途请求数（0 表示不限）；排队时按「主会话 > 子代理 > 轮内压缩 > 闲时压缩」优先调度，且各会话共享 429 冷却窗口。",
     },
     {
       key: "stream",
@@ -415,6 +433,80 @@ export const compactionModelSection: SectionDef = {
   ],
 };
 
+const ownSubagentModelOff = (config: ObjectValue, base: Path) =>
+  !getAt(config, [...base, "provider"]);
+
+export const subagentSection: SectionDef = {
+  id: "subagent",
+  title: "子代理调度",
+  description: "控制该会话下后台子代理与多阶段 DAG 工作流的默认并发额度与运行预算，保存后立即生效。",
+  fields: [
+    {
+      key: "max_active",
+      label: "单会话并行子代理上限",
+      type: "number",
+      min: 1,
+      max: 16,
+      integer: true,
+      help: "该会话允许同时在后台运行的子代理数量上限；超出后自动排队等待空闲槽位。",
+    },
+    {
+      key: "default_max_steps",
+      label: "默认最大步数",
+      type: "number",
+      min: 5,
+      max: 60,
+      integer: true,
+      help: "派发子代理未显式指定 max_steps 时的默认步数上限。",
+    },
+    {
+      key: "default_timeout_seconds",
+      label: "默认超时时限",
+      type: "number",
+      min: 30,
+      max: 3600,
+      unit: "秒",
+      help: "派发子代理未显式指定 timeout_seconds 时的默认超时上限；临近超时会自动进入无工具收尾阶段。",
+    },
+    {
+      key: "stall_notice_seconds",
+      label: "静默停滞告警阈值",
+      type: "number",
+      min: 0,
+      max: 3600,
+      unit: "秒",
+      help: "流式输出或工具调用连续无进展超过该时间时提醒主会话；填 0 关闭停滞告警。",
+    },
+  ],
+};
+
+export const subagentModelSection: SectionDef = {
+  id: "subagent-model",
+  title: "子代理模型",
+  description: "可选为后台子代理单独指定模型与思考等级；留空则继承当前会话模型。",
+  fields: [
+    {
+      key: "provider",
+      label: "服务商",
+      type: "provider",
+      emptyLabel: "沿用会话模型",
+      help: "留空时与主会话使用同一模型；可为高频后台任务选择更经济或更专长的模型。",
+    },
+    { key: "name", label: "模型名称", type: "model", hidden: ownSubagentModelOff },
+    { ...reasoningField, hidden: ownSubagentModelOff },
+    {
+      key: "max_context_tokens",
+      label: "上下文预算",
+      type: "number",
+      min: 4096,
+      integer: true,
+      unit: "token",
+      help: "子代理独立上下文长度预算；达到 80% 时自动轮内压缩。",
+      hidden: ownSubagentModelOff,
+    },
+  ],
+};
+
 export const wakeSection: SectionDef = {
   id: "wake",
   title: "唤醒",
@@ -524,6 +616,22 @@ export const mcpConnectionSection: SectionDef = {
       type: "number",
       ...seconds,
       help: "单次工具调用的最长等待时间。",
+    },
+    {
+      key: "defer_threshold",
+      label: "工具按需懒加载阈值",
+      type: "number",
+      min: 0,
+      max: 200,
+      integer: true,
+      help: "该服务暴露的工具数超过此值时自动改为按需搜索加载（qq__search_tools），避免占用每轮提示词预算；0 表示全部常驻。",
+    },
+    {
+      key: "eager_tools",
+      label: "常驻可见工具",
+      type: "tags",
+      placeholder: "输入工具原名后按回车",
+      help: "触发懒加载时仍保持常驻暴露的高频工具名称（如 firecrawl_scrape）。",
     },
   ],
 };
@@ -755,6 +863,15 @@ export function defaultIdleCompaction(): ObjectValue {
     model: { provider: "", name: "", reasoning_effort: null, max_context_tokens: 128000 },
   };
 }
+export function defaultSubagent(): ObjectValue {
+  return {
+    max_active: 4,
+    default_max_steps: 30,
+    default_timeout_seconds: 900,
+    stall_notice_seconds: 180,
+    model: { provider: "", name: "", reasoning_effort: null, max_context_tokens: 128000 },
+  };
+}
 export function defaultConversation(): ObjectValue {
   return {
     enabled: false,
@@ -763,6 +880,7 @@ export function defaultConversation(): ObjectValue {
     knowledge_files: [],
     model: defaultSessionModel(),
     idle_compaction: defaultIdleCompaction(),
+    subagent: defaultSubagent(),
     policy: defaultPolicy(),
   };
 }
@@ -775,6 +893,7 @@ export function defaultProvider(): ObjectValue {
     timeout: 600,
     idle_timeout: 120,
     max_retries: 10,
+    max_concurrent_requests: 0,
     stream: true,
     proxy: null,
     store_supported: true,
@@ -790,6 +909,8 @@ export function defaultMcp(): ObjectValue {
     env: {},
     headers: {},
     timeout: 300,
+    defer_threshold: 12,
+    eager_tools: [],
   };
 }
 
@@ -847,6 +968,8 @@ export function fieldInstances(config: ObjectValue): FieldInstance[] {
     add(sessionModelSection, [...base, "model"], route);
     add(idleCompactionSection, [...base, "idle_compaction"], route);
     add(compactionModelSection, [...base, "idle_compaction", "model"], route);
+    add(subagentSection, [...base, "subagent"], route);
+    add(subagentModelSection, [...base, "subagent", "model"], route);
   }
   return output;
 }
@@ -879,17 +1002,22 @@ const conversationParts: Record<string, string> = {
   parameters: "参数限制",
   model: "会话模型",
   idle_compaction: "闲时压缩",
+  subagent: "子代理",
   headers: "自定义请求头",
   env: "环境变量",
 };
 function scoped(prefix: string, rest: Path, name: string | undefined) {
-  // 会话模型和压缩模型的字段同名，带上所属部分以便区分。
+  // 会话模型、压缩模型与子代理模型的字段同名，带上所属部分以便区分。
   const part =
     rest[0] === "model"
       ? "会话模型"
       : rest[0] === "idle_compaction" && rest[1] === "model"
         ? "压缩模型"
-        : "";
+        : rest[0] === "subagent" && rest[1] === "model"
+          ? "子代理模型"
+          : rest[0] === "subagent"
+            ? "子代理"
+            : "";
   if (name) return prefix + (part ? " · " + part : "") + " · " + name;
   const key = String(rest[0] === "policy" ? (rest[1] ?? "") : (rest[0] ?? ""));
   return conversationParts[key] ? prefix + " · " + conversationParts[key] : prefix;
@@ -962,7 +1090,7 @@ export function validateClient(config: ObjectValue): { path: Path; message: stri
       }
   const providers = object(config.providers);
   for (const [base, conversation] of conversationEntries(config)) {
-    for (const part of [["model"], ["idle_compaction", "model"]]) {
+    for (const part of [["model"], ["idle_compaction", "model"], ["subagent", "model"]]) {
       const provider = getAt(conversation, [...part, "provider"]);
       if (typeof provider === "string" && provider && !Object.hasOwn(providers, provider))
         errors.push({ path: [...base, ...part, "provider"], message: "所选服务商不存在，请重新选择" });

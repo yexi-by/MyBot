@@ -5,7 +5,8 @@ import codecs
 import json
 import math
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
@@ -26,13 +27,17 @@ from .context import (
 )
 from .contracts import JSON_OBJECT, JsonObject, JsonValue, ToolResult
 from .diagnostics import remote_error_metadata
-from .settings import ModelEndpoint
+from .settings import ModelEndpoint, ProviderSettings
 
 __all__ = [
     "CompactionError",
     "ContextLimitError",
     "ContextWindowExceeded",
+    "IDLE_COMPACTION_MAX_RETRIES",
+    "ProviderCoordinator",
     "ProviderError",
+    "REQUEST_PRIORITY",
+    "RequestKind",
     "ItemKind",
     "ItemNote",
     "MediaInput",
@@ -73,10 +78,182 @@ PRUNE_HEAD_CHARS = 4096
 PRUNE_TAIL_CHARS = 1024
 
 type Send = Callable[[JsonObject], Awaitable[ModelResponse]]
-RequestKind = Literal["model", "compaction", "idle_compaction"]
+RequestKind = Literal["model", "subagent", "compaction", "idle_compaction"]
+IDLE_COMPACTION_MAX_RETRIES = 2
+REQUEST_PRIORITY: dict[RequestKind, int] = {
+    "model": 0,
+    "subagent": 1,
+    "compaction": 2,
+    "idle_compaction": 3,
+}
 
 # 记录明确拒绝 stream_options 的接口根地址，避免后续请求每次多一次无谓探测。
 _NO_STREAM_OPTIONS_ENDPOINTS: set[str] = set()
+
+
+@dataclass
+class _ProviderWaiter:
+    priority: int
+    seq: int
+    event: asyncio.Event
+    granted: bool = False
+    cancelled: bool = False
+
+
+@dataclass
+class _EndpointThrottle:
+    cooldown_until: float = 0.0
+    cooldown_set_at: float = 0.0
+    active: int = 0
+    limit: int = 0
+    seq: int = 0
+    waiters: list[_ProviderWaiter] = field(default_factory=list)
+
+
+class ProviderCoordinator:
+    """服务商端点级共享协调层：跨会话同步 429 冷却窗口、按请求优先级排队与并发限流。"""
+
+    def __init__(self) -> None:
+        self._endpoints: dict[str, _EndpointThrottle] = {}
+
+    @staticmethod
+    def endpoint_key(endpoint: ProviderSettings | str) -> str:
+        if isinstance(endpoint, str):
+            return endpoint.strip().rstrip("/").casefold()
+        return (endpoint.endpoint_base() or endpoint.base_url.strip().rstrip("/")).casefold()
+
+    def _state(self, endpoint: ProviderSettings | str) -> _EndpointThrottle:
+        key = self.endpoint_key(endpoint)
+        state = self._endpoints.get(key)
+        if state is None:
+            state = _EndpointThrottle()
+            self._endpoints[key] = state
+        return state
+
+    def cooldown_remaining(self, endpoint: ProviderSettings | str) -> float:
+        state = self._endpoints.get(self.endpoint_key(endpoint))
+        if state is None or state.cooldown_until <= 0.0:
+            return 0.0
+        return max(0.0, state.cooldown_until - time.monotonic())
+
+    def is_cooling_down(self, endpoint: ProviderSettings | str) -> bool:
+        return self.cooldown_remaining(endpoint) > 0.0
+
+    def record_rate_limit(
+        self, endpoint: ProviderSettings | str, delay_seconds: float
+    ) -> float:
+        if delay_seconds <= 0.0 or not math.isfinite(delay_seconds):
+            return 0.0
+        now = time.monotonic()
+        capped = min(60.0, delay_seconds)
+        state = self._state(endpoint)
+        state.cooldown_set_at = now
+        state.cooldown_until = max(state.cooldown_until, now + capped)
+        return max(0.0, state.cooldown_until - now)
+
+    def record_success(self, endpoint: ProviderSettings | str, started_at: float) -> None:
+        state = self._endpoints.get(self.endpoint_key(endpoint))
+        if state is not None and started_at >= state.cooldown_set_at:
+            state.cooldown_until = 0.0
+
+    def _dispatch_waiters(self, state: _EndpointThrottle) -> None:
+        while (state.limit <= 0 or state.active < state.limit) and state.waiters:
+            live = [w for w in state.waiters if not w.cancelled and not w.granted]
+            state.waiters[:] = live
+            if not live:
+                break
+            chosen = min(live, key=lambda w: (w.priority, w.seq))
+            state.waiters.remove(chosen)
+            chosen.granted = True
+            state.active += 1
+            chosen.event.set()
+
+    def _apply_limit(self, state: _EndpointThrottle, limit: int) -> None:
+        normalized = max(0, limit)
+        prev = state.limit
+        state.limit = normalized
+        if state.waiters and (normalized == 0 or (prev > 0 and normalized > prev)):
+            self._dispatch_waiters(state)
+
+    def sync_limits(self, providers: Iterable[ProviderSettings]) -> None:
+        """配置热重载时同步最新端点并发上限，放宽或取消上限后立即唤醒排队请求。"""
+        grouped: dict[str, list[int]] = {}
+        for provider in providers:
+            key = self.endpoint_key(provider)
+            if key:
+                grouped.setdefault(key, []).append(max(0, provider.max_concurrent_requests))
+        for key, limits in grouped.items():
+            state = self._endpoints.get(key)
+            if state is None:
+                continue
+            positives = [val for val in limits if val > 0]
+            effective = min(positives) if positives else 0
+            self._apply_limit(state, effective)
+
+    def status(self) -> JsonObject:
+        now = time.monotonic()
+        return {
+            key: {
+                "active": state.active,
+                "limit": state.limit,
+                "queued": sum(1 for w in state.waiters if not w.cancelled and not w.granted),
+                "cooldown_remaining": round(max(0.0, state.cooldown_until - now), 2),
+            }
+            for key, state in self._endpoints.items()
+        }
+
+    async def _acquire_slot(self, state: _EndpointThrottle, priority: int) -> None:
+        has_higher_or_equal = any(
+            not w.cancelled and not w.granted and w.priority <= priority for w in state.waiters
+        )
+        if (state.limit <= 0 or state.active < state.limit) and not has_higher_or_equal:
+            state.active += 1
+            return
+        state.seq += 1
+        waiter = _ProviderWaiter(priority=priority, seq=state.seq, event=asyncio.Event())
+        state.waiters.append(waiter)
+        try:
+            await waiter.event.wait()
+        except BaseException:
+            waiter.cancelled = True
+            if waiter in state.waiters:
+                state.waiters.remove(waiter)
+            if waiter.granted:
+                self._release_slot(state)
+            raise
+
+    def _release_slot(self, state: _EndpointThrottle) -> None:
+        state.active = max(0, state.active - 1)
+        self._dispatch_waiters(state)
+
+    @asynccontextmanager
+    async def acquire(
+        self, config: ProviderSettings, kind: RequestKind
+    ) -> AsyncIterator[None]:
+        key = self.endpoint_key(config)
+        state = self._state(key)
+        self._apply_limit(state, config.max_concurrent_requests)
+        priority = REQUEST_PRIORITY.get(kind, 1)
+        held = False
+        try:
+            while True:
+                wait_s = self.cooldown_remaining(key)
+                if wait_s > 0.0:
+                    await asyncio.sleep(wait_s)
+                    continue
+                await self._acquire_slot(state, priority)
+                held = True
+                wait_s = self.cooldown_remaining(key)
+                if wait_s > 0.0:
+                    self._release_slot(state)
+                    held = False
+                    await asyncio.sleep(wait_s)
+                    continue
+                break
+            yield
+        finally:
+            if held:
+                self._release_slot(state)
 
 
 class ModelRequestError(ProviderError):
@@ -261,9 +438,12 @@ def parse_call(call_id: JsonValue, name: JsonValue, arguments: JsonValue) -> Too
 
 
 async def _iter_chunks_with_idle(
-    response: httpx.Response, idle_timeout: float
+    response: httpx.Response,
+    idle_timeout: float,
+    on_activity: Callable[[], None] | None = None,
 ) -> AsyncIterator[bytes]:
     iterator = response.aiter_bytes()
+    last_ping = float("-inf")
     while True:
         try:
             async with asyncio.timeout(idle_timeout):
@@ -271,10 +451,19 @@ async def _iter_chunks_with_idle(
         except StopAsyncIteration:
             return
         if chunk:
+            if on_activity is not None:
+                now = time.monotonic()
+                if now - last_ping >= 2.0:
+                    last_ping = now
+                    on_activity()
             yield chunk
 
 
-async def _iter_sse_data(response: httpx.Response, idle_timeout: float) -> AsyncIterator[str]:
+async def _iter_sse_data(
+    response: httpx.Response,
+    idle_timeout: float,
+    on_activity: Callable[[], None] | None = None,
+) -> AsyncIterator[str]:
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     buffer = ""
     data_lines: list[str] = []
@@ -310,7 +499,7 @@ async def _iter_sse_data(response: httpx.Response, idle_timeout: float) -> Async
                 data_lines.clear()
         return events_out
 
-    async for chunk in _iter_chunks_with_idle(response, idle_timeout):
+    async for chunk in _iter_chunks_with_idle(response, idle_timeout, on_activity):
         buffer += decoder.decode(chunk, final=False)
         for item in drain_lines(False):
             yield item
@@ -319,7 +508,11 @@ async def _iter_sse_data(response: httpx.Response, idle_timeout: float) -> Async
         yield item
 
 
-async def _consume_chat_sse(response: httpx.Response, idle_timeout: float) -> JsonObject:
+async def _consume_chat_sse(
+    response: httpx.Response,
+    idle_timeout: float,
+    on_activity: Callable[[], None] | None = None,
+) -> JsonObject:
     content_parts: list[str] = []
     refusal_parts: list[str] = []
     reasoning_parts: list[str] = []
@@ -329,7 +522,7 @@ async def _consume_chat_sse(response: httpx.Response, idle_timeout: float) -> Js
     usage: JsonObject | None = None
     saw_done = False
 
-    async for raw in _iter_sse_data(response, idle_timeout):
+    async for raw in _iter_sse_data(response, idle_timeout, on_activity):
         stripped = raw.strip()
         if not stripped:
             continue
@@ -414,7 +607,11 @@ async def _consume_chat_sse(response: httpx.Response, idle_timeout: float) -> Js
     return payload
 
 
-async def _consume_responses_sse(response: httpx.Response, idle_timeout: float) -> JsonObject:
+async def _consume_responses_sse(
+    response: httpx.Response,
+    idle_timeout: float,
+    on_activity: Callable[[], None] | None = None,
+) -> JsonObject:
     final_response: JsonObject | None = None
     items_by_index: dict[int, JsonObject] = {}
     text_deltas: dict[int, list[str]] = {}
@@ -423,7 +620,7 @@ async def _consume_responses_sse(response: httpx.Response, idle_timeout: float) 
     status_seen: str | None = None
     saw_done = False
 
-    async for raw in _iter_sse_data(response, idle_timeout):
+    async for raw in _iter_sse_data(response, idle_timeout, on_activity):
         stripped = raw.strip()
         if not stripped:
             continue
@@ -543,12 +740,16 @@ class ModelSession:
         conversation: str,
         *,
         client: httpx.AsyncClient | None = None,
+        coordinator: ProviderCoordinator | None = None,
+        default_request_kind: Literal["model", "subagent"] = "model",
     ) -> None:
         self.settings = settings.model_copy(deep=True)
         self.owns_client = client is None
         self.client = client or httpx.AsyncClient(
             timeout=settings.timeout, proxy=settings.proxy, trust_env=False
         )
+        self.coordinator: ProviderCoordinator | None = coordinator
+        self.default_request_kind: Literal["model", "subagent"] = default_request_kind
         self.items: list[JsonObject] = [
             {"role": "system", "content": system},
             {"role": "user", "content": conversation},
@@ -564,6 +765,7 @@ class ModelSession:
         self._compaction_failed = False
         self.on_context_event: Callable[[JsonObject], None] | None = None
         self.on_request_event: Callable[[JsonObject], None] | None = None
+        self.on_activity: Callable[[], None] | None = None
         self.context_state: JsonObject = {}
         self._background: list[JsonObject] = []
         self._groups: list[ResponseGroup] = []
@@ -708,6 +910,7 @@ class ModelSession:
         self._note(boundary, "boundary")
         self.on_context_event = None
         self.on_request_event = None
+        self.on_activity = None
 
     def add_background(self, text: str, kind: ItemKind = "background") -> None:
         item: JsonObject = {"role": "user", "content": text}
@@ -934,9 +1137,8 @@ class ModelSession:
             self.model_request_count += 1
         self.context_state["model_request_count"] = self.model_request_count
         self.context_state["compaction_request_count"] = self.compaction_request_count
-        return await self._send(
-            self.client, self.settings, body, "compaction" if summary else "model"
-        )
+        kind: RequestKind = "compaction" if summary else self.default_request_kind
+        return await self._send(self.client, self.settings, body, kind)
 
     async def _summary_request(self, body: JsonObject) -> ModelResponse:
         return await self._request(body, summary=True)
@@ -969,17 +1171,31 @@ class ModelSession:
     async def _send(
         self, client: httpx.AsyncClient, config: ModelEndpoint, body: JsonObject, kind: RequestKind
     ) -> ModelResponse:
+        # 闲时压缩走后台低优先通道，限制最大重试次数避免在 429 限流期间持续消耗配额。
+        max_retries = (
+            min(config.max_retries, IDLE_COMPACTION_MAX_RETRIES)
+            if kind == "idle_compaction"
+            else config.max_retries
+        )
         # 一个逻辑请求的重试不消耗模型/压缩轮次；只在得到完整响应后交给执行层。
-        for retry in range(config.max_retries + 1):
+        for retry in range(max_retries + 1):
             if kind != "idle_compaction":
                 self.request_count += 1
                 self.retry_count += int(retry > 0)
                 self.context_state["request_count"] = self.request_count
                 self.context_state["retry_count"] = self.retry_count
             if retry:
-                self._request_event(kind, "attempt", retry, config.max_retries)
+                self._request_event(kind, "attempt", retry, max_retries)
             try:
-                data = await self._post(client, config, body)
+                if self.coordinator is not None:
+                    async with self.coordinator.acquire(config, kind):
+                        started_at = time.monotonic()
+                        data = await self._post(
+                            client, config, body, on_activity=self.on_activity
+                        )
+                        self.coordinator.record_success(config, started_at)
+                else:
+                    data = await self._post(client, config, body, on_activity=self.on_activity)
                 # 在重试边界内检查实际输出；空响应不能写进上下文或被报告为恢复成功。
                 reply, output = self._parse_reply(config, data)
                 if not reply.calls and not reply.text.strip():
@@ -997,29 +1213,41 @@ class ModelSession:
                     details.cached_tokens,
                     details.reasoning_tokens,
                 )
-                if kind != "model":
+                if kind in ("compaction", "idle_compaction"):
                     response.summary = self._summary_text(config, data)
             except ModelRequestError as error:
-                if not error.retryable or retry == config.max_retries:
-                    self._request_event(kind, "failed", retry, config.max_retries, error=error)
+                base_delay = retry_delay(retry + 1, error.retry_after)
+                shared_delay = 0.0
+                if (
+                    error.http_status == 429
+                    and error.retryable
+                    and self.coordinator is not None
+                ):
+                    shared_delay = self.coordinator.record_rate_limit(config, base_delay)
+                if not error.retryable or retry == max_retries:
+                    self._request_event(kind, "failed", retry, max_retries, error=error)
                     if retry:
                         raise ProviderError(f"{error}；已重试 {retry} 次") from None
                     raise
-                delay = retry_delay(retry + 1, error.retry_after)
+                delay = round(shared_delay, 3) if shared_delay > base_delay else base_delay
                 self._request_event(
-                    kind, "retry", retry + 1, config.max_retries, error=error, delay=delay
+                    kind, "retry", retry + 1, max_retries, error=error, delay=delay
                 )
                 # 取消请求和停止会话都能中断退避等待，不会重新发起请求或重放工具。
                 await asyncio.sleep(delay)
             else:
                 if retry:
-                    self._request_event(kind, "recovered", retry, config.max_retries)
+                    self._request_event(kind, "recovered", retry, max_retries)
                 return response
         raise AssertionError("模型请求循环未返回结果")
 
     @staticmethod
     async def _post(
-        client: httpx.AsyncClient, config: ModelEndpoint, body: JsonObject
+        client: httpx.AsyncClient,
+        config: ModelEndpoint,
+        body: JsonObject,
+        *,
+        on_activity: Callable[[], None] | None = None,
     ) -> JsonObject:
         base_url = config.base_url.rstrip("/")
         endpoint = "/chat/completions" if config.protocol == "chat_completions" else "/responses"
@@ -1087,14 +1315,16 @@ class ModelSession:
                         ctype = response.headers.get("content-type", "").lower()
                         if "text/event-stream" in ctype:
                             data = (
-                                await _consume_chat_sse(response, idle_limit)
+                                await _consume_chat_sse(response, idle_limit, on_activity)
                                 if config.protocol == "chat_completions"
-                                else await _consume_responses_sse(response, idle_limit)
+                                else await _consume_responses_sse(response, idle_limit, on_activity)
                             )
                         else:
                             chunks = [
                                 chunk
-                                async for chunk in _iter_chunks_with_idle(response, idle_limit)
+                                async for chunk in _iter_chunks_with_idle(
+                                    response, idle_limit, on_activity
+                                )
                             ]
                             data = JSON_OBJECT.validate_json(b"".join(chunks))
                         break

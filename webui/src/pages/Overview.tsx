@@ -12,6 +12,7 @@ import {
   Clock,
   FolderOpen,
   Gauge,
+  GitBranch,
   MessageSquare,
   MessagesSquare,
   Plug,
@@ -41,7 +42,16 @@ import {
   formatRelative,
   parseScopeKey,
 } from "../lib/format";
-import { activityKind, mcpState, resultStatus, subagentState, turnState, usageSources } from "../lib/labels";
+import {
+  activityKind,
+  mcpState,
+  resultStatus,
+  subagentProfileLabel,
+  subagentState,
+  turnState,
+  usageSources,
+  workflowState,
+} from "../lib/labels";
 import { linkHandler } from "../lib/navigation";
 import {
   runtimeResource,
@@ -50,9 +60,25 @@ import {
   useResource,
   workspaceResource,
 } from "../lib/resource";
-import { isSubagentActive, sessionRoute, stopSubagent, stopTurn, subagentRoute } from "../lib/sessions";
+import {
+  isSubagentActive,
+  isSubagentExecuting,
+  sessionRoute,
+  stopSubagent,
+  stopTurn,
+  stopWorkflow,
+  subagentRoute,
+} from "../lib/sessions";
 import { getAt, object } from "../lib/types";
-import type { Activity, RetainedSession, SubagentSummary, TimerItem, Turn, TurnContext } from "../lib/types";
+import type {
+  Activity,
+  RetainedSession,
+  SubagentSummary,
+  TimerItem,
+  Turn,
+  TurnContext,
+  WorkflowSummary,
+} from "../lib/types";
 import { toast } from "../lib/ui";
 import type { Tone } from "../lib/ui";
 
@@ -270,6 +296,103 @@ function TurnRow({ turn }: { turn: Turn }) {
   );
 }
 
+function ActiveWorkflows({ workflows }: { workflows: WorkflowSummary[] }) {
+  const groups = useGroupNames();
+  if (!workflows.length) return null;
+  const activeCount = workflows.filter((wf) => wf.state === "running").length;
+  const shown = workflows.slice(0, 6);
+  return (
+    <section className="card">
+      <header className="card-header">
+        <div className="grow">
+          <h2>多子代理工作流</h2>
+          <p className="card-subtitle">
+            DAG 依赖编排与并行扇出/汇合执行；点击任意节点可查看对应子代理轨迹。
+          </p>
+        </div>
+        {activeCount > 0 ? (
+          <Badge tone="accent">{activeCount} 个运行中</Badge>
+        ) : (
+          <span className="muted small">共 {workflows.length} 条记录</span>
+        )}
+      </header>
+      <ul className="workflow-list">
+        {shown.map((wf) => {
+          const st = workflowState(wf.state);
+          const scopeTitle = scopeLabel(wf.scope_key, groups);
+          const sessionHref = sessionRoute(wf.scope_key);
+          const done = wf.counts.completed;
+          const total = wf.counts.total;
+          return (
+            <li className="workflow-card" key={wf.workflow_id}>
+              <div className="workflow-card-head">
+                <QQAvatar kind="icon" icon={GitBranch} name={wf.title} size="md" tone={st.tone} />
+                <div className="workflow-card-main">
+                  <div className="turn-title">
+                    <a href={sessionHref} onClick={linkHandler(sessionHref)}>
+                      {wf.title}
+                    </a>
+                    <Badge tone={st.tone}>{st.text}</Badge>
+                    <span className="tiny muted num">
+                      {done}/{total} 节点完成
+                    </span>
+                  </div>
+                  <div className="turn-meta muted">
+                    {scopeTitle}
+                    {" · "}
+                    <span className="mono">{wf.workflow_id}</span>
+                    {" · 耗时 "}
+                    {formatDuration(wf.elapsed_seconds)}
+                    {wf.artifact_count > 0 ? ` · ${wf.artifact_count} 个工件` : ""}
+                    {wf.blackboard_entries > 0 ? ` · 黑板 ${wf.blackboard_entries} 项` : ""}
+                  </div>
+                </div>
+                {wf.state === "running" && (
+                  <Button
+                    size="sm"
+                    variant="danger-ghost"
+                    icon={CircleStop}
+                    onClick={() => void stopWorkflow(wf.workflow_id, wf.title)}
+                  >
+                    停止工作流
+                  </Button>
+                )}
+              </div>
+              <div className="workflow-nodes">
+                {wf.nodes.map((node) => {
+                  const nst = subagentState(node.state);
+                  const href = subagentRoute(wf.scope_key, node.subagent_id);
+                  return (
+                    <a
+                      key={node.subagent_id}
+                      href={href}
+                      onClick={linkHandler(href)}
+                      className={"workflow-node-chip tone-" + nst.tone}
+                      title={
+                        `${node.title}（${subagentProfileLabel(node.profile)}）· ${nst.text}` +
+                        (node.stage ? ` · 阶段：${node.stage}` : "") +
+                        (node.error ? ` · ${node.error}` : "")
+                      }
+                    >
+                      <StatusDot tone={nst.tone} />
+                      <span className="mono">{node.key}</span>
+                      <span className="workflow-node-meta">
+                        {node.stage
+                          ? node.stage + (node.percent !== undefined ? ` ${node.percent}%` : "")
+                          : nst.text}
+                      </span>
+                    </a>
+                  );
+                })}
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
+
 function ActiveSubagents({ subagents }: { subagents: SubagentSummary[] }) {
   const groups = useGroupNames();
   if (!subagents.length) return null;
@@ -285,7 +408,7 @@ function ActiveSubagents({ subagents }: { subagents: SubagentSummary[] }) {
           </p>
         </div>
         {activeCount > 0 ? (
-          <Badge tone="accent">{activeCount} 个运行中</Badge>
+          <Badge tone="accent">{activeCount} 个活跃</Badge>
         ) : (
           <span className="muted small">共 {subagents.length} 条记录</span>
         )}
@@ -294,6 +417,7 @@ function ActiveSubagents({ subagents }: { subagents: SubagentSummary[] }) {
         {shown.map((item) => {
           const st = subagentState(item.state);
           const active = isSubagentActive(item.state);
+          const executing = isSubagentExecuting(item.state);
           const route = subagentRoute(item.scope_key, item.subagent_id);
           const scopeTitle = scopeLabel(item.scope_key, groups);
           return (
@@ -305,17 +429,24 @@ function ActiveSubagents({ subagents }: { subagents: SubagentSummary[] }) {
                     {item.title}
                   </a>
                   <Badge tone={st.tone}>{st.text}</Badge>
+                  {item.profile && item.profile !== "general" && (
+                    <Badge>{subagentProfileLabel(item.profile)}</Badge>
+                  )}
                   <span className="tiny muted num">
                     {item.step}/{item.max_steps} 步
                   </span>
                 </div>
                 <div className="turn-meta muted">
                   {scopeTitle}
+                  {item.node_key ? ` · 节点 ${item.node_key}` : ""}
                   {" · 耗时 "}
                   {formatDuration(item.elapsed_seconds)}
-                  {active && item.current_tool ? ` · 正在执行 ${item.current_tool}` : ""}
+                  {item.progress?.stage
+                    ? ` · ${item.progress.stage}${item.progress.percent !== undefined ? ` (${item.progress.percent}%)` : ""}`
+                    : ""}
+                  {executing && item.current_tool ? ` · 正在执行 ${item.current_tool}` : ""}
                   {!active && item.finished_at ? ` · 结束于 ${formatRelative(item.finished_at)}` : ""}
-                  {active && item.idle_seconds >= 30 ? ` · 静默 ${formatDuration(item.idle_seconds)}` : ""}
+                  {executing && item.idle_seconds >= 30 ? ` · 静默 ${formatDuration(item.idle_seconds)}` : ""}
                 </div>
               </div>
               {item.context?.max_tokens ? <ContextMeter context={item.context} /> : <span />}
@@ -756,6 +887,7 @@ export function OverviewPage() {
               <p className="card-empty">当前没有进行中的对话。被唤醒的会话会在这里显示进度和上下文用量。</p>
             )}
           </section>
+          <ActiveWorkflows workflows={data?.workflows ?? []} />
           <ActiveSubagents subagents={data?.subagents ?? []} />
           <ActiveTimers timers={data?.timers ?? []} />
           <RetainedSessions sessions={data?.sessions ?? []} />

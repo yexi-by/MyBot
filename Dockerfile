@@ -2,10 +2,11 @@ FROM node:24.22.1-bookworm-slim AS node_base
 
 FROM node_base AS webui_build
 WORKDIR /webui
-COPY webui/package.json webui/package-lock.json ./
-RUN npm ci
+RUN npm install -g pnpm@12
+COPY webui/package.json webui/pnpm-lock.yaml ./
+RUN pnpm install --frozen-lockfile
 COPY webui/ ./
-RUN npm run build
+RUN pnpm run build
 
 FROM ghcr.io/astral-sh/uv:0.13.4 AS uv
 FROM python:3.14.8-slim-bookworm

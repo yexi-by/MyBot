@@ -447,6 +447,15 @@ class Workspace:
         target.mkdir(mode=0o700, exist_ok=True)
         return target
 
+    def ensure_subagent_scratch(self, subagent_id: str) -> Path:
+        safe = re.sub(r"[^A-Za-z0-9_-]", "", subagent_id.strip())[:64]
+        if not safe:
+            raise ValueError("无效的子代理标识")
+        self.prepare_dirs()
+        target = self.path(f".scratch/{safe}")
+        target.mkdir(mode=0o700, exist_ok=True)
+        return target
+
     def remove_exec_tmp(self, execution_id: str) -> None:
         rel = f".tmp/exec-{execution_id}"
         try:

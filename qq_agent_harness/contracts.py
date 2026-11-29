@@ -146,6 +146,8 @@ class ToolContext:
     check_tool: Callable[[str, JsonObject], ToolResult | None] = lambda _name, _args: (
         ToolResult.failure("当前会话未开放该工具", "PermissionDenied")
     )
+    is_subagent: bool = False
+    subagent_id: str = ""
 
     @property
     def target(self) -> ConversationScope:

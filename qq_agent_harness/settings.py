@@ -68,6 +68,16 @@ class IdleCompactionSettings(Model):
     model: ModelChoice = Field(default_factory=ModelChoice)
 
 
+class SubagentSettings(Model):
+    """子代理专属模型与并发调度参数；model 留空时继承当前会话模型。"""
+
+    model: ModelChoice = Field(default_factory=ModelChoice)
+    max_active: int = Field(default=4, ge=1, le=16)
+    default_max_steps: int = Field(default=30, ge=5, le=60)
+    default_timeout_seconds: float = Field(default=900.0, ge=30.0, le=3600.0)
+    stall_notice_seconds: float = Field(default=180.0, ge=0.0, le=3600.0)
+
+
 class ConversationSettings(Model):
     enabled: bool = False
     keywords: list[str] = Field(default_factory=list)
@@ -75,6 +85,7 @@ class ConversationSettings(Model):
     knowledge_files: list[str] = Field(default_factory=list)
     model: SessionModelSettings = Field(default_factory=SessionModelSettings)
     idle_compaction: IdleCompactionSettings = Field(default_factory=IdleCompactionSettings)
+    subagent: SubagentSettings = Field(default_factory=SubagentSettings)
     policy: Policy = Field(default_factory=Policy)
 
     @model_validator(mode="after")
@@ -100,6 +111,7 @@ class ProviderSettings(Model):
     timeout: float = Field(default=600, gt=0)
     idle_timeout: float = Field(default=120, gt=0)
     max_retries: int = Field(default=10, ge=0)
+    max_concurrent_requests: int = Field(default=0, ge=0, le=64)
     proxy: str | None = None
     store_supported: bool = True
     stream: bool = True
@@ -142,6 +154,7 @@ class NapCatSettings(Model):
 
 class RuntimeSettings(Model):
     concurrent_conversations: int = Field(default=4, ge=1)
+    max_active_subagents: int = Field(default=12, ge=1, le=64)
     history_count: int = Field(default=60, ge=0)
     max_pending_conversations: int = Field(default=100, ge=1)
     max_pending_messages: int = Field(default=200, ge=1)
@@ -160,6 +173,10 @@ class MCPSettings(Model):
     env: dict[str, str] = Field(default_factory=dict)
     headers: dict[str, str] = Field(default_factory=dict)
     timeout: float = Field(default=300, gt=0)
+    # 单个 MCP 服务暴露的工具超过该数量时自动按需懒加载，避免数十个 schema 撑爆上下文；0 表示关闭。
+    defer_threshold: int = Field(default=12, ge=0, le=200)
+    # 即使触发自动懒加载，仍保持常驻可见的高频工具名称（原始名或 mcp__<srv>__<name>）。
+    eager_tools: list[str] = Field(default_factory=list)
 
 
 class WorkspaceSettings(Model):
@@ -252,6 +269,7 @@ class HarnessSettings(Model):
             for section, choice in (
                 (["model"], conversation.model),
                 (["idle_compaction", "model"], conversation.idle_compaction.model),
+                (["subagent", "model"], conversation.subagent.model),
             )
             if choice.provider and choice.provider not in self.providers
         ]
@@ -269,6 +287,34 @@ class HarnessSettings(Model):
             compaction_target_percent=choice.compaction_target_percent,
             modalities=list(choice.modalities),
         )
+
+    def subagent_endpoint(
+        self,
+        scope: ConversationScope,
+        *,
+        reasoning_effort: ReasoningEffort | None = None,
+    ) -> ModelEndpoint | None:
+        """子代理模型；优先使用会话配置的独立子代理模型，否则继承主会话模型并可按需覆盖思考等级。"""
+        conversation = self.conversation(scope)
+        choice = conversation.subagent.model
+        provider = self.providers.get(choice.provider)
+        if provider is not None and choice.name:
+            return ModelEndpoint(
+                **provider.model_dump(),
+                model=choice.name,
+                reasoning_effort=(
+                    reasoning_effort if reasoning_effort is not None else choice.reasoning_effort
+                ),
+                max_context_tokens=choice.max_context_tokens,
+                compaction_target_percent=conversation.model.compaction_target_percent,
+                modalities=list(conversation.model.modalities),
+            )
+        session = self.session_endpoint(scope)
+        if session is None:
+            return None
+        if reasoning_effort is not None and reasoning_effort != session.reasoning_effort:
+            return session.model_copy(update={"reasoning_effort": reasoning_effort})
+        return session
 
     def compaction_endpoint(self, scope: ConversationScope) -> ModelEndpoint | None:
         """闲时压缩模型；没有完整选择时沿用会话模型，与轮内压缩一样不发送思考等级。"""

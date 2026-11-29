@@ -223,12 +223,21 @@ def _entry(kind: str, content: JsonValue) -> JsonObject:
                 "notice": data.get("历史限制") or "",
             }
         if kind == "wake" and isinstance(task_text := data.get("委派任务"), str):
-            return {
+            task_entry: JsonObject = {
                 "kind": "task",
                 "title": str(data.get("任务标题") or ""),
                 "task": task_text,
                 "context_hint": str(data.get("补充背景") or ""),
             }
+            if isinstance(role := data.get("角色"), str) and role:
+                task_entry["profile"] = role
+            if isinstance(wf_id := data.get("所属工作流"), str) and wf_id:
+                task_entry["workflow_id"] = wf_id
+            if isinstance(node_key := data.get("节点标识"), str) and node_key:
+                task_entry["node_key"] = node_key
+            if isinstance(upstream := data.get("上游依赖成果"), list) and upstream:
+                task_entry["upstream"] = upstream
+            return task_entry
         if kind == "wake" and isinstance(steers := data.get("子代理插话"), list):
             return {
                 "kind": "steer",

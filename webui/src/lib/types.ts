@@ -106,7 +106,10 @@ export interface Turn {
   idle?: boolean;
 }
 export type SessionState = "idle" | "queued" | "running" | "compacting" | "retrying";
+export type SubagentProfile = "general" | "researcher" | "engineer" | "writer" | "reviewer";
 export type SubagentState =
+  | "waiting"
+  | "queued"
   | "running"
   | "retrying"
   | "compacting"
@@ -114,15 +117,65 @@ export type SubagentState =
   | "step_limit"
   | "timeout"
   | "failed"
-  | "cancelled";
+  | "cancelled"
+  | "skipped";
+export type WorkflowState = "running" | "completed" | "partial" | "failed" | "cancelled";
 export interface QueuedSteer {
   source: string;
   text: string;
+}
+export interface ProgressCheckpoint {
+  stage: string;
+  percent?: number;
+  summary: string;
+  next_step?: string;
+  at: number;
+}
+export interface ArtifactRef {
+  path?: string;
+  generated_id?: string;
+  kind: string;
+  description: string;
+  producer_id: string;
+  producer_title: string;
+  created_at: number;
+}
+export interface BlackboardEntryIndex {
+  key: string;
+  summary: string;
+  author_id: string;
+  author_title: string;
+  tags: string[];
+  updated_at: number;
+  version: number;
+  size_bytes: number;
+  value?: Json;
+}
+export interface BlackboardSnapshot {
+  entries: BlackboardEntryIndex[];
+  artifacts: ArtifactRef[];
+  total_entries: number;
+  total_bytes: number;
+}
+export interface LiveExecution {
+  execution_id: string;
+  owner: string;
+  command_preview: string;
+  cwd: string;
+  started_at: number;
+  elapsed_seconds: number;
+  output_bytes: number;
+  output_tail: string;
+  state: "running" | "queued";
 }
 export interface SubagentSummary {
   subagent_id: string;
   scope_key: string;
   title: string;
+  profile?: SubagentProfile;
+  workflow_id?: string | null;
+  node_key?: string | null;
+  depends_on?: string[];
   state: SubagentState;
   turns: number;
   step: number;
@@ -140,13 +193,68 @@ export interface SubagentSummary {
   current_tool: string;
   current_tool_started_at: number | null;
   last_tool: string;
+  live_execution?: LiveExecution | null;
   model: string;
   context: TurnContext;
   retained_bytes: number;
   generated_ids: string[];
+  progress?: ProgressCheckpoint | null;
+  artifacts?: ArtifactRef[];
   pending_steers: number;
+  retry_count?: number;
+  consecutive_retries?: number;
+  last_request_error?: string;
   error: string;
   can_resume: boolean;
+}
+export interface WorkflowNodeSummary {
+  key: string;
+  subagent_id: string;
+  title: string;
+  profile: SubagentProfile;
+  state: SubagentState;
+  depends_on: string[];
+  step: number;
+  max_steps: number;
+  elapsed_seconds: number;
+  current_tool: string;
+  retry_count?: number;
+  consecutive_retries?: number;
+  last_request_error?: string;
+  error: string;
+  artifact_count: number;
+  stage?: string;
+  percent?: number;
+}
+export interface WorkflowSummary {
+  workflow_id: string;
+  scope_key: string;
+  title: string;
+  description: string;
+  state: WorkflowState;
+  failure_policy: string;
+  wake_policy: string;
+  max_parallel: number;
+  created_at: number;
+  updated_at: number;
+  finished_at: number | null;
+  elapsed_seconds: number;
+  counts: {
+    total: number;
+    completed: number;
+    running: number;
+    queued: number;
+    waiting: number;
+    failed: number;
+    skipped: number;
+  };
+  nodes: WorkflowNodeSummary[];
+  blackboard_entries: number;
+  artifact_count: number;
+}
+export interface WorkflowDetail extends WorkflowSummary {
+  subagents: SubagentSummary[];
+  blackboard: BlackboardSnapshot;
 }
 export interface RetainedSession {
   scope_key: string;
@@ -201,7 +309,16 @@ export type SessionEntry = EntryBase &
     | { kind: "knowledge"; files: { path: string; text: string }[] }
     | { kind: "history"; message: QQMessage }
     | { kind: "wake"; messages: QQMessage[]; notice: string }
-    | { kind: "task"; title: string; task: string; context_hint: string }
+    | {
+        kind: "task";
+        title: string;
+        task: string;
+        context_hint: string;
+        profile?: string;
+        workflow_id?: string;
+        node_key?: string;
+        upstream?: Json[];
+      }
     | { kind: "steer"; resume?: boolean; messages: QueuedSteer[] }
     | { kind: "media"; items: { type: string; mime: string; bytes: number }[] }
     | { kind: "notice"; messages: string[] }
@@ -227,6 +344,8 @@ export interface SessionDetail extends RetainedSession {
   version: number;
   pending_messages: QQMessage[];
   subagents?: SubagentSummary[];
+  workflows?: WorkflowSummary[];
+  blackboard?: BlackboardSnapshot | null;
   available_tools: string[];
   /** 与上次读取的会话和版本相同时为 null，沿用已有条目。 */
   entries: SessionEntry[] | null;
@@ -236,6 +355,8 @@ export interface SubagentDetail extends SubagentSummary {
   context_hint: string;
   report: string;
   version: number;
+  checkpoints?: ProgressCheckpoint[];
+  blackboard?: BlackboardSnapshot | null;
   queued_steers: QueuedSteer[];
   /** 与上次读取的版本相同时为 null，沿用已有条目。 */
   entries: SessionEntry[] | null;
@@ -254,6 +375,7 @@ export interface McpStatus {
   message?: string;
   error_type?: string;
   tools?: number;
+  deferred_tools?: number;
   excluded_tools?: { name: string; reason: string }[];
 }
 export interface TimerItem {
@@ -277,6 +399,7 @@ export interface RuntimeEnvelope {
   activity: Activity[];
   timers?: TimerItem[];
   subagents?: SubagentSummary[];
+  workflows?: WorkflowSummary[];
   napcat: {
     connected: string[];
     expected_bot_id: string;

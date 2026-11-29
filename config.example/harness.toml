@@ -16,6 +16,7 @@ event_queue_size = 128
 
 [runtime]
 concurrent_conversations = 4
+max_active_subagents = 12
 history_count = 60
 max_pending_conversations = 100
 max_pending_messages = 200
@@ -32,6 +33,7 @@ api_key = ""
 timeout = 600.0
 idle_timeout = 120.0
 max_retries = 10
+max_concurrent_requests = 0
 stream = true
 store_supported = true
 
@@ -65,6 +67,18 @@ min_tokens = 16000
 
 # 压缩模型；provider 留空时使用会话模型。
 [private.idle_compaction.model]
+provider = ""
+name = ""
+max_context_tokens = 128000
+
+# 后台子代理与多节点编排默认参数；model 留空时继承当前会话模型。
+[private.subagent]
+max_active = 4
+default_max_steps = 30
+default_timeout_seconds = 900.0
+stall_notice_seconds = 180.0
+
+[private.subagent.model]
 provider = ""
 name = ""
 max_context_tokens = 128000

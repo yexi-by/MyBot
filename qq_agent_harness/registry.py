@@ -24,8 +24,8 @@ _SEARCH_TOOL_NAME = "qq__search_tools"
 _SEARCH_TOOL_DEFINITION: JsonObject = {
     "name": _SEARCH_TOOL_NAME,
     "description": (
-        "搜索并加载未默认展示的 QQ 扩展工具（如群管禁言、踢人、头衔名片、发公告、群待办、"
-        "群相册、群文件管理、加群审批、AI 语音、收藏表情、修改资料或头像等）。"
+        "搜索并按需加载未默认展示的扩展工具（包括 QQ 群管禁言、踢人、头衔名片、发公告、群待办、"
+        "群相册、群文件管理、加群审批、AI 语音、收藏表情、修改资料或头像，以及大型 MCP 服务的按需工具）。"
         "可传入关键词或分类名称查找对应工具并获取完整参数定义；留空则列出当前会话可用的全部扩展工具。"
     ),
     "parameters": {
@@ -33,11 +33,11 @@ _SEARCH_TOOL_DEFINITION: JsonObject = {
         "properties": {
             "query": {
                 "type": "string",
-                "description": "搜索关键词（如“禁言”“公告”“头衔”“相册”“文件”）；留空列出全部可用扩展工具",
+                "description": "搜索关键词（如“禁言”“公告”“search”“scrape”）；留空列出全部可用扩展工具",
             },
             "category": {
                 "type": "string",
-                "description": "按分类筛选（可选，如 members、groups、notices、files、albums、contacts、account、utilities、system）",
+                "description": "按分类筛选（可选，如 members、groups、notices、files、albums、contacts、account、utilities、system、mcp.<服务名>）",
             },
         },
         "additionalProperties": False,
@@ -511,3 +511,22 @@ class ToolRegistry:
     def available(self, scope: ConversationScope) -> list[str]:
         """当前配置下该会话可调用的全部工具，按名称稳定排序。"""
         return [name for name, tool in sorted(self.tools.items()) if self.permitted(scope, tool)[0]]
+
+    def deferred_mcp_summary(
+        self,
+        scope: ConversationScope,
+        *,
+        tool_filter: Callable[[ToolDefinition], bool] | None = None,
+    ) -> list[tuple[str, int]]:
+        """汇总当前会话中处于按需懒加载状态的 MCP 服务名及其工具数量。"""
+        counts: dict[str, int] = {}
+        for tool in self.tools.values():
+            if not tool.deferred or not tool.category.startswith("mcp."):
+                continue
+            if tool_filter is not None and not tool_filter(tool):
+                continue
+            if not self.permitted(scope, tool)[0]:
+                continue
+            server = tool.category.removeprefix("mcp.")
+            counts[server] = counts.get(server, 0) + 1
+        return sorted(counts.items())

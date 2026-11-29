@@ -409,7 +409,11 @@ function McpDetail({
           </Banner>
         ) : null}
         {status?.state === "connected" && (
-          <p className="muted small">已发现 {status.tools ?? discovered.length} 个工具，可在会话的能力权限中开放。</p>
+          <p className="muted small">
+            已发现 {status.tools ?? discovered.length} 个工具
+            {status.deferred_tools ? `（其中 ${status.deferred_tools} 个按需懒加载）` : ""}
+            ，可在会话的能力权限中开放。
+          </p>
         )}
         <ConfigSection def={mcpConnectionSection} base={base} />
         <ConfigSection def={mcpSecretsSection} base={base} />

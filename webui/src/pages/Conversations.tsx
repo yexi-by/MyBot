@@ -47,6 +47,8 @@ import {
   limitsSection,
   promptsSection,
   sessionModelSection,
+  subagentModelSection,
+  subagentSection,
   wakeSection,
 } from "../schema/fields";
 
@@ -628,6 +630,8 @@ function ConversationDetail({ route }: { route: ConversationRoute }) {
   const model = object(conversation.model);
   const idle = object(conversation.idle_compaction);
   const compactor = object(idle.model);
+  const subagentCfg = object(conversation.subagent);
+  const subagentModel = object(subagentCfg.model);
   const hasProviders = Object.keys(object(state.draft.providers)).length > 0;
   const budget = typeof model.max_context_tokens === "number" ? model.max_context_tokens : 0;
   const target =
@@ -674,6 +678,7 @@ function ConversationDetail({ route }: { route: ConversationRoute }) {
     { id: "section-prompts", label: "提示词" },
     { id: "section-session-model", label: "模型" },
     { id: "section-idle-compaction", label: "闲时压缩" },
+    { id: "section-subagent", label: "子代理" },
     { id: "section-permissions", label: "能力权限" },
   ];
 
@@ -816,6 +821,11 @@ function ConversationDetail({ route }: { route: ConversationRoute }) {
             压缩模型还没有填写模型名称，闲时压缩会暂时使用会话模型。
           </Banner>
         )}
+        {!!subagentModel.provider && !subagentModel.name && (
+          <Banner tone="warning" icon={CircleAlert}>
+            子代理模型还没有填写模型名称，后台子代理会暂时沿用会话模型。
+          </Banner>
+        )}
 
         {kind === "private" ? (
           <p className="muted small">私聊中的每条消息都会唤醒 Agent，不需要唤醒关键词。</p>
@@ -873,6 +883,8 @@ function ConversationDetail({ route }: { route: ConversationRoute }) {
         />
         <ConfigSection def={idleCompactionSection} base={[...base, "idle_compaction"]} />
         <ConfigSection def={compactionModelSection} base={[...base, "idle_compaction", "model"]} />
+        <ConfigSection def={subagentSection} base={[...base, "subagent"]} />
+        <ConfigSection def={subagentModelSection} base={[...base, "subagent", "model"]} />
 
         <div id="section-permissions">
           <PermissionEditor base={base} kind={kind} />

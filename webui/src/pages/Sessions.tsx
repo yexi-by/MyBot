@@ -8,11 +8,13 @@ import {
   ChevronUp,
   CircleAlert,
   CircleStop,
+  GitBranch,
   Play,
   RotateCcw,
   ScrollText,
   Send,
   SlidersHorizontal,
+  Terminal,
 } from "lucide-react";
 import { Badge, Banner, Button, EmptyState, Meter, Spinner, StatusDot } from "../components/primitives";
 import { CopyButton, DetailHeader, MasterDetail, QQAvatar, SearchInput } from "../components/shell";
@@ -25,30 +27,43 @@ import {
   formatRelative,
   parseScopeKey,
 } from "../lib/format";
-import { resultStatus, subagentState, turnState, usageSources } from "../lib/labels";
+import {
+  resultStatus,
+  subagentProfileLabel,
+  subagentState,
+  turnState,
+  usageSources,
+  workflowState,
+} from "../lib/labels";
 import { linkHandler, navigate, prefersReducedMotion } from "../lib/navigation";
 import { runtimeResource, toolsResource, useGroupNames, useResource } from "../lib/resource";
 import {
   groupEntries,
   isBusy,
   isSubagentActive,
+  isSubagentExecuting,
   messageText,
   pretty,
   resetSession,
   sendPreview,
   sendSubagentInstruction,
+  sendWorkflowInstruction,
   senderLabel,
   sessionRoute,
   stopSubagent,
   stopTurn,
+  stopWorkflow,
   subagentRoute,
   useSessionDetail,
   useSubagentDetail,
+  useWorkflowDetail,
 } from "../lib/sessions";
 import type { TimelineBlock } from "../lib/sessions";
 import { object } from "../lib/types";
 import type {
+  BlackboardSnapshot,
   Json,
+  LiveExecution,
   QQMessage,
   RuntimeEnvelope,
   SessionCapacity,
@@ -57,6 +72,7 @@ import type {
   SubagentDetail,
   SubagentSummary,
   ToolOutcome,
+  WorkflowSummary,
 } from "../lib/types";
 import type { Tone } from "../lib/ui";
 import type { Route } from "../routes";
@@ -307,6 +323,7 @@ function CallEntry({
   tools,
   scopeKey,
   subagentsById,
+  workflowsById,
   onSubagentChanged,
 }: {
   entry: EntryOf<"call">;
@@ -314,6 +331,7 @@ function CallEntry({
   tools: Map<string, string>;
   scopeKey?: string;
   subagentsById?: Map<string, SubagentSummary>;
+  workflowsById?: Map<string, WorkflowSummary>;
   onSubagentChanged?: () => void;
 }) {
   const preview = sendPreview(entry.name, entry.arguments);
@@ -327,16 +345,28 @@ function CallEntry({
         : "";
   const elapsed = entry.result_at !== null && entry.at !== null ? entry.result_at - entry.at : null;
   const status = entry.result ? resultStatus(entry.result.status) : null;
-  const linkedSubId = entry.name.startsWith("subagent__")
-    ? typeof resultData.subagent_id === "string"
-      ? resultData.subagent_id
-      : typeof args.subagent_id === "string"
-        ? args.subagent_id
+  const explicitSubArg = typeof args.subagent_id === "string" && args.subagent_id.trim() !== "";
+  const linkedWorkflowId = entry.name.startsWith("subagent__")
+    ? typeof args.workflow_id === "string" && args.workflow_id.trim() !== ""
+      ? args.workflow_id
+      : !explicitSubArg && typeof resultData.workflow_id === "string"
+        ? resultData.workflow_id
         : ""
     : "";
+  const linkedWf = linkedWorkflowId ? workflowsById?.get(linkedWorkflowId) : undefined;
+  const linkedWfState = linkedWf ? workflowState(linkedWf.state) : null;
+  const linkedSubId =
+    !linkedWorkflowId && entry.name.startsWith("subagent__")
+      ? typeof resultData.subagent_id === "string"
+        ? resultData.subagent_id
+        : typeof args.subagent_id === "string"
+          ? args.subagent_id
+          : ""
+      : "";
   const linkedSub = linkedSubId ? subagentsById?.get(linkedSubId) : undefined;
   const linkedState = linkedSub ? subagentState(linkedSub.state) : null;
   const linkedActive = linkedSub ? isSubagentActive(linkedSub.state) : false;
+  const linkedExecuting = linkedSub ? isSubagentExecuting(linkedSub.state) : false;
   const linkedHref = linkedSubId && scopeKey ? subagentRoute(scopeKey, linkedSubId) : "";
   return (
     <li className="qq-chat-item is-bot">
@@ -357,6 +387,63 @@ function CallEntry({
           </div>
           {preview !== null && <p className="entry-text entry-quote">{preview || "（空消息）"}</p>}
           {target && <p className="tiny muted">目标：{target}</p>}
+          {linkedWorkflowId && (
+            <div className="subagent-inline-card workflow-inline-card">
+              <div className="subagent-inline-main">
+                <span className="subagent-inline-title">
+                  <GitBranch size={14} aria-hidden="true" />
+                  <span>{linkedWf?.title || linkedWorkflowId}</span>
+                  {linkedWfState && <Badge tone={linkedWfState.tone}>{linkedWfState.text}</Badge>}
+                </span>
+                <span className="tiny muted num">
+                  {linkedWf ? (
+                    <>
+                      {linkedWf.counts.completed}/{linkedWf.counts.total} 节点完成 · 耗时{" "}
+                      {formatDuration(linkedWf.elapsed_seconds)}
+                    </>
+                  ) : (
+                    `${linkedWorkflowId}（可能已被回收）`
+                  )}
+                </span>
+                {linkedWf && scopeKey && (
+                  <div className="workflow-nodes">
+                    {linkedWf.nodes.map((node) => {
+                      const nst = subagentState(node.state);
+                      const href = subagentRoute(scopeKey, node.subagent_id);
+                      return (
+                        <a
+                          key={node.subagent_id}
+                          href={href}
+                          onClick={linkHandler(href)}
+                          className={"workflow-node-chip tone-" + nst.tone}
+                          title={`${node.title} · ${nst.text}`}
+                        >
+                          <StatusDot tone={nst.tone} />
+                          <span className="mono">{node.key}</span>
+                          <span className="workflow-node-meta">{node.stage || nst.text}</span>
+                        </a>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+              {linkedWf && linkedWf.state === "running" && (
+                <div className="subagent-inline-actions">
+                  <Button
+                    size="sm"
+                    variant="danger-ghost"
+                    icon={CircleStop}
+                    onClick={async () => {
+                      await stopWorkflow(linkedWf.workflow_id, linkedWf.title);
+                      onSubagentChanged?.();
+                    }}
+                  >
+                    停止工作流
+                  </Button>
+                </div>
+              )}
+            </div>
+          )}
           {linkedSubId && linkedHref && (
             <div className="subagent-inline-card">
               <div className="subagent-inline-main">
@@ -364,12 +451,16 @@ function CallEntry({
                   <Bot size={14} aria-hidden="true" />
                   <span>{linkedSub?.title || linkedSubId}</span>
                   {linkedState && <Badge tone={linkedState.tone}>{linkedState.text}</Badge>}
+                  {linkedSub?.profile && linkedSub.profile !== "general" && (
+                    <Badge>{subagentProfileLabel(linkedSub.profile)}</Badge>
+                  )}
                 </span>
                 <span className="tiny muted num">
                   {linkedSub ? (
                     <>
                       {linkedSub.step}/{linkedSub.max_steps} 步 · 耗时 {formatDuration(linkedSub.elapsed_seconds)}
-                      {linkedActive && linkedSub.current_tool ? ` · 执行 ${linkedSub.current_tool}` : ""}
+                      {linkedSub.progress?.stage ? ` · ${linkedSub.progress.stage}` : ""}
+                      {linkedExecuting && linkedSub.current_tool ? ` · 执行 ${linkedSub.current_tool}` : ""}
                     </>
                   ) : (
                     `${linkedSubId}（可能已被回收）`
@@ -430,6 +521,7 @@ function EntryView({
   tools,
   scopeKey,
   subagentsById,
+  workflowsById,
   onSubagentChanged,
 }: {
   entry: SessionEntry;
@@ -437,6 +529,7 @@ function EntryView({
   tools: Map<string, string>;
   scopeKey?: string;
   subagentsById?: Map<string, SubagentSummary>;
+  workflowsById?: Map<string, WorkflowSummary>;
   onSubagentChanged?: () => void;
 }) {
   switch (entry.kind) {
@@ -456,9 +549,16 @@ function EntryView({
           {entry.notice && <p className="small session-warning-text">{entry.notice}</p>}
         </li>
       );
-    case "task":
+    case "task": {
+      const meta = [
+        entry.title,
+        entry.profile,
+        entry.workflow_id && entry.node_key ? `${entry.workflow_id}/${entry.node_key}` : entry.workflow_id,
+      ]
+        .filter(Boolean)
+        .join(" · ");
       return (
-        <Entry label="委派任务" note={entry.title || undefined} tone="accent" at={entry.at}>
+        <Entry label="委派任务" note={meta || undefined} tone="accent" at={entry.at}>
           <p className="entry-text">{entry.task}</p>
           {entry.context_hint && (
             <details className="entry-details">
@@ -466,8 +566,12 @@ function EntryView({
               <pre className="entry-pre">{entry.context_hint}</pre>
             </details>
           )}
+          {entry.upstream && entry.upstream.length > 0 && (
+            <JsonBlock label={`上游依赖成果（${entry.upstream.length} 项）`} value={entry.upstream} />
+          )}
         </Entry>
       );
+    }
     case "steer":
       return (
         <Entry label={entry.resume ? "续跑指令" : "运行中纠偏"} tone="accent" at={entry.at}>
@@ -550,6 +654,7 @@ function EntryView({
           tools={tools}
           scopeKey={scopeKey}
           subagentsById={subagentsById}
+          workflowsById={workflowsById}
           onSubagentChanged={onSubagentChanged}
         />
       );
@@ -588,6 +693,7 @@ function TurnSection({
   tools,
   scopeKey,
   subagentsById,
+  workflowsById,
   onSubagentChanged,
 }: {
   block: Extract<TimelineBlock, { type: "turn" }>;
@@ -596,6 +702,7 @@ function TurnSection({
   tools: Map<string, string>;
   scopeKey?: string;
   subagentsById?: Map<string, SubagentSummary>;
+  workflowsById?: Map<string, WorkflowSummary>;
   onSubagentChanged?: () => void;
 }) {
   const boundary = block.entries.find((entry): entry is EntryOf<"boundary"> => entry.kind === "boundary");
@@ -649,6 +756,7 @@ function TurnSection({
               tools={tools}
               scopeKey={scopeKey}
               subagentsById={subagentsById}
+              workflowsById={workflowsById}
               onSubagentChanged={onSubagentChanged}
             />
           ),
@@ -664,6 +772,7 @@ function StandaloneEntry({
   tools,
   scopeKey,
   subagentsById,
+  workflowsById,
   onSubagentChanged,
 }: {
   entry: SessionEntry;
@@ -671,6 +780,7 @@ function StandaloneEntry({
   tools: Map<string, string>;
   scopeKey?: string;
   subagentsById?: Map<string, SubagentSummary>;
+  workflowsById?: Map<string, WorkflowSummary>;
   onSubagentChanged?: () => void;
 }) {
   if (entry.kind === "system")
@@ -717,6 +827,7 @@ function StandaloneEntry({
         tools={tools}
         scopeKey={scopeKey}
         subagentsById={subagentsById}
+        workflowsById={workflowsById}
         onSubagentChanged={onSubagentChanged}
       />
     </ol>
@@ -736,6 +847,7 @@ function Timeline({
   botId,
   scopeKey,
   subagentsById,
+  workflowsById,
   onSubagentChanged,
   title = "保留的上下文",
   emptyTitle,
@@ -748,6 +860,7 @@ function Timeline({
   botId: string;
   scopeKey?: string;
   subagentsById?: Map<string, SubagentSummary>;
+  workflowsById?: Map<string, WorkflowSummary>;
   onSubagentChanged?: () => void;
   title?: string;
   emptyTitle?: string;
@@ -822,6 +935,7 @@ function Timeline({
             tools={tools}
             scopeKey={scopeKey}
             subagentsById={subagentsById}
+            workflowsById={workflowsById}
             onSubagentChanged={onSubagentChanged}
             current={
               active &&
@@ -837,6 +951,7 @@ function Timeline({
             tools={tools}
             scopeKey={scopeKey}
             subagentsById={subagentsById}
+            workflowsById={workflowsById}
             onSubagentChanged={onSubagentChanged}
           />
         ),
@@ -849,6 +964,386 @@ function Timeline({
         </button>
       )}
     </section>
+  );
+}
+
+function BlackboardBlock({
+  board,
+  title = "共享黑板与工件",
+  defaultOpen = false,
+}: {
+  board: BlackboardSnapshot | null | undefined;
+  title?: string;
+  defaultOpen?: boolean;
+}) {
+  if (!board || (board.entries.length === 0 && board.artifacts.length === 0)) return null;
+  return (
+    <div className="session-block">
+      <h3>
+        {title}
+        <span className="count">{board.entries.length + board.artifacts.length}</span>
+        {board.total_bytes > 0 && (
+          <span className="tiny muted num">{formatBytes(board.total_bytes, "binary")}</span>
+        )}
+      </h3>
+      {board.artifacts.length > 0 && (
+        <ul className="artifact-list">
+          {board.artifacts.map((art, index) => (
+            <li key={`${art.path || art.generated_id}:${index}`} className="artifact-item">
+              <Badge>{art.kind}</Badge>
+              <span className="mono small">{art.path || art.generated_id}</span>
+              {art.description && <span className="tiny muted">{art.description}</span>}
+              {art.producer_title && <span className="tiny muted">· {art.producer_title}</span>}
+            </li>
+          ))}
+        </ul>
+      )}
+      {board.entries.length > 0 && (
+        <details className="entry-details" open={defaultOpen}>
+          <summary>共享黑板条目（{board.entries.length} 项）</summary>
+          <ul className="checkpoint-list">
+            {board.entries.map((entry) => (
+              <li key={entry.key} className="checkpoint-item">
+                <div className="checkpoint-head">
+                  <span className="mono small">{entry.key}</span>
+                  <span className="tiny muted num">v{entry.version} · {formatBytes(entry.size_bytes)}</span>
+                  {entry.author_title && <span className="tiny muted">· {entry.author_title}</span>}
+                  {entry.tags.length > 0 &&
+                    entry.tags.map((tag) => (
+                      <Badge key={tag}>{tag}</Badge>
+                    ))}
+                </div>
+                {entry.summary && <p className="tiny secondary">{entry.summary}</p>}
+                {entry.value !== undefined && (
+                  <pre className="entry-pre board-entry-value">{pretty(entry.value)}</pre>
+                )}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+    </div>
+  );
+}
+
+const failurePolicyLabels: Record<string, string> = {
+  fail_fast_dependents: "失败跳过下游",
+  abort_all: "失败中止全部",
+  continue_partial: "容错继续汇总",
+};
+
+const wakePolicyLabels: Record<string, string> = {
+  on_complete: "收敛后单次唤醒",
+  on_failure_or_complete: "失败或收敛时唤醒",
+  each_node: "逐节点唤醒",
+  silent: "静默不唤醒",
+};
+
+function WorkflowCard({
+  scopeKey,
+  wf,
+  onChanged,
+}: {
+  scopeKey: string;
+  wf: WorkflowSummary;
+  onChanged: () => void;
+}) {
+  const st = workflowState(wf.state);
+  const running = wf.state === "running";
+  const [expanded, setExpanded] = useState(false);
+  const [showBroadcast, setShowBroadcast] = useState(false);
+  const [steerText, setSteerText] = useState("");
+  const [sending, setSending] = useState(false);
+
+  const signal = `${wf.state}:${wf.updated_at}:${wf.counts.completed}:${wf.blackboard_entries}:${wf.artifact_count}`;
+  const {
+    detail,
+    missing: detailMissing,
+    loading: detailLoading,
+    error: detailError,
+    refresh: refreshDetail,
+  } = useWorkflowDetail(expanded ? wf.workflow_id : null, signal);
+  const detailSubagentsById = useMemo(
+    () => new Map((detail?.subagents ?? []).map((item) => [item.subagent_id, item])),
+    [detail?.subagents],
+  );
+
+  const submitBroadcast = async () => {
+    const trimmed = steerText.trim();
+    if (!trimmed || sending) return;
+    setSending(true);
+    try {
+      const result = await sendWorkflowInstruction(wf.workflow_id, trimmed);
+      if (result) {
+        setSteerText("");
+        setShowBroadcast(false);
+        onChanged();
+        if (expanded) refreshDetail();
+      }
+    } finally {
+      setSending(false);
+    }
+  };
+
+  return (
+    <li className="workflow-card">
+      <div className="workflow-card-head">
+        <QQAvatar kind="icon" icon={GitBranch} name={wf.title} size="md" tone={st.tone} />
+        <div className="workflow-card-main">
+          <div className="subagent-list-title">
+            <span>{wf.title}</span>
+            <Badge tone={st.tone}>{st.text}</Badge>
+            <span className="tiny muted num">
+              {wf.counts.completed}/{wf.counts.total} 节点
+            </span>
+          </div>
+          <div className="subagent-list-meta tiny muted num">
+            <span className="mono">{wf.workflow_id}</span>
+            {" · 耗时 "}
+            {formatDuration(wf.elapsed_seconds)}
+            {wf.artifact_count > 0 ? ` · ${wf.artifact_count} 工件` : ""}
+            {wf.blackboard_entries > 0 ? ` · 黑板 ${wf.blackboard_entries} 项` : ""}
+          </div>
+        </div>
+        <div className="workflow-card-actions">
+          <Button
+            size="sm"
+            variant="ghost"
+            icon={expanded ? ChevronUp : ChevronDown}
+            onClick={() => setExpanded((open) => !open)}
+          >
+            {expanded ? "收起详情" : "展开详情"}
+          </Button>
+          {running && (
+            <Button
+              size="sm"
+              icon={Send}
+              onClick={() => setShowBroadcast((open) => !open)}
+            >
+              广播纠偏
+            </Button>
+          )}
+          {running && (
+            <Button
+              size="sm"
+              variant="danger-ghost"
+              icon={CircleStop}
+              onClick={async () => {
+                await stopWorkflow(wf.workflow_id, wf.title);
+                onChanged();
+                if (expanded) refreshDetail();
+              }}
+            >
+              停止工作流
+            </Button>
+          )}
+        </div>
+      </div>
+      <div className="workflow-nodes">
+        {wf.nodes.map((node) => {
+          const nst = subagentState(node.state);
+          const href = subagentRoute(scopeKey, node.subagent_id);
+          const retryCount = node.retry_count ?? 0;
+          const consec = node.consecutive_retries ?? 0;
+          return (
+            <a
+              key={node.subagent_id}
+              href={href}
+              onClick={linkHandler(href)}
+              className={"workflow-node-chip tone-" + nst.tone}
+              title={
+                `${node.title}（${subagentProfileLabel(node.profile)}）· ${nst.text}` +
+                (node.depends_on.length > 0 ? ` · 依赖 ${node.depends_on.join(", ")}` : "") +
+                (node.stage ? ` · ${node.stage}` : "") +
+                (retryCount > 0 ? ` · 重试 ${retryCount} 次` : "") +
+                (node.last_request_error ? ` · ${node.last_request_error}` : "") +
+                (node.error ? ` · ${node.error}` : "")
+              }
+            >
+              <StatusDot tone={nst.tone} />
+              <span className="mono">{node.key}</span>
+              <span className="workflow-node-meta">
+                {node.stage
+                  ? node.stage + (node.percent !== undefined ? ` ${node.percent}%` : "")
+                  : nst.text}
+              </span>
+              {(consec > 0 || retryCount > 0) && (
+                <Badge tone="warning">{consec > 0 ? `重试 ${consec}` : `重试 ${retryCount}`}</Badge>
+              )}
+            </a>
+          );
+        })}
+      </div>
+      {running && showBroadcast && (
+        <div className="workflow-broadcast">
+          <div className="workflow-broadcast-head">
+            <span className="small">向工作流全部活跃/等待节点广播纠偏指令</span>
+            <span className="tiny muted">Ctrl+Enter 发送，正在运行的节点会在当前工具调用后优先响应</span>
+          </div>
+          <textarea
+            className="subagent-control-input"
+            rows={2}
+            value={steerText}
+            disabled={sending}
+            placeholder="例如：优先保留原始时间戳，跳过无关附录分析，尽快汇总写入共享黑板…"
+            onChange={(event) => setSteerText(event.target.value)}
+            onKeyDown={(event) => {
+              if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+                event.preventDefault();
+                void submitBroadcast();
+              }
+            }}
+          />
+          <div className="subagent-control-foot">
+            <span className="grow" />
+            <Button size="sm" variant="ghost" disabled={sending} onClick={() => setShowBroadcast(false)}>
+              取消
+            </Button>
+            <Button
+              size="sm"
+              variant="primary"
+              icon={Send}
+              loading={sending}
+              disabled={!steerText.trim()}
+              onClick={() => void submitBroadcast()}
+            >
+              发送广播纠偏
+            </Button>
+          </div>
+        </div>
+      )}
+      {expanded && (
+        <div className="workflow-detail-panel">
+          {detailLoading && !detail ? (
+            <div className="workflow-detail-loading">
+              <Spinner label="正在加载工作流详情…" />
+            </div>
+          ) : detailMissing && !detail ? (
+            <p className="muted small">该工作流记录已不存在或已被内存回收。</p>
+          ) : detailError && !detail ? (
+            <p className="danger-text small" role="alert">
+              读取工作流详情失败：{detailError}
+            </p>
+          ) : detail ? (
+            <>
+              {detail.description && <p className="small secondary">{detail.description}</p>}
+              <div className="chips">
+                <span className="chip">
+                  失败策略：{failurePolicyLabels[detail.failure_policy] ?? detail.failure_policy}
+                </span>
+                <span className="chip">
+                  唤醒策略：{wakePolicyLabels[detail.wake_policy] ?? detail.wake_policy}
+                </span>
+                <span className="chip num">节点并行上限：{detail.max_parallel}</span>
+              </div>
+              <div className="workflow-dag-section">
+                <h4 className="tiny muted">节点依赖关系与进度</h4>
+                <ul className="workflow-dag-list">
+                  {detail.nodes.map((node) => {
+                    const nst = subagentState(node.state);
+                    const href = subagentRoute(scopeKey, node.subagent_id);
+                    const retryCount = node.retry_count ?? 0;
+                    const consec = node.consecutive_retries ?? 0;
+                    const live = detailSubagentsById.get(node.subagent_id)?.live_execution ?? null;
+                    const showLastRequestError =
+                      Boolean(node.last_request_error) &&
+                      (!node.error || !node.error.includes(node.last_request_error ?? ""));
+                    return (
+                      <li key={node.subagent_id} className="workflow-dag-row">
+                        <div className="workflow-dag-main">
+                          <StatusDot tone={nst.tone} />
+                          <a href={href} onClick={linkHandler(href)} className="mono small workflow-dag-link">
+                            {node.key}
+                          </a>
+                          <span className="small">{node.title}</span>
+                          <Badge tone={nst.tone}>{nst.text}</Badge>
+                          {node.profile !== "general" && (
+                            <Badge>{subagentProfileLabel(node.profile)}</Badge>
+                          )}
+                          {(consec > 0 || retryCount > 0) && (
+                            <Badge tone="warning">
+                              {consec > 0 ? `连续重试 ${consec}` : `模型重试 ${retryCount} 次`}
+                            </Badge>
+                          )}
+                        </div>
+                        <div className="workflow-dag-meta tiny muted num">
+                          {node.depends_on.length > 0 ? (
+                            <span className="workflow-dag-deps">
+                              依赖 ←{" "}
+                              {node.depends_on.map((dep) => (
+                                <code key={dep} className="workflow-dep-tag">
+                                  {dep}
+                                </code>
+                              ))}
+                            </span>
+                          ) : (
+                            <span>入口节点</span>
+                          )}
+                          <span>
+                            {node.step}/{node.max_steps} 步 · {formatDuration(node.elapsed_seconds)}
+                          </span>
+                          {node.current_tool && <span className="mono">执行 {node.current_tool}</span>}
+                          {node.stage && <span>阶段：{node.stage}</span>}
+                        </div>
+                        {live && (
+                          <div className="live-exec-box">
+                            <code className="live-exec-cmd">
+                              {live.state === "queued" ? "[排队] " : ""}
+                              {live.command_preview}
+                            </code>
+                            {live.state !== "queued" && live.output_tail && (
+                              <pre className="entry-pre live-exec-tail">{live.output_tail}</pre>
+                            )}
+                          </div>
+                        )}
+                        {node.error && <p className="tiny session-warning-text">{node.error}</p>}
+                        {showLastRequestError && (
+                          <p className="tiny session-warning-text">
+                            最近模型请求异常：{node.last_request_error}
+                          </p>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+              <BlackboardBlock
+                board={detail.blackboard}
+                title="工作流共享黑板与工件"
+                defaultOpen
+              />
+            </>
+          ) : null}
+        </div>
+      )}
+    </li>
+  );
+}
+
+function SessionWorkflows({
+  scopeKey,
+  workflows,
+  onChanged,
+}: {
+  scopeKey: string;
+  workflows: WorkflowSummary[];
+  onChanged: () => void;
+}) {
+  if (!workflows.length) return null;
+  const activeCount = workflows.filter((wf) => wf.state === "running").length;
+  return (
+    <div className="session-block">
+      <h3>
+        多子代理工作流
+        <span className="count">{workflows.length}</span>
+        {activeCount > 0 && <Badge tone="accent">{activeCount} 个运行中</Badge>}
+      </h3>
+      <ul className="workflow-list">
+        {workflows.map((wf) => (
+          <WorkflowCard key={wf.workflow_id} scopeKey={scopeKey} wf={wf} onChanged={onChanged} />
+        ))}
+      </ul>
+    </div>
   );
 }
 
@@ -868,13 +1363,17 @@ function SessionSubagents({
       <h3>
         后台子代理
         <span className="count">{subagents.length}</span>
-        {activeCount > 0 && <Badge tone="accent">{activeCount} 个运行中</Badge>}
+        {activeCount > 0 && <Badge tone="accent">{activeCount} 个活跃</Badge>}
       </h3>
       <ul className="subagent-list">
         {subagents.map((item) => {
           const st = subagentState(item.state);
           const active = isSubagentActive(item.state);
+          const executing = isSubagentExecuting(item.state);
           const href = subagentRoute(scopeKey, item.subagent_id);
+          const retryCount = item.retry_count ?? 0;
+          const consec = item.consecutive_retries ?? 0;
+          const liveCmd = executing ? item.live_execution?.command_preview : "";
           return (
             <li key={item.subagent_id} className="subagent-list-row">
               <QQAvatar kind="icon" icon={Bot} name={item.title} size="md" tone={st.tone} />
@@ -884,15 +1383,29 @@ function SessionSubagents({
                     {item.title}
                   </a>
                   <Badge tone={st.tone}>{st.text}</Badge>
+                  {item.profile && item.profile !== "general" && (
+                    <Badge>{subagentProfileLabel(item.profile)}</Badge>
+                  )}
+                  {(consec > 0 || retryCount > 0) && (
+                    <Badge tone="warning">
+                      {consec > 0 ? `连续重试 ${consec}` : `模型重试 ${retryCount} 次`}
+                    </Badge>
+                  )}
                   <span className="tiny muted num">
                     {item.step}/{item.max_steps} 步
                   </span>
                 </div>
                 <div className="subagent-list-meta tiny muted num">
                   <span className="mono">{item.subagent_id}</span>
+                  {item.node_key ? ` · 节点 ${item.node_key}` : ""}
                   {" · 耗时 "}
                   {formatDuration(item.elapsed_seconds)}
-                  {active && item.current_tool ? ` · 执行 ${item.current_tool}` : ""}
+                  {item.progress?.stage
+                    ? ` · ${item.progress.stage}${item.progress.percent !== undefined ? ` (${item.progress.percent}%)` : ""}`
+                    : ""}
+                  {executing && item.current_tool ? ` · 执行 ${item.current_tool}` : ""}
+                  {liveCmd ? ` (${liveCmd.slice(0, 60)}${liveCmd.length > 60 ? "…" : ""})` : ""}
+                  {item.last_request_error ? ` · 最近请求异常：${item.last_request_error}` : ""}
                   {!active && item.finished_at ? ` · 结束于 ${formatRelative(item.finished_at)}` : ""}
                   {item.context?.input_tokens ? ` · ${formatNumber(item.context.input_tokens)} token` : ""}
                 </div>
@@ -937,6 +1450,7 @@ function SessionSummary({
   const used = context.input_tokens ?? 0;
   const available = detail.available_tools;
   const subagents = detail.subagents ?? [];
+  const workflows = detail.workflows ?? [];
   const hitRatio =
     context.prompt_tokens_total && context.prompt_tokens_total > 0 && context.cached_tokens_total
       ? Math.round((context.cached_tokens_total / context.prompt_tokens_total) * 100)
@@ -1006,9 +1520,13 @@ function SessionSummary({
           </dd>
         </div>
       </dl>
+      {workflows.length > 0 && (
+        <SessionWorkflows scopeKey={scopeKey} workflows={workflows} onChanged={onSubagentChanged} />
+      )}
       {subagents.length > 0 && (
         <SessionSubagents scopeKey={scopeKey} subagents={subagents} onChanged={onSubagentChanged} />
       )}
+      <BlackboardBlock board={detail.blackboard} title="会话共享黑板与工件" />
       {detail.pending_messages.length > 0 && (
         <div className="session-block">
           <h3>排队中的唤醒消息 · {detail.pending_messages.length}</h3>
@@ -1066,8 +1584,18 @@ function SessionView({ scopeKey, runtime }: { scopeKey: string; runtime: Runtime
     () => (runtime?.subagents ?? []).filter((item) => item.scope_key === scopeKey),
     [runtime?.subagents, scopeKey],
   );
+  const runtimeWorkflows = useMemo(
+    () => (runtime?.workflows ?? []).filter((item) => item.scope_key === scopeKey),
+    [runtime?.workflows, scopeKey],
+  );
   const subSignal = runtimeSubs
-    .map((item) => `${item.subagent_id}:${item.state}:${item.step}:${item.updated_at}`)
+    .map(
+      (item) =>
+        `${item.subagent_id}:${item.state}:${item.step}:${item.updated_at}:${item.retry_count ?? 0}:${item.live_execution?.output_bytes ?? 0}`,
+    )
+    .join(",");
+  const wfSignal = runtimeWorkflows
+    .map((item) => `${item.workflow_id}:${item.state}:${item.counts.completed}:${item.updated_at}`)
     .join(",");
   const { detail, missing, error, refresh } = useSessionDetail(
     scopeKey,
@@ -1079,6 +1607,7 @@ function SessionView({ scopeKey, runtime }: { scopeKey: string; runtime: Runtime
       summary?.active_subagents,
       preparing,
       subSignal,
+      wfSignal,
     ].join("|"),
   );
   const subagentsById = useMemo(() => {
@@ -1087,6 +1616,12 @@ function SessionView({ scopeKey, runtime }: { scopeKey: string; runtime: Runtime
     for (const item of detail?.subagents ?? []) map.set(item.subagent_id, item);
     return map;
   }, [runtimeSubs, detail?.subagents]);
+  const workflowsById = useMemo(() => {
+    const map = new Map<string, WorkflowSummary>();
+    for (const item of runtimeWorkflows) map.set(item.workflow_id, item);
+    for (const item of detail?.workflows ?? []) map.set(item.workflow_id, item);
+    return map;
+  }, [runtimeWorkflows, detail?.workflows]);
   const scope = parseScopeKey(scopeKey);
   const back = { to: "/sessions", label: "会话列表" };
   const title = scopeLabel(scopeKey, groups);
@@ -1214,8 +1749,33 @@ function SessionView({ scopeKey, runtime }: { scopeKey: string; runtime: Runtime
           botId={botId}
           scopeKey={scopeKey}
           subagentsById={subagentsById}
+          workflowsById={workflowsById}
           onSubagentChanged={refresh}
         />
+      </div>
+    </div>
+  );
+}
+
+function LiveExecutionBlock({ live }: { live: LiveExecution }) {
+  const queued = live.state === "queued";
+  return (
+    <div className="session-block">
+      <h3>
+        <Terminal size={14} aria-hidden="true" />
+        <span>实时工作区命令</span>
+        <Badge tone={queued ? "warning" : "accent"}>{queued ? "等待执行槽位" : "运行中"}</Badge>
+        <span className="tiny muted num">
+          已耗时 {formatDuration(live.elapsed_seconds)}
+          {!queued && ` · 已输出 ${formatBytes(live.output_bytes)}`}
+          {live.cwd ? ` · 目录 ${live.cwd}` : ""}
+        </span>
+      </h3>
+      <div className="live-exec-box">
+        <code className="live-exec-cmd">{live.command_preview}</code>
+        {!queued && (
+          <pre className="entry-pre live-exec-tail">{live.output_tail || "（尚无输出）"}</pre>
+        )}
       </div>
     </div>
   );
@@ -1225,7 +1785,11 @@ function SubagentSummaryCard({ detail }: { detail: SubagentDetail }) {
   const context = detail.context;
   const max = context.max_tokens ?? 0;
   const used = context.input_tokens ?? 0;
-  const active = isSubagentActive(detail.state);
+  const executing = isSubagentExecuting(detail.state);
+  const checkpoints = detail.checkpoints ?? [];
+  const artifacts = detail.artifacts ?? [];
+  const retryTotal = detail.retry_count ?? context.retry_count ?? 0;
+  const consecRetries = detail.consecutive_retries ?? 0;
   const hitRatio =
     context.prompt_tokens_total && context.prompt_tokens_total > 0 && context.cached_tokens_total
       ? Math.round((context.cached_tokens_total / context.prompt_tokens_total) * 100)
@@ -1265,22 +1829,23 @@ function SubagentSummaryCard({ detail }: { detail: SubagentDetail }) {
           <dt>运行时长</dt>
           <dd className="num">
             {formatDuration(detail.elapsed_seconds)}
-            {active && detail.idle_seconds >= 5 && (
+            {executing && detail.idle_seconds >= 5 && (
               <span className="stat-note">静默 {formatDuration(detail.idle_seconds)}</span>
             )}
           </dd>
         </div>
         <div>
-          <dt>{active ? "当前执行" : "最近工具"}</dt>
-          <dd className="mono">{active ? detail.current_tool || "模型推理中" : detail.last_tool || "—"}</dd>
+          <dt>{executing ? "当前执行" : "最近工具"}</dt>
+          <dd className="mono">{executing ? detail.current_tool || "模型推理中" : detail.last_tool || "—"}</dd>
         </div>
         <div>
           <dt>模型请求</dt>
           <dd className="num">
             {context.model_request_count ?? 0} 次
-            {(context.compaction_request_count ?? 0) + (context.retry_count ?? 0) > 0 && (
+            {(context.compaction_request_count ?? 0) + retryTotal > 0 && (
               <span className="stat-note">
-                压缩 {context.compaction_request_count ?? 0} · 重试 {context.retry_count ?? 0}
+                压缩 {context.compaction_request_count ?? 0} · 重试 {retryTotal}
+                {consecRetries > 0 ? `（连续 ${consecRetries}）` : ""}
               </span>
             )}
           </dd>
@@ -1296,6 +1861,45 @@ function SubagentSummaryCard({ detail }: { detail: SubagentDetail }) {
           <dd className="num">{formatBytes(detail.retained_bytes, "binary")}</dd>
         </div>
       </dl>
+      {detail.live_execution && <LiveExecutionBlock live={detail.live_execution} />}
+      {checkpoints.length > 0 && (
+        <div className="session-block">
+          <h3>
+            阶段进度检查点 <span className="count">{checkpoints.length}</span>
+          </h3>
+          <ul className="checkpoint-list">
+            {checkpoints.map((cp, index) => (
+              <li key={index} className="checkpoint-item">
+                <div className="checkpoint-head">
+                  <Badge tone={index === checkpoints.length - 1 ? "accent" : "neutral"}>
+                    {cp.stage}
+                    {cp.percent !== undefined ? ` · ${cp.percent}%` : ""}
+                  </Badge>
+                  <time className="tiny muted num">{formatClock(cp.at)}</time>
+                </div>
+                <p className="small secondary">{cp.summary}</p>
+                {cp.next_step && <p className="tiny muted">下一步：{cp.next_step}</p>}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {artifacts.length > 0 && (
+        <div className="session-block">
+          <h3>
+            已登记工件 <span className="count">{artifacts.length}</span>
+          </h3>
+          <ul className="artifact-list">
+            {artifacts.map((art, index) => (
+              <li key={`${art.path || art.generated_id}:${index}`} className="artifact-item">
+                <Badge>{art.kind}</Badge>
+                <span className="mono small">{art.path || art.generated_id}</span>
+                {art.description && <span className="tiny muted">{art.description}</span>}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       {detail.generated_ids.length > 0 && (
         <div className="session-block">
           <h3>
@@ -1310,6 +1914,7 @@ function SubagentSummaryCard({ detail }: { detail: SubagentDetail }) {
           </span>
         </div>
       )}
+      <BlackboardBlock board={detail.blackboard} title="共享黑板" />
       {detail.queued_steers.length > 0 && (
         <div className="session-block">
           <h3>待注入的纠偏指令 · {detail.queued_steers.length}</h3>
@@ -1433,7 +2038,16 @@ function SubagentView({
   const summary = runtime?.subagents?.find((item) => item.subagent_id === subagentId);
   const { detail, missing, error, refresh } = useSubagentDetail(
     subagentId,
-    [summary?.state, summary?.step, summary?.updated_at, summary?.pending_steers].join("|"),
+    [
+      summary?.state,
+      summary?.step,
+      summary?.updated_at,
+      summary?.pending_steers,
+      summary?.retry_count,
+      summary?.consecutive_retries,
+      summary?.current_tool,
+      summary?.live_execution?.output_bytes,
+    ].join("|"),
   );
   const scope = parseScopeKey(detail?.scope_key ?? scopeKey);
   const effectiveScopeKey = detail?.scope_key ?? scopeKey;
@@ -1472,6 +2086,12 @@ function SubagentView({
       </div>
     );
 
+  const retryCount = detail.retry_count ?? 0;
+  const consecRetries = detail.consecutive_retries ?? 0;
+  const showRequestErrorBanner =
+    Boolean(detail.last_request_error) &&
+    (!detail.error || !detail.error.includes(detail.last_request_error ?? ""));
+
   return (
     <div className="detail">
       <div className="detail-sticky">
@@ -1482,6 +2102,14 @@ function SubagentView({
           badges={
             <>
               <Badge tone={st.tone}>{st.text}</Badge>
+              {detail.profile && detail.profile !== "general" && (
+                <Badge>{subagentProfileLabel(detail.profile)}</Badge>
+              )}
+              {(consecRetries > 0 || retryCount > 0) && (
+                <Badge tone="warning">
+                  {consecRetries > 0 ? `连续重试 ${consecRetries}` : `模型重试 ${retryCount} 次`}
+                </Badge>
+              )}
               <Badge>{`${detail.step}/${detail.max_steps} 步`}</Badge>
             </>
           }
@@ -1489,6 +2117,12 @@ function SubagentView({
             <span className="row wrap">
               <span className="mono">{detail.subagent_id}</span>
               <CopyButton text={detail.subagent_id} label="复制子代理 ID" />
+              {detail.workflow_id && (
+                <span className="muted mono">
+                  工作流 {detail.workflow_id}
+                  {detail.node_key ? ` / ${detail.node_key}` : ""}
+                </span>
+              )}
               <span className="muted">所属 {parentTitle}</span>
               {detail.model && <span className="muted">模型 {detail.model}</span>}
             </span>
@@ -1516,6 +2150,12 @@ function SubagentView({
         {detail.error && (
           <Banner tone={detail.state === "failed" ? "danger" : "warning"} icon={CircleAlert}>
             {detail.error}
+          </Banner>
+        )}
+        {showRequestErrorBanner && (
+          <Banner tone="warning" icon={CircleAlert}>
+            最近模型请求异常（累计重试 {retryCount} 次
+            {consecRetries > 0 ? `，当前连续重试 ${consecRetries} 次` : ""}）：{detail.last_request_error}
           </Banner>
         )}
         {error && (

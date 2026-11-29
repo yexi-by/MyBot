@@ -1,5 +1,6 @@
 """明确的 NapCat 工具参数模型，不向模型开放原始 action 或任意参数字典。"""
 
+from pathlib import PurePosixPath
 from typing import Annotated, Literal
 
 from pydantic import Field, model_validator
@@ -395,7 +396,10 @@ class MediaPart(Model):
         min_length=1,
         description="image__generate 生成的图片 ID",
     )
-    name: str | None = Field(default=None, description="发送普通文件时显示的文件名")
+    name: str | None = Field(
+        default=None,
+        description="发送普通文件时显示的文件名；使用 workspace_path 时可省略，默认取原文件名",
+    )
 
     @model_validator(mode="after")
     def one_source(self) -> MediaPart:
@@ -403,8 +407,13 @@ class MediaPart(Model):
             raise ValueError("媒体必须且只能指定 workspace_path、url 或 generated_id 一种来源")
         if self.generated_id and self.type == "video":
             raise ValueError("generated_id 仅支持作为 image、record 或 file 发送")
-        if self.type == "file" and not self.name:
-            raise ValueError("发送文件必须提供 name")
+        if self.type == "file" and not (self.name and self.name.strip()):
+            if self.workspace_path:
+                derived = PurePosixPath(self.workspace_path.strip().replace("\\", "/")).name
+                if derived and derived not in (".", ".."):
+                    self.name = derived
+            if not (self.name and self.name.strip()):
+                raise ValueError("发送文件必须提供 name")
         return self
 
 

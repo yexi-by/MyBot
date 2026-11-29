@@ -108,6 +108,16 @@ class SendSubagentRequest(Model):
     )
 
 
+class CancelWorkflowRequest(Model):
+    workflow_id: str = Field(min_length=1, max_length=64)
+    reason: str = Field(default="", max_length=300)
+
+
+class SendWorkflowRequest(Model):
+    workflow_id: str = Field(min_length=1, max_length=64)
+    message: str = Field(min_length=1, max_length=6000)
+
+
 class PreviewImageRequest(Model):
     prompt: str = Field(
         default="一只戴着草帽的橘猫，简约清新插画风格",
@@ -152,6 +162,8 @@ def create_app(config_path: Path, *, connect_mcp: bool = True) -> FastAPI:
         on_record=runtime.record,
         on_media=runtime.attach_generated_media,
         get_parent_session_id=runtime.session_id_for,
+        provider_coordinator=runtime.provider_coordinator,
+        workspace_inspector=workspace_service,
     )
     runtime.subagents = subagents
     for tool in image_tools(lambda: store.settings.image, startup.napcat, reader=media):
@@ -186,6 +198,8 @@ def create_app(config_path: Path, *, connect_mcp: bool = True) -> FastAPI:
             try:
                 changed = store.reload()
                 if changed:
+                    runtime.provider_coordinator.sync_limits(store.settings.providers.values())
+                    subagents.schedule()
                     runtime.record("", "config", "配置已更新并生效")
                 invalid = False
             except ConfigError, OSError, ValueError:
@@ -371,6 +385,8 @@ def create_app(config_path: Path, *, connect_mcp: bool = True) -> FastAPI:
     @app.put("/api/config")
     async def save_config(request: SaveConfig, response: Response) -> JsonObject:
         store.save(request.config, request.sha)
+        runtime.provider_coordinator.sync_limits(store.settings.providers.values())
+        subagents.schedule()
         snap = snapshot()
         expected = store.settings.server.auth_token
         if expected:
@@ -439,6 +455,7 @@ def create_app(config_path: Path, *, connect_mcp: bool = True) -> FastAPI:
         result["started_at"] = started_at
         result["timers"] = timers.snapshot()
         result["subagents"] = subagents.snapshot()
+        result["workflows"] = subagents.workflow_snapshot()
         result["napcat"] = {**hub.status(), "expected_bot_id": startup.napcat.expected_bot_id}
         servers: JsonObject = {}
         for name, config in store.settings.mcp.items():
@@ -483,6 +500,37 @@ def create_app(config_path: Path, *, connect_mcp: bool = True) -> FastAPI:
             raise HTTPException(404, str(error)) from None
         except SubagentBusyError as error:
             raise HTTPException(409, str(error)) from None
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
+
+    @app.get("/api/workflows/detail")
+    async def workflow_detail(id: str) -> JsonObject:
+        detail = subagents.inspect_workflow_detail(id)
+        if detail is None:
+            raise HTTPException(404, "工作流不存在或已被回收")
+        return detail
+
+    @app.post("/api/workflows/cancel")
+    async def cancel_workflow(request: CancelWorkflowRequest) -> JsonObject:
+        try:
+            return await subagents.cancel_workflow(
+                request.workflow_id.strip(), reason=request.reason, source="operator"
+            )
+        except SubagentNotFound as error:
+            raise HTTPException(404, str(error)) from None
+
+    @app.post("/api/workflows/send")
+    async def send_workflow(request: SendWorkflowRequest) -> JsonObject:
+        try:
+            return await subagents.broadcast_workflow_steer(
+                request.workflow_id.strip(), request.message, source="operator"
+            )
+        except SubagentNotFound as error:
+            raise HTTPException(404, str(error)) from None
+        except SubagentBusyError as error:
+            raise HTTPException(409, str(error)) from None
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
 
     def console_bot() -> str:
         """控制台展示的机器人：优先配置的账号，否则取第一个在线连接。"""

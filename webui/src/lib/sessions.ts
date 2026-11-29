@@ -2,7 +2,15 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, errorMessage, get, post } from "./api";
 import { runtimeResource } from "./resource";
 import { object } from "./types";
-import type { Json, ObjectValue, QQMessage, SessionDetail, SessionEntry, SubagentDetail } from "./types";
+import type {
+  Json,
+  ObjectValue,
+  QQMessage,
+  SessionDetail,
+  SessionEntry,
+  SubagentDetail,
+  WorkflowDetail,
+} from "./types";
 import { confirm, toast } from "./ui";
 
 export const sessionRoute = (key: string) => "/sessions/" + encodeURIComponent(key);
@@ -14,6 +22,13 @@ export const isBusy = (state: string | undefined) =>
   state === "queued" || state === "running" || state === "compacting" || state === "retrying";
 
 export const isSubagentActive = (state: string | undefined) =>
+  state === "waiting" ||
+  state === "queued" ||
+  state === "running" ||
+  state === "retrying" ||
+  state === "compacting";
+
+export const isSubagentExecuting = (state: string | undefined) =>
   state === "running" || state === "retrying" || state === "compacting";
 
 /**
@@ -345,6 +360,126 @@ export async function sendSubagentInstruction(
   } catch (error) {
     toast("发送指令失败：" + errorMessage(error), "danger");
     return null;
+  } finally {
+    void runtimeResource.refresh();
+  }
+}
+
+interface WorkflowDetailState {
+  detail: WorkflowDetail | null;
+  missing: boolean;
+  error: string;
+  loading: boolean;
+}
+const blankWorkflow: WorkflowDetailState = {
+  detail: null,
+  missing: false,
+  error: "",
+  loading: false,
+};
+
+/** 按需轮询单个工作流详情（包含节点依赖图、完整共享黑板值与工件）；收起时停止轮询。 */
+export function useWorkflowDetail(workflowId: string | null, signal: string) {
+  const [state, setState] = useState<WorkflowDetailState>(blankWorkflow);
+  const reload = useRef<() => void>(() => {});
+  const lastSignal = useRef(signal);
+  useEffect(() => {
+    if (!workflowId) {
+      setState(blankWorkflow);
+      reload.current = () => {};
+      return;
+    }
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let sequence = 0;
+    setState({ detail: null, missing: false, error: "", loading: true });
+    const load = async () => {
+      clearTimeout(timer);
+      if (cancelled || document.hidden) return;
+      const request = ++sequence;
+      const params = new URLSearchParams({ id: workflowId });
+      try {
+        const next = await get<WorkflowDetail>("/api/workflows/detail?" + params.toString());
+        if (cancelled || request !== sequence) return;
+        setState({ detail: next, missing: false, error: "", loading: false });
+        timer = setTimeout(() => void load(), next.state === "running" ? 2500 : 10_000);
+      } catch (error) {
+        if (cancelled || request !== sequence) return;
+        if (error instanceof ApiError && error.status === 404) {
+          setState({ detail: null, missing: true, error: "", loading: false });
+        } else {
+          setState((current) => ({ ...current, error: errorMessage(error), loading: false }));
+          timer = setTimeout(() => void load(), 5000);
+        }
+      }
+    };
+    reload.current = () => void load();
+    const visible = () => {
+      if (!document.hidden) void load();
+    };
+    document.addEventListener("visibilitychange", visible);
+    void load();
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", visible);
+    };
+  }, [workflowId]);
+  useEffect(() => {
+    if (lastSignal.current === signal) return;
+    lastSignal.current = signal;
+    if (workflowId) reload.current();
+  }, [signal, workflowId]);
+  const refresh = useCallback(() => reload.current(), []);
+  return { ...state, refresh };
+}
+
+/** 向工作流下所有活跃/等待节点广播纠偏或补充指令。 */
+export async function sendWorkflowInstruction(
+  workflowId: string,
+  message: string,
+): Promise<{ mode: string; affected_subagents: string[]; notice?: string } | null> {
+  try {
+    const result = await post<{ mode: string; affected_subagents: string[]; notice?: string }>(
+      "/api/workflows/send",
+      { workflow_id: workflowId, message },
+    );
+    const count = result.affected_subagents?.length ?? 0;
+    toast(`已向 ${count} 个活跃节点广播纠偏指令`, "success");
+    return result;
+  } catch (error) {
+    toast("广播纠偏失败：" + errorMessage(error), "danger");
+    return null;
+  } finally {
+    void runtimeResource.refresh();
+  }
+}
+
+/** 停止整个多子代理工作流及其下全部活跃/等待节点。 */
+export async function stopWorkflow(workflowId: string, title?: string): Promise<boolean> {
+  const accepted = await confirm({
+    title: "停止整个多子代理工作流？",
+    message:
+      (title ? `将立即终止工作流「${title}」（${workflowId}）` : `将立即终止工作流 ${workflowId}`) +
+      " 下的所有活跃、排队与等待节点。已产出的工作区文件与黑板记录会保留。",
+    confirmLabel: "停止工作流",
+    danger: true,
+  });
+  if (!accepted) return false;
+  try {
+    const result = await post<{ cancelled: boolean; cancelled_subagents?: string[] }>(
+      "/api/workflows/cancel",
+      { workflow_id: workflowId },
+    );
+    const count = result.cancelled_subagents?.length ?? 0;
+    toast(
+      result.cancelled ? `工作流已停止（终止 ${count} 个节点）` : "该工作流已经结束",
+      result.cancelled ? "success" : "neutral",
+    );
+    return result.cancelled;
+  } catch (error) {
+    toast("停止工作流失败：" + errorMessage(error), "danger");
+    return false;
   } finally {
     void runtimeResource.refresh();
   }

@@ -246,16 +246,46 @@ class MCPManager:
             seen_cursors.add(cursor)
         if disconnected.is_set():
             raise ConnectionError("MCP connection closed")
+        auto_defer = config.defer_threshold > 0 and len(definitions) > config.defer_threshold
+        eager_set = {entry.strip() for entry in config.eager_tools if entry.strip()}
+        final_definitions: list[ToolDefinition] = []
+        for definition in definitions:
+            raw_name = definition.name.removeprefix(f"mcp__{name}__")
+            should_defer = (
+                auto_defer and raw_name not in eager_set and definition.name not in eager_set
+            )
+            if should_defer:
+                final_definitions.append(
+                    ToolDefinition(
+                        definition.name,
+                        definition.description,
+                        definition.category,
+                        definition.binding,
+                        scope=definition.scope,
+                        cross_scope=definition.cross_scope,
+                        deferred=True,
+                        concurrency_safe=definition.concurrency_safe,
+                        requires=definition.requires,
+                        title=definition.title,
+                    )
+                )
+            else:
+                final_definitions.append(definition)
         self._withdraw(name)
         owned: dict[str, ToolDefinition] = {}
         self.directories[name] = owned
-        for definition in definitions:
+        for definition in final_definitions:
             if definition.name in owned:
                 excluded.append({"name": definition.name, "reason": "工具名称重复"})
                 continue
             self.registry.add(definition)
             owned[definition.name] = definition
-        self.statuses[name] = {**self.statuses.get(name, {}), "excluded_tools": excluded}
+        deferred_count = sum(1 for item in owned.values() if item.deferred)
+        self.statuses[name] = {
+            **self.statuses.get(name, {}),
+            "excluded_tools": excluded,
+            "deferred_tools": deferred_count,
+        }
 
     @staticmethod
     def _handler(

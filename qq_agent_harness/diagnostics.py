@@ -59,6 +59,12 @@ FIELDS = (
     "delay_seconds",
     "http_status",
     "error_type",
+    "tool",
+    "status",
+    "duration_ms",
+    "subagent_id",
+    "workflow_id",
+    "profile",
 )
 
 

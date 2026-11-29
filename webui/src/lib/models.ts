@@ -32,6 +32,11 @@ export const conversationCopyParts: ConversationCopyPart[] = [
     description: "闲时压缩开关、触发条件与独立压缩模型",
   },
   {
+    id: "subagent",
+    label: "子代理调度与模型",
+    description: "子代理并发上限、默认步数/超时、停滞阈值及独立子代理模型",
+  },
+  {
     id: "permissions",
     label: "能力权限与参数限制",
     description: "能力分类开关、单项工具授权与工具参数限制",
@@ -87,6 +92,10 @@ export function conversationChanges(
 
   if (parts.includes("idle_compaction")) {
     pushAll(["idle_compaction"]);
+  }
+
+  if (parts.includes("subagent")) {
+    pushAll(["subagent"]);
   }
 
   if (parts.includes("permissions")) {
@@ -152,6 +161,9 @@ export function providerUsage(
       ...(getAt(conversation, ["model", "provider"]) === provider ? ["会话模型"] : []),
       ...(getAt(conversation, ["idle_compaction", "model", "provider"]) === provider
         ? ["压缩模型"]
+        : []),
+      ...(getAt(conversation, ["subagent", "model", "provider"]) === provider
+        ? ["子代理模型"]
         : []),
     ];
     if (parts.length) uses.push({ ...ref, parts });

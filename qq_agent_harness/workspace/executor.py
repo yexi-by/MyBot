@@ -5,6 +5,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -32,16 +33,37 @@ class ExecuteRequest(Model):
     cwd: str = ""
     timeout: float | None = Field(default=None, gt=0, le=86_400)
     owner: str = ""
+    priority: int = Field(default=0, ge=0, le=10)
+    subagent_id: str = ""
+    cpu_budget: int | None = Field(default=None, ge=1, le=64)
+
+
+def _command_preview(command: str, limit: int = 240) -> str:
+    compact = " ".join(command.strip().split())
+    return compact if len(compact) <= limit else compact[:limit] + "…"
 
 
 def _trim_utf8_end(data: bytes) -> bytes:
-    try:
-        data.decode("utf-8")
+    length = len(data)
+    if length == 0:
         return data
-    except UnicodeDecodeError as error:
-        if error.reason == "unexpected end of data":
-            return data[: error.start]
+    # 仅检查末尾 1–4 字节，避免前面夹杂非 UTF-8 字节时误判末尾截断的多字节字符。
+    index = length - 1
+    min_index = max(0, length - 4)
+    while index >= min_index and (data[index] & 0xC0) == 0x80:
+        index -= 1
+    if index < min_index:
         return data
+    lead = data[index]
+    if 0xC2 <= lead <= 0xDF:
+        expected = 2
+    elif 0xE0 <= lead <= 0xEF:
+        expected = 3
+    elif 0xF0 <= lead <= 0xF4:
+        expected = 4
+    else:
+        return data
+    return data[:index] if (length - index) < expected else data
 
 
 def _trim_utf8_start(data: bytes) -> bytes:
@@ -80,6 +102,15 @@ class HeadTailRetainer:
                 del self.tail[:overflow]
             self.tail.extend(chunk)
 
+    def tail_text(self, max_bytes: int = 1500) -> str:
+        if not self.tail:
+            return ""
+        cap = max(1, max_bytes)
+        raw = bytes(self.tail[-cap:])
+        if len(self.tail) > cap or self.total > len(self.tail):
+            raw = _trim_utf8_start(raw)
+        return _trim_utf8_end(raw).decode("utf-8", errors="replace")
+
     def render(self, output_path: str) -> str:
         if not self.truncated:
             return bytes(self.head).decode("utf-8", errors="replace")
@@ -114,7 +145,14 @@ class ProcessSpawner(Protocol):
     async def spawn(self, command: str, cwd: Path, env: dict[str, str]) -> RunningProcess: ...
 
 
-def build_clean_env(ws_root: Path, exec_tmp: Path) -> dict[str, str]:
+def build_clean_env(
+    ws_root: Path,
+    exec_tmp: Path,
+    *,
+    subagent_id: str = "",
+    subagent_scratch: Path | None = None,
+    cpu_budget: int | None = None,
+) -> dict[str, str]:
     home = ws_root / ".home"
     cache = ws_root / ".cache"
     venv_dir = ws_root / ".venv"
@@ -179,6 +217,12 @@ def build_clean_env(ws_root: Path, exec_tmp: Path) -> dict[str, str]:
     ):
         if val := os.environ.get(proxy_key):
             env[proxy_key] = val
+    if subagent_id:
+        env["SUBAGENT_ID"] = subagent_id
+    if subagent_scratch is not None:
+        env["SUBAGENT_SCRATCH"] = str(subagent_scratch)
+    if cpu_budget is not None and cpu_budget > 0:
+        env["SUBAGENT_CPU_BUDGET"] = str(cpu_budget)
     return env
 
 
@@ -259,10 +303,39 @@ class LocalSpawner:
 
 
 @dataclass
+class _WaitingSlot:
+    identifier: str
+    owner: str | None
+    priority: int
+    seq: int
+    command_preview: str
+    cwd: str
+    enqueued_at: float
+    granted_event: asyncio.Event
+    cancel_event: asyncio.Event
+
+
+@dataclass
+class _ActiveSlot:
+    identifier: str
+    owner: str | None
+    priority: int
+    command_preview: str
+    cwd: str
+    started_at: float
+    cancel_event: asyncio.Event
+
+
+@dataclass
 class _ActiveExecution:
     execution_id: str
     owner: str
     cancel_event: asyncio.Event
+    command_preview: str = ""
+    cwd: str = ""
+    started_at: float = 0.0
+    retainer: HeadTailRetainer | None = None
+    priority: int = 0
     process: RunningProcess | None = None
 
 
@@ -280,9 +353,9 @@ class WorkspaceService:
         initial = get_settings()
         self.startup_root = initial.root
         self.startup_concurrency = max(1, initial.concurrent_executions)
-        self.semaphore = asyncio.Semaphore(self.startup_concurrency)
-        self.waiting: dict[str, tuple[str | None, asyncio.Event]] = {}
-        self.active_slots: set[str] = set()
+        self.waiting: dict[str, _WaitingSlot] = {}
+        self.active_slots: dict[str, _ActiveSlot] = {}
+        self._wait_seq = 0
         self.active: dict[str, _ActiveExecution] = {}
         self.active_file_ops = 0
         self.cleaning = False
@@ -412,57 +485,214 @@ class WorkspaceService:
         finally:
             self.active_file_ops -= 1
 
+    def _can_grant_slot(self, priority: int) -> bool:
+        if len(self.active_slots) < self.startup_concurrency:
+            return True
+        # 多子代理占满工作区并发槽位时，为主会话交互命令提供 1 个前景优先槽位防止饿死。
+        return (
+            priority == 0
+            and self.startup_concurrency >= 2
+            and all(slot.priority > 0 for slot in self.active_slots.values())
+        )
+
+    def _has_blocking_waiter(self, priority: int) -> bool:
+        return any(
+            not waiter.cancel_event.is_set()
+            and not waiter.granted_event.is_set()
+            and waiter.priority <= priority
+            for waiter in self.waiting.values()
+        )
+
+    def _dispatch_waiters(self) -> None:
+        if self.cleaning or not self.waiting:
+            return
+        while self.waiting:
+            candidates = sorted(
+                (
+                    waiter
+                    for waiter in self.waiting.values()
+                    if not waiter.cancel_event.is_set() and not waiter.granted_event.is_set()
+                ),
+                key=lambda w: (w.priority, w.seq),
+            )
+            granted_any = False
+            for waiter in candidates:
+                if self._can_grant_slot(waiter.priority):
+                    self.waiting.pop(waiter.identifier, None)
+                    self.active_slots[waiter.identifier] = _ActiveSlot(
+                        identifier=waiter.identifier,
+                        owner=waiter.owner,
+                        priority=waiter.priority,
+                        command_preview=waiter.command_preview,
+                        cwd=waiter.cwd,
+                        started_at=time.time(),
+                        cancel_event=waiter.cancel_event,
+                    )
+                    waiter.granted_event.set()
+                    granted_any = True
+                    break
+            if not granted_any:
+                break
+
     @asynccontextmanager
     async def operation_slot(
-        self, owner: str | None
+        self,
+        owner: str | None,
+        *,
+        priority: int = 0,
+        command_preview: str = "",
+        cwd: str = "",
     ) -> AsyncIterator[tuple[str, asyncio.Event] | None]:
         if self.cleaning:
             raise WorkspaceBusyError("共享工作区正在清理文件，请稍后重试")
         settings = self.get_settings()
+        identifier = uuid4().hex
+        cancel_event = asyncio.Event()
+        if not self._has_blocking_waiter(priority) and self._can_grant_slot(priority):
+            self.active_slots[identifier] = _ActiveSlot(
+                identifier=identifier,
+                owner=owner,
+                priority=priority,
+                command_preview=command_preview,
+                cwd=cwd,
+                started_at=time.time(),
+                cancel_event=cancel_event,
+            )
+            try:
+                yield identifier, cancel_event
+            finally:
+                if self.active_slots.pop(identifier, None) is not None:
+                    self._dispatch_waiters()
+            return
+
         if len(self.waiting) >= settings.max_pending_operations:
             raise WorkspaceOverloadedError(
                 "工作区等待队列已满，请稍后重试或调整 max_pending_operations"
             )
-        identifier = uuid4().hex
-        event = asyncio.Event()
-        self.waiting[identifier] = (owner, event)
-        acquired = asyncio.create_task(self.semaphore.acquire())
-        stopped = asyncio.create_task(event.wait())
-        holds_slot = False
+        self._wait_seq += 1
+        granted_event = asyncio.Event()
+        waiter = _WaitingSlot(
+            identifier=identifier,
+            owner=owner,
+            priority=priority,
+            seq=self._wait_seq,
+            command_preview=command_preview,
+            cwd=cwd,
+            enqueued_at=time.time(),
+            granted_event=granted_event,
+            cancel_event=cancel_event,
+        )
+        self.waiting[identifier] = waiter
+        granted_task = asyncio.create_task(granted_event.wait())
+        stopped_task = asyncio.create_task(cancel_event.wait())
         try:
-            await asyncio.wait({acquired, stopped}, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait({granted_task, stopped_task}, return_when=asyncio.FIRST_COMPLETED)
             self.waiting.pop(identifier, None)
-            if not acquired.done():
-                acquired.cancel()
-                await asyncio.gather(acquired, return_exceptions=True)
-            if acquired.done() and not acquired.cancelled() and acquired.exception() is None:
-                holds_slot = bool(acquired.result())
-            if event.is_set():
+            if cancel_event.is_set():
                 yield None
+            elif self.cleaning:
+                raise WorkspaceBusyError("共享工作区正在清理文件，请稍后重试")
             else:
-                if self.cleaning:
-                    raise WorkspaceBusyError("共享工作区正在清理文件，请稍后重试")
-                self.active_slots.add(identifier)
-                yield identifier, event
+                yield identifier, cancel_event
         finally:
             self.waiting.pop(identifier, None)
-            self.active_slots.discard(identifier)
-            stopped.cancel()
-            if not acquired.done():
-                acquired.cancel()
-            results = await asyncio.gather(acquired, stopped, return_exceptions=True)
-            if holds_slot or (results and results[0] is True):
-                self.semaphore.release()
-                holds_slot = False
+            granted_task.cancel()
+            stopped_task.cancel()
+            await asyncio.gather(granted_task, stopped_task, return_exceptions=True)
+            if self.active_slots.pop(identifier, None) is not None:
+                self._dispatch_waiters()
+
+    def inspect_active(self, owner: str = "", *, tail_bytes: int = 1500) -> list[JsonObject]:
+        """只读返回运行中或排队中的命令预览、耗时与实时 stdout 尾部片段。"""
+        now = time.time()
+        items: list[tuple[int, float, JsonObject]] = []
+        active_snapshot = list(self.active.items())
+        seen_slot_ids: set[str] = set()
+        for slot_id, active in active_snapshot:
+            seen_slot_ids.add(slot_id)
+            if owner and active.owner != owner:
+                continue
+            retainer = active.retainer
+            items.append(
+                (
+                    0,
+                    active.started_at,
+                    {
+                        "execution_id": active.execution_id,
+                        "owner": active.owner,
+                        "command_preview": active.command_preview,
+                        "cwd": active.cwd,
+                        "started_at": active.started_at,
+                        "elapsed_seconds": round(max(0.0, now - active.started_at), 1),
+                        "output_bytes": retainer.total if retainer is not None else 0,
+                        "output_tail": retainer.tail_text(tail_bytes) if retainer is not None else "",
+                        "state": "running",
+                    },
+                )
+            )
+        for slot_id, slot in list(self.active_slots.items()):
+            if slot_id in seen_slot_ids or slot.cancel_event.is_set() or not slot.command_preview:
+                continue
+            if owner and slot.owner != owner:
+                continue
+            items.append(
+                (
+                    0,
+                    slot.started_at,
+                    {
+                        "execution_id": slot.identifier,
+                        "owner": slot.owner or "",
+                        "command_preview": slot.command_preview,
+                        "cwd": slot.cwd,
+                        "started_at": slot.started_at,
+                        "elapsed_seconds": round(max(0.0, now - slot.started_at), 1),
+                        "output_bytes": 0,
+                        "output_tail": "",
+                        "state": "running",
+                    },
+                )
+            )
+        for waiter in list(self.waiting.values()):
+            if waiter.cancel_event.is_set():
+                continue
+            if owner and waiter.owner != owner:
+                continue
+            items.append(
+                (
+                    1,
+                    waiter.enqueued_at,
+                    {
+                        "execution_id": waiter.identifier,
+                        "owner": waiter.owner or "",
+                        "command_preview": waiter.command_preview,
+                        "cwd": waiter.cwd,
+                        "started_at": waiter.enqueued_at,
+                        "elapsed_seconds": round(max(0.0, now - waiter.enqueued_at), 1),
+                        "output_bytes": 0,
+                        "output_tail": "",
+                        "state": "queued",
+                    },
+                )
+            )
+        items.sort(key=lambda pair: (pair[0], pair[1]))
+        return [entry for _, _, entry in items]
 
     async def cancel(self, owner: str = "") -> JsonObject:
         queued = matched = 0
-        for waiting_owner, event in list(self.waiting.values()):
-            if waiting_owner is not None and (not owner or owner == waiting_owner):
-                event.set()
+        for waiter in list(self.waiting.values()):
+            if (
+                waiter.owner is not None
+                and (not owner or owner == waiter.owner)
+                and not waiter.cancel_event.is_set()
+            ):
+                waiter.cancel_event.set()
                 matched += 1
                 queued += 1
         running = False
+        for slot in list(self.active_slots.values()):
+            if slot.owner is not None and (not owner or owner == slot.owner):
+                slot.cancel_event.set()
+                running = True
         for item in list(self.active.values()):
             if not owner or owner == item.owner:
                 item.cancel_event.set()
@@ -587,7 +817,13 @@ class WorkspaceService:
         return JSON_OBJECT.validate_python({"removed": removed, **await self.status()})
 
     async def execute(self, request: ExecuteRequest) -> JsonObject:
-        async with self.operation_slot(request.owner) as slot:
+        preview = _command_preview(request.command)
+        async with self.operation_slot(
+            request.owner,
+            priority=request.priority,
+            command_preview=preview,
+            cwd=request.cwd,
+        ) as slot:
             if slot is None:
                 return {"status": "cancelled", "exit_code": None, "output": "", "truncated": False}
             slot_id, cancel_event = slot
@@ -603,13 +839,18 @@ class WorkspaceService:
                 raise ValueError("执行目录不存在")
 
             execution_id = uuid4().hex
+            retainer = HeadTailRetainer(settings.output_limit)
             active = _ActiveExecution(
                 execution_id=execution_id,
                 owner=request.owner,
                 cancel_event=cancel_event,
+                command_preview=preview,
+                cwd=request.cwd,
+                started_at=time.time(),
+                retainer=retainer,
+                priority=request.priority,
             )
             self.active[slot_id] = active
-            retainer = HeadTailRetainer(settings.output_limit)
             spilled = False
             output_complete = False
             output_path = f".outputs/{execution_id}.log"
@@ -618,6 +859,11 @@ class WorkspaceService:
             timeout = min(request.timeout or settings.command_timeout, settings.command_timeout)
             deadline = asyncio.get_running_loop().time() + timeout
             exec_tmp = await asyncio.to_thread(ws.create_exec_tmp, execution_id)
+            subagent_scratch = (
+                await asyncio.to_thread(ws.ensure_subagent_scratch, request.subagent_id)
+                if request.subagent_id
+                else None
+            )
 
             try:
 
@@ -643,7 +889,20 @@ class WorkspaceService:
                         retainer.push(chunk)
                     output_complete = True
 
-                env = build_clean_env(ws.root, exec_tmp)
+                if cancel_event.is_set():
+                    return {
+                        "status": "cancelled",
+                        "exit_code": None,
+                        "output": "",
+                        "truncated": False,
+                    }
+                env = build_clean_env(
+                    ws.root,
+                    exec_tmp,
+                    subagent_id=request.subagent_id,
+                    subagent_scratch=subagent_scratch,
+                    cpu_budget=request.cpu_budget,
+                )
                 proc = await self.spawner.spawn(request.command, cwd, env)
                 active.process = proc
                 log_task = asyncio.create_task(drain_logs(proc))

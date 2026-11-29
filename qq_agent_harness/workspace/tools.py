@@ -1,6 +1,7 @@
 """共享工作区工具目录：文件读写改搜删与本地受控命令执行。"""
 
 import asyncio
+import os
 
 from pydantic import Field, field_validator, model_validator
 
@@ -137,6 +138,11 @@ def build_tools(service: WorkspaceService) -> list[ToolDefinition]:
             return denied
         try:
             if isinstance(request, ExecInput):
+                cpu_budget = (
+                    min(64, max(1, (os.cpu_count() or 2) // max(1, service.startup_concurrency)))
+                    if context.is_subagent
+                    else None
+                )
                 task = asyncio.create_task(
                     service.execute(
                         ExecuteRequest(
@@ -144,6 +150,9 @@ def build_tools(service: WorkspaceService) -> list[ToolDefinition]:
                             cwd=request.cwd,
                             timeout=request.timeout,
                             owner=context.turn_id,
+                            priority=1 if context.is_subagent else 0,
+                            subagent_id=context.subagent_id if context.is_subagent else "",
+                            cpu_budget=cpu_budget,
                         )
                     )
                 )
