@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import socket
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import cast
@@ -20,6 +21,7 @@ from qq_agent_harness.napcat.connection import (
     scoped_history,
     scoped_message,
 )
+from qq_agent_harness.napcat.media import resolve_public_all
 from qq_agent_harness.registry import ToolRegistry
 from qq_agent_harness.settings import ConversationSettings, HarnessSettings, NapCatSettings, Policy
 
@@ -654,3 +656,125 @@ async def test_send_message_preserves_intentional_literal_newlines(raw: str) -> 
     action, params = bot.calls[-1]
     assert action == "send_group_msg"
     assert params["message"] == [{"type": "text", "data": {"text": raw}}]
+
+
+async def test_media_download_falls_back_across_address_families_with_capped_connect_timeout() -> (
+    None
+):
+    attempted_hosts: list[str] = []
+    seen_timeouts: list[dict[str, float | None]] = []
+
+    def serve(request: httpx.Request) -> httpx.Response:
+        attempted_hosts.append(request.url.host)
+        timeout_ext = request.extensions.get("timeout")
+        if isinstance(timeout_ext, dict):
+            seen_timeouts.append(cast(dict[str, float | None], timeout_ext))
+        assert request.headers["Host"] == "multimedia.nt.qq.com.cn"
+        assert request.extensions.get("sni_hostname") == "multimedia.nt.qq.com.cn"
+        if request.url.host == "240e:e9:6003:211::e9":
+            raise httpx.ConnectTimeout("stale ipv6 prefix blackhole", request=request)
+        return httpx.Response(200, content=b"ok-bytes", headers={"content-type": "image/jpeg"})
+
+    async def resolver(_: str) -> tuple[str, ...]:
+        return (
+            "240e:e9:6003:211::e9",
+            "240e:e9:6003:211::b2",
+            "113.96.0.10",
+            "113.96.0.11",
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as client:
+        reader = MediaReader(
+            NapCatSettings(media_timeout=120.0), client=client, resolver=resolver
+        )
+        content, mime = await reader.download("https://multimedia.nt.qq.com.cn/download?id=1")
+    assert content == b"ok-bytes" and mime == "image/jpeg"
+    assert attempted_hosts == ["240e:e9:6003:211::e9", "113.96.0.10"]
+    assert seen_timeouts
+    for timeout in seen_timeouts:
+        connect = timeout.get("connect")
+        read = timeout.get("read")
+        assert connect is not None and connect <= 10.0
+        assert read is not None and read > 100.0
+
+
+async def test_media_download_does_not_retry_other_ips_after_http_error_response() -> None:
+    attempted_hosts: list[str] = []
+
+    def serve(request: httpx.Request) -> httpx.Response:
+        attempted_hosts.append(request.url.host)
+        return httpx.Response(404)
+
+    async def resolver(_: str) -> tuple[str, ...]:
+        return ("240e:e9:6003:211::e9", "113.96.0.10")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as client:
+        reader = MediaReader(client=client, resolver=resolver)
+        with pytest.raises(ValueError, match="404"):
+            await reader.download("https://media.example/missing")
+    assert attempted_hosts == ["240e:e9:6003:211::e9"]
+
+
+async def test_resolve_public_all_interleaves_dual_stack_and_rejects_mixed_private(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loop = asyncio.get_running_loop()
+
+    async def fake_dual_stack(
+        host: str, port: object, **_: object
+    ) -> list[tuple[socket.AddressFamily, socket.SocketKind, int, str, tuple[object, ...]]]:
+        assert host == "dual.example" and port is None
+        return [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("240e:e9:6003:211::e9", 0, 0, 0)),
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("240e:e9:6003:211::b2", 0, 0, 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("113.96.0.10", 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("113.96.0.11", 0)),
+        ]
+
+    monkeypatch.setattr(loop, "getaddrinfo", fake_dual_stack)
+    resolved = await resolve_public_all("dual.example")
+    assert resolved == (
+        "240e:e9:6003:211::e9",
+        "113.96.0.10",
+        "240e:e9:6003:211::b2",
+        "113.96.0.11",
+    )
+
+    async def fake_mixed_private(
+        host: str, port: object, **_: object
+    ) -> list[tuple[socket.AddressFamily, socket.SocketKind, int, str, tuple[object, ...]]]:
+        assert host == "mixed.example" and port is None
+        return [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("240e:e9:6003:211::e9", 0, 0, 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0)),
+        ]
+
+    monkeypatch.setattr(loop, "getaddrinfo", fake_mixed_private)
+    with pytest.raises(ValueError, match="内网"):
+        await resolve_public_all("mixed.example")
+
+
+async def test_media_read_skips_duplicate_failed_url_after_napcat_refresh() -> None:
+    download_calls: list[str] = []
+
+    def serve(request: httpx.Request) -> httpx.Response:
+        download_calls.append(str(request.url))
+        raise httpx.ConnectTimeout("timed out", request=request)
+
+    async def resolver(_: str) -> str:
+        return "8.8.8.8"
+
+    async def remote(action: str, _: JsonObject) -> JsonValue:
+        if action == "get_image":
+            return {"url": "https://media.example/same.jpg", "file": "same.jpg"}
+        assert action == "download_file_stream"
+        return {"file_name": "same.jpg", "base64": base64.b64encode(b"streamed").decode()}
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as client:
+        reader = MediaReader(client=client, resolver=resolver)
+        asset = await reader.read(
+            {"type": "image", "data": {"url": "https://media.example/same.jpg", "file": "same.jpg"}},
+            Bot(remote),
+        )
+    assert asset.content == b"streamed" and asset.source == "napcat_stream_base64"
+    assert len(download_calls) == 1

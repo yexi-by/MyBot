@@ -6,6 +6,7 @@ import ipaddress
 import logging
 import mimetypes
 import socket
+import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -20,8 +21,30 @@ from .media_sources import qq_media_url
 
 logger = logging.getLogger(__name__)
 
+_CONNECT_TIMEOUT_CAP = 10.0
+_MAX_ADDRESS_ATTEMPTS = 4
 
-async def resolve_public(host: str) -> str:
+Resolver = Callable[[str], Awaitable[str | Sequence[str]]]
+
+
+def _interleave_families(addresses: Sequence[str]) -> tuple[str, ...]:
+    """按首个解析结果的地址族交错排列，建连失败时可立即切换到另一地址族。"""
+    unique = list(dict.fromkeys(addresses))
+    if len(unique) <= 1:
+        return tuple(unique)
+    first_version = ipaddress.ip_address(unique[0]).version
+    primary = [addr for addr in unique if ipaddress.ip_address(addr).version == first_version]
+    secondary = [addr for addr in unique if ipaddress.ip_address(addr).version != first_version]
+    ordered: list[str] = []
+    for index in range(max(len(primary), len(secondary))):
+        if index < len(primary):
+            ordered.append(primary[index])
+        if index < len(secondary):
+            ordered.append(secondary[index])
+    return tuple(ordered)
+
+
+async def resolve_public_all(host: str) -> tuple[str, ...]:
     try:
         records = await asyncio.get_running_loop().getaddrinfo(host, None, type=socket.SOCK_STREAM)
     except socket.gaierror as exc:
@@ -29,7 +52,11 @@ async def resolve_public(host: str) -> str:
     addresses = list(dict.fromkeys(str(record[4][0]) for record in records))
     if not addresses or any(not ipaddress.ip_address(address).is_global for address in addresses):
         raise ValueError("媒体 URL 不允许访问本机、内网或保留地址")
-    return addresses[0]
+    return _interleave_families(addresses)
+
+
+async def resolve_public(host: str) -> str:
+    return (await resolve_public_all(host))[0]
 
 
 @dataclass(frozen=True)
@@ -72,7 +99,7 @@ class MediaReader:
         *,
         local_roots: Sequence[Path] = (),
         client: httpx.AsyncClient | None = None,
-        resolver: Callable[[str], Awaitable[str]] = resolve_public,
+        resolver: Resolver = resolve_public_all,
     ):
         self.settings = settings or NapCatSettings()
         self.local_roots = tuple(path.resolve() for path in local_roots)
@@ -80,13 +107,25 @@ class MediaReader:
         self.resolver = resolver
         self.semaphore = asyncio.Semaphore(self.settings.media_concurrency)
 
+    def _request_timeout(self, remaining: float) -> httpx.Timeout:
+        budget = max(remaining, 0.001)
+        return httpx.Timeout(budget, connect=min(budget, _CONNECT_TIMEOUT_CAP))
+
+    async def _resolve_candidates(self, host: str) -> tuple[str, ...]:
+        resolved = await self.resolver(host)
+        raw = (resolved,) if isinstance(resolved, str) else tuple(resolved)
+        if not raw:
+            raise ValueError("媒体服务器域名无法解析")
+        return _interleave_families(raw)[:_MAX_ADDRESS_ATTEMPTS]
+
     async def download(self, source: str) -> tuple[bytes, str]:
         return await self._download(source)
 
     async def _download(self, source: str, *, qq_image: bool = False) -> tuple[bytes, str]:
         own_client = self.client is None
+        deadline = time.monotonic() + self.settings.media_timeout
         client = self.client or httpx.AsyncClient(
-            trust_env=False, timeout=self.settings.media_timeout
+            trust_env=False, timeout=self._request_timeout(self.settings.media_timeout)
         )
         try:
             try:
@@ -103,54 +142,79 @@ class MediaReader:
                     or url.password
                 ):
                     raise ValueError("媒体必须使用无凭据的 HTTP/HTTPS URL")
-                ip = await self.resolver(url.host)
-                pinned = url.copy_with(host=ip)
+                candidates = await self._resolve_candidates(url.host)
                 headers = {"Host": url.netloc.decode("ascii")}
-                # 固定已验证的目标 IP，TLS 仍验证原域名，避免校验后再次 DNS 解析。
-                async with client.stream(
-                    "GET", pinned, headers=headers, extensions={"sni_hostname": url.host}
-                ) as response:
-                    if response.is_redirect:
-                        location = response.headers.get("location")
-                        if not location:
-                            raise ValueError("媒体重定向缺少目标")
-                        try:
-                            url = url.join(location)
-                        except httpx.InvalidURL as exc:
-                            raise ValueError("媒体重定向 URL 格式无效") from exc
+                redirect_target: httpx.URL | None = None
+                last_connect_error: Exception | None = None
+                for index, ip in enumerate(candidates):
+                    remaining = deadline - time.monotonic()
+                    if index > 0 and remaining <= 0:
+                        if last_connect_error is not None:
+                            raise last_connect_error
+                        raise httpx.ConnectTimeout("媒体下载建连超过总超时预算")
+                    pinned = url.copy_with(host=ip)
+                    connected = False
+                    try:
+                        # 固定已验证的目标 IP，TLS 仍验证原域名，避免校验后再次 DNS 解析。
+                        async with client.stream(
+                            "GET",
+                            pinned,
+                            headers=headers,
+                            timeout=self._request_timeout(remaining),
+                            extensions={"sni_hostname": url.host},
+                        ) as response:
+                            connected = True
+                            if response.is_redirect:
+                                location = response.headers.get("location")
+                                if not location:
+                                    raise ValueError("媒体重定向缺少目标")
+                                try:
+                                    redirect_target = url.join(location)
+                                except httpx.InvalidURL as exc:
+                                    raise ValueError("媒体重定向 URL 格式无效") from exc
+                                break
+                            if response.status_code >= 400:
+                                raise ValueError(f"媒体 HTTP 下载失败（{response.status_code}）")
+                            length = response.headers.get("content-length")
+                            if length:
+                                if not length.isascii() or not length.isdecimal():
+                                    raise ValueError("媒体 HTTP 长度格式无效")
+                                if int(length) > self.settings.media_max_bytes:
+                                    raise ValueError("媒体超过配置的体积上限")
+                            chunks: list[bytes] = []
+                            size = 0
+                            async for chunk in response.aiter_bytes():
+                                size += len(chunk)
+                                if size > self.settings.media_max_bytes:
+                                    raise ValueError("媒体超过配置的体积上限")
+                                chunks.append(chunk)
+                            content = b"".join(chunks)
+                            mime = response.headers.get(
+                                "content-type", "application/octet-stream"
+                            ).split(";")[0]
+                            if qq_image:
+                                # QQ 图床可能返回 octet-stream；按图片头识别，拒绝 HTML 错误页与任意文件。
+                                if content.startswith(b"\x89PNG\r\n\x1a\n"):
+                                    mime = "image/png"
+                                elif content.startswith(b"\xff\xd8\xff"):
+                                    mime = "image/jpeg"
+                                elif content.startswith((b"GIF87a", b"GIF89a")):
+                                    mime = "image/gif"
+                                elif content.startswith(b"RIFF") and content[8:12] == b"WEBP":
+                                    mime = "image/webp"
+                                else:
+                                    raise ValueError(
+                                        "QQ 图床未返回支持的 PNG、JPEG、GIF 或 WebP 图片"
+                                    )
+                            return content, mime
+                    except (httpx.ConnectTimeout, httpx.ConnectError, OSError) as exc:
+                        last_connect_error = exc
+                        if connected or index == len(candidates) - 1:
+                            raise
                         continue
-                    if response.status_code >= 400:
-                        raise ValueError(f"媒体 HTTP 下载失败（{response.status_code}）")
-                    length = response.headers.get("content-length")
-                    if length:
-                        if not length.isascii() or not length.isdecimal():
-                            raise ValueError("媒体 HTTP 长度格式无效")
-                        if int(length) > self.settings.media_max_bytes:
-                            raise ValueError("媒体超过配置的体积上限")
-                    chunks: list[bytes] = []
-                    size = 0
-                    async for chunk in response.aiter_bytes():
-                        size += len(chunk)
-                        if size > self.settings.media_max_bytes:
-                            raise ValueError("媒体超过配置的体积上限")
-                        chunks.append(chunk)
-                    content = b"".join(chunks)
-                    mime = response.headers.get("content-type", "application/octet-stream").split(
-                        ";"
-                    )[0]
-                    if qq_image:
-                        # QQ 图床可能返回 octet-stream；按图片头识别，拒绝 HTML 错误页与任意文件。
-                        if content.startswith(b"\x89PNG\r\n\x1a\n"):
-                            mime = "image/png"
-                        elif content.startswith(b"\xff\xd8\xff"):
-                            mime = "image/jpeg"
-                        elif content.startswith((b"GIF87a", b"GIF89a")):
-                            mime = "image/gif"
-                        elif content.startswith(b"RIFF") and content[8:12] == b"WEBP":
-                            mime = "image/webp"
-                        else:
-                            raise ValueError("QQ 图床未返回支持的 PNG、JPEG、GIF 或 WebP 图片")
-                    return content, mime
+                if redirect_target is not None:
+                    url = redirect_target
+                    continue
             raise ValueError("媒体重定向次数超过限制")
         finally:
             if own_client:
@@ -180,22 +244,7 @@ class MediaReader:
 
     async def read(self, segment: JsonObject, connection: NapCatConnection) -> MediaAsset:
         async with self.semaphore:
-            try:
-                return await self._read(segment, connection)
-            except TimeoutError:
-                data = segment.get("data")
-                data = data if isinstance(data, dict) else {}
-                logger.warning(
-                    "napcat_media_read_failed",
-                    extra={
-                        "resource_type": str(segment.get("type", "file")),
-                        "source_path": "<resource>",
-                        "has_url": bool(data.get("url")),
-                        "final_source": None,
-                        "failure_reason": "TimeoutError",
-                    },
-                )
-                raise
+            return await self._read(segment, connection)
 
     async def _read(self, segment: JsonObject, connection: NapCatConnection) -> MediaAsset:
         kind = segment.get("type")
@@ -210,7 +259,7 @@ class MediaReader:
                 raise ValueError("QQ 图片缺少 URL")
             try:
                 content, mime = await self._download(url, qq_image=True)
-            except httpx.HTTPError as exc:
+            except (httpx.HTTPError, OSError, TimeoutError) as exc:
                 # HTTP 异常可携带带签名的图床 URL，不回传原始异常正文。
                 raise ValueError("QQ 图片下载连接失败或超时") from exc
             return MediaAsset("image", content, mime, "qq_http")
@@ -222,6 +271,7 @@ class MediaReader:
             "has_url": has_url,
         }
         failures: list[str] = []
+        tried_urls: set[str] = set()
 
         async def from_fields(fields: JsonObject, prefix: str) -> MediaAsset | None:
             name = str(fields.get("path") or fields.get("file") or "")
@@ -234,7 +284,12 @@ class MediaReader:
                     prefix + "local",
                 )
             url = fields.get("url") or (name if name.startswith(("https://", "http://")) else None)
-            if isinstance(url, str) and url.startswith(("http://", "https://")):
+            if (
+                isinstance(url, str)
+                and url.startswith(("http://", "https://"))
+                and url not in tried_urls
+            ):
+                tried_urls.add(url)
                 try:
                     content, mime = await self.download(url)
                     return MediaAsset(kind, content, mime, prefix + "http")
@@ -314,9 +369,10 @@ class MediaReader:
             )
             return asset
         except (ValueError, OSError, httpx.HTTPError, TimeoutError) as exc:
+            reason = ",".join([*failures, type(exc).__name__])
             logger.warning(
                 "napcat_media_read_failed",
-                extra={**details, "final_source": None, "failure_reason": type(exc).__name__},
+                extra={**details, "final_source": None, "failure_reason": reason},
             )
             raise
 
