@@ -80,10 +80,14 @@ export interface WorkspaceFile {
 }
 export interface TurnContext {
   input_tokens?: number;
+  conversation_tokens?: number;
+  tools_tokens?: number;
   max_tokens?: number;
   trigger_tokens?: number;
+  epoch?: number;
   compactions?: number;
   prunes?: number;
+  spill_count?: number;
   request_count?: number;
   model_request_count?: number;
   compaction_request_count?: number;
@@ -92,7 +96,30 @@ export interface TurnContext {
   reasoning_tokens?: number;
   cached_tokens_total?: number;
   prompt_tokens_total?: number;
+  cache_hit_rate?: number;
   usage_source?: string;
+}
+export interface ProviderEndpointHealth {
+  active: number;
+  limit: number;
+  queued: number;
+  cooldown_remaining: number;
+}
+export interface ModelCircuitHealth {
+  endpoint: string;
+  provider: string;
+  protocol?: string;
+  model: string;
+  state: "closed" | "open" | "half_open";
+  reason: string;
+  cooldown_remaining: number;
+  reset_at: number | null;
+  consecutive_failures: number;
+  probe_in_flight: boolean;
+}
+export interface ProvidersHealth {
+  endpoints: Record<string, ProviderEndpointHealth>;
+  models: ModelCircuitHealth[];
 }
 export interface Turn {
   scope_key: string;
@@ -400,6 +427,7 @@ export interface RuntimeEnvelope {
   timers?: TimerItem[];
   subagents?: SubagentSummary[];
   workflows?: WorkflowSummary[];
+  providers_health?: ProvidersHealth;
   napcat: {
     connected: string[];
     expected_bot_id: string;

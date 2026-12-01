@@ -35,10 +35,25 @@ export function formatDuration(seconds: number): string {
   return Math.floor(hours / 24) + " 天 " + (hours % 24) + " 小时";
 }
 
+export function formatCooldown(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return "0 秒";
+  if (seconds < 60) return Math.ceil(seconds) + " 秒";
+  return formatDuration(seconds);
+}
+
 export function formatClock(epochSeconds: number): string {
   return new Date(epochSeconds * 1000).toLocaleTimeString("zh-CN", {
     hour12: false,
   });
+}
+
+/** 同日仅显示时分秒，跨日补充月日，避免 14 小时后的恢复时间产生歧义。 */
+export function formatDateTimeShort(epochSeconds: number, now = Date.now()): string {
+  const date = new Date(epochSeconds * 1000);
+  const current = new Date(now);
+  if (date.toDateString() === current.toDateString()) return formatClock(epochSeconds);
+  const md = date.toLocaleDateString("zh-CN", { month: "2-digit", day: "2-digit" });
+  return md + " " + formatClock(epochSeconds);
 }
 
 /** 本地日期键，用于把时间线按自然日分组。 */

@@ -752,6 +752,7 @@ async def test_compaction_keeps_action_receipts_and_does_not_replay_unknown_send
     store = make_store(tmp_path)
     store.settings.providers["test"].protocol = "chat_completions"
     store.settings.private.model.max_context_tokens = 8192
+    store.settings.private.context.tool_output_max_chars = 50_000
     registry = ToolRegistry(lambda: store.settings)
     sends = []
     normal_requests = []
@@ -818,6 +819,7 @@ async def test_compaction_keeps_action_receipts_and_does_not_replay_unknown_send
             assert {tool["function"]["name"] for tool in body["tools"]} == {
                 "qq__send_message",
                 "qq__large_info",
+                "qq__read_spill",
             }
             calls = [call("send-1", "qq__send_message", {})]
         elif len(normal_requests) == 2:

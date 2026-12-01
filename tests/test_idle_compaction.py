@@ -51,8 +51,12 @@ def enable_idle(store: ConfigStore, model: ModelChoice | None = None) -> None:
     store.settings.providers["cheap"] = ProviderSettings(
         protocol="chat_completions", base_url="https://cheap.example/v1"
     )
-    store.settings.groups["a"].idle_compaction = IdleCompactionSettings(
-        enabled=True, after_minutes=5, min_tokens=0, model=model or ModelChoice()
+    store.settings.groups["a"].context.idle_compaction = IdleCompactionSettings(
+        enabled=True,
+        after_minutes=5,
+        min_tokens=0,
+        keep_recent_turns=0,
+        model=model or ModelChoice(),
     )
 
 
@@ -115,11 +119,11 @@ def test_conversation_models_must_reference_existing_providers(tmp_path):
     store = make_store(tmp_path)
     original = store.path.read_bytes()
     data = store.settings.model_dump(mode="json")
-    data["groups"]["a"]["idle_compaction"]["model"]["provider"] = "missing"
+    data["groups"]["a"]["context"]["idle_compaction"]["model"]["provider"] = "missing"
     with pytest.raises(ConfigError) as error:
         store.save(data, store.last_sha)
     assert [issue["path"] for issue in error.value.issues] == [
-        ["groups", "a", "idle_compaction", "model", "provider"]
+        ["groups", "a", "context", "idle_compaction", "model", "provider"]
     ]
     assert store.path.read_bytes() == original
 
@@ -147,8 +151,8 @@ async def test_compaction_target_controls_how_much_recent_context_stays(target, 
         )
         session.on_context_event = events.append
         reply = await session.step([])
-        session.result(reply.calls[0], ToolResult.success({"value": "RECENT_" + "r" * 1700}))
-        session.add_background("历史" * 2500)
+        session.result(reply.calls[0], ToolResult.success({"value": "RECENT_" + "r" * 3500}))
+        session.add_background("历史" * 4500)
         await session.step([])
     compacted = [event for event in events if event["phase"] == "compacted"]
     assert len(compacted) == 1
@@ -173,7 +177,7 @@ async def test_idle_compaction_reports_shrink_in_api_calibrated_tokens():
         cheap = ModelEndpoint(
             protocol="chat_completions", base_url="https://cheap.example/v1", model="small"
         )
-        before, after = await session.compact_idle(cheap)
+        before, after, _model = await session.compact_idle(cheap)
     assert before == shown and after < before
     assert session.context_state["input_tokens"] == after
 
@@ -198,15 +202,20 @@ async def test_turn_compaction_keeps_recent_group_by_api_measured_size():
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         session = ModelSession(
-            ModelEndpoint(model="test", max_context_tokens=8192), "system", "CURRENT", client=client
+            ModelEndpoint(
+                model="test", max_context_tokens=8192, tool_output_max_chars=20_000
+            ),
+            "system",
+            "CURRENT",
+            client=client,
         )
         # 旧资料分四轮放入，每轮都由接口计量校准；第四轮模型发起工具调用。
         for index in range(3):
-            session.add_background(f"OLD_{index}" + "史" * 1633)
+            session.add_background(f"OLD_{index}" + "史" * 3800)
             await session.step([])
-        session.add_background("OLD_3" + "史" * 1633)
+        session.add_background("OLD_3" + "史" * 3800)
         reply = await session.step([])
-        session.result(reply.calls[0], ToolResult.success({"value": "RECENT_" + "r" * 3550}))
+        session.result(reply.calls[0], ToolResult.success({"value": "RECENT_" + "r" * 8000}))
         await session.step([])
     assert len(bodies) == 5
     context = context_text(bodies[-1])
@@ -225,7 +234,8 @@ async def test_turn_compaction_reaches_target_and_reports_in_api_measured_size()
             text = "S" * 7000 if is_original_source(body) else "短摘要"
             return httpx.Response(200, json=answer("responses", text))
         measured.append(2 * estimate_tokens(body))
-        usage = {"input_tokens": measured[-1], "output_tokens": 0}
+        output_tokens = 2500 if len(measured) == 2 else 0
+        usage = {"input_tokens": measured[-1], "output_tokens": output_tokens}
         return httpx.Response(200, json=answer("responses", "ok", usage=usage))
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
@@ -233,17 +243,17 @@ async def test_turn_compaction_reaches_target_and_reports_in_api_measured_size()
             ModelEndpoint(model="test", max_context_tokens=8192), "system", "CURRENT", client=client
         )
         session.on_context_event = events.append
-        session.add_background("OLD_A" + "历" * 1000)
+        session.add_background("OLD_A" + "历" * 1400)
         await session.step([])
-        session.add_background("OLD_B" + "史" * 2000)
+        session.add_background("OLD_B" + "史" * 1400)
         await session.step([])
         await session.step([])
     compacted = [event for event in events if event["phase"] == "compacted"]
     assert len(compacted) == 1 and len(measured) == 3
-    assert measured[2] <= 8192 * 50 // 100
+    assert measured[2] <= 8192 * 40 // 100
     before, after = compacted[0]["before_tokens"], compacted[0]["after_tokens"]
-    assert before == measured[1]
-    assert isinstance(after, int) and abs(after - measured[2]) * 50 <= measured[2]
+    assert before == measured[1] + 2500
+    assert isinstance(after, int) and abs(after - measured[2]) <= max(80, measured[2] // 20)
 
 
 async def test_forced_compaction_does_not_trust_calibration_disproved_by_overflow():
@@ -254,7 +264,7 @@ async def test_forced_compaction_does_not_trust_calibration_disproved_by_overflo
     def respond(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
         if "tools" not in body:
-            text = "S" * 8600 if is_original_source(body) else "短摘要"
+            text = "S" * 12000 if is_original_source(body) else "短摘要"
             return httpx.Response(200, json=answer("responses", text))
         measured = estimate_tokens(body) // 2
         if measured > 1800:
@@ -268,9 +278,9 @@ async def test_forced_compaction_does_not_trust_calibration_disproved_by_overflo
         session = ModelSession(
             ModelEndpoint(model="test", max_context_tokens=8192), "system", "CURRENT", client=client
         )
-        session.add_background("OLD_A" + "历" * 1800)
+        session.add_background("OLD_A" + "历" * 3200)
         await session.step([])
-        session.add_background("OLD_B" + "史" * 1270)
+        session.add_background("OLD_B" + "史" * 2000)
         await session.step([])
     assert len(bodies) == 2 and "OLD_" not in context_text(bodies[-1])
 
@@ -419,7 +429,7 @@ async def test_exhausted_idle_compaction_keeps_context_and_is_not_rescheduled(
         assert runtime.compact_idle_sessions(now=ended + 3600) == []
         await wake(runtime, message("second", "a", "group", "member"))
         await runtime.close()
-    assert summaries == 3
+    assert summaries == 2
     assert "INPUT_first" in context_text(turns[-1])
 
 
@@ -453,7 +463,7 @@ async def test_idle_compaction_falls_back_to_session_model_above_threshold(tmp_p
     store = make_store(tmp_path)
     store.settings.groups["a"].model.reasoning_effort = "high"
     enable_idle(store)
-    idle = store.settings.groups["a"].idle_compaction
+    idle = store.settings.groups["a"].context.idle_compaction
     summaries: list[tuple[str, JsonObject]] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -487,11 +497,12 @@ async def test_knowledge_folded_by_turn_compaction_returns_after_idle_compaction
     (tmp_path / "knowledge.md").write_text("KNOWLEDGE_FACT " * 100, encoding="utf-8")
     store.settings.groups["a"].knowledge_files = ["knowledge.md"]
     store.settings.groups["a"].model.max_context_tokens = 8192
+    store.settings.groups["a"].context.tool_output_max_chars = 50_000
     enable_idle(store, ModelChoice(provider="cheap", name="small"))
     registry = ToolRegistry(lambda: store.settings)
 
     async def large(_context, _arguments):
-        return ToolResult.success({"facts": "fact " * 2800})
+        return ToolResult.success({"facts": "fact " * 5500})
 
     registry.add(
         ToolDefinition(
@@ -521,7 +532,8 @@ async def test_knowledge_folded_by_turn_compaction_returns_after_idle_compaction
         runtime = runtime_for(store, client, registry)
         await wake(runtime, message("first", "a", "group", "member"))
         assert "KNOWLEDGE_FACT" in context_text(turns[0])
-        assert "KNOWLEDGE_FACT" not in context_text(turns[1])
+        # 轮内压缩与闲时压缩统一固定 [system, knowledge] 前缀，知识库不再被轮内压缩折叠丢失。
+        assert "KNOWLEDGE_FACT" in context_text(turns[1])
         turn_summary = [entry for entry in entries(runtime) if entry["kind"] == "summary"]
         assert [(entry["origin"], entry["model"]) for entry in turn_summary] == [("turn", "test")]
         assert runtime.compact_idle_sessions(now=runtime.sessions[KEY].updated_at + 300) == [KEY]
@@ -557,7 +569,7 @@ async def test_immediate_wake_before_idle_worker_steps_does_not_strand_session(t
         await finish(runtime)
         assert not runtime.workers and not runtime.turns and not runtime.compacting
         assert not runtime.started_workers and not runtime.idle_interrupts
-        assert runtime.sessions[KEY].idle_compacted is False
+        assert runtime.sessions[KEY].idle_compacted_turn == 0
         await wake(runtime, message("third", "a", "group", "member"))
         await runtime.close()
     assert summaries == 0
@@ -647,7 +659,7 @@ async def test_idle_compaction_min_tokens_excludes_system_knowledge_and_tools_ba
     (tmp_path / "knowledge.md").write_text("知识库事实" * 800, encoding="utf-8")
     store.settings.groups["a"].knowledge_files = ["knowledge.md"]
     enable_idle(store, ModelChoice(provider="cheap", name="small"))
-    store.settings.groups["a"].idle_compaction.min_tokens = 2500
+    store.settings.groups["a"].context.idle_compaction.min_tokens = 2500
 
     async def noop_send(_context, _arguments) -> ToolResult:
         return ToolResult.success({})

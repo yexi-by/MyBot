@@ -273,7 +273,10 @@ export function Meter({
     >
       <span className="meter-fill" style={{ width: ratio * 100 + "%" }} />
       {marker !== undefined && max > 0 && (
-        <span className="meter-marker" style={{ left: (marker / max) * 100 + "%" }} />
+        <span
+          className="meter-marker"
+          style={{ left: Math.min(1, Math.max(0, marker / max)) * 100 + "%" }}
+        />
       )}
     </div>
   );

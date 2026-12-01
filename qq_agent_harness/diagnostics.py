@@ -21,18 +21,28 @@ def remote_error_metadata(data: JsonObject) -> str:
         "invalid_argument",
         "invalid_value",
         "authentication_error",
+        "unauthenticated",
         "permission_error",
+        "permission_denied",
         "rate_limit_exceeded",
+        "rate_limited",
+        "too_many_requests",
+        "resource_exhausted",
         "insufficient_quota",
+        "quota_exceeded",
+        "daily_limit_exceeded",
+        "billing_hard_limit_reached",
         "model_not_found",
         "unsupported_parameter",
+        "content_filter",
+        "content_policy_violation",
         "server_error",
         "overloaded_error",
     }
     parts = [
-        value
+        lowered
         for key in ("code", "type")
-        if isinstance(value := error.get(key), str) and value in codes
+        if isinstance(value := error.get(key), str) and (lowered := value.strip().lower()) in codes
     ]
     param = error.get("param")
     if isinstance(param, str) and re.fullmatch(
@@ -59,6 +69,9 @@ FIELDS = (
     "delay_seconds",
     "http_status",
     "error_type",
+    "error_class",
+    "provider",
+    "model",
     "tool",
     "status",
     "duration_ms",

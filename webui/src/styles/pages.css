@@ -82,6 +82,17 @@
   align-items: center;
   gap: 8px;
   font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.health-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px 14px;
+  padding: 12px 20px;
+}
+.health-tail {
+  white-space: nowrap;
 }
 .turn-title a {
   color: var(--text);
@@ -121,6 +132,7 @@
 .turn-meta {
   margin-top: 2px;
   font-size: var(--fs-xs);
+  overflow-wrap: anywhere;
 }
 .turn-context {
   display: flex;

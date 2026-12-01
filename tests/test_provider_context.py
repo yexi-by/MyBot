@@ -109,7 +109,7 @@ async def test_initial_background_is_chunked_before_first_normal_request(protoco
     assert "固定人格" in json.dumps(bodies[-1], ensure_ascii=False)
     assert "CURRENT" in json.dumps(bodies[-1]) and "sent-1" in json.dumps(bodies[-1])
     assert bodies[-1][field][1]["role"] == "user"
-    assert "历史背景摘要" in bodies[-1][field][1]["content"]
+    assert "前情记忆" in bodies[-1][field][1]["content"]
     assert "旧群聊内容" not in json.dumps(bodies[-1], ensure_ascii=False)
     assert (
         (bodies[-1].get("reasoning_effort") == "high")
@@ -140,16 +140,21 @@ async def test_compaction_keeps_recent_protocol_group_and_excludes_reasoning(pro
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         session = ModelSession(
-            ModelEndpoint(protocol=protocol, model="test", max_context_tokens=8192),
+            ModelEndpoint(
+                protocol=protocol,
+                model="test",
+                max_context_tokens=8192,
+                tool_output_max_chars=20_000,
+            ),
             "system",
             "CURRENT",
             client=client,
         )
         old = await session.step([])
-        session.result(old.calls[0], ToolResult.success({"data": "a" * 5000}))
+        session.result(old.calls[0], ToolResult.success({"data": "a" * 8000}))
         recent = await session.step([])
         session.result(recent.calls[0], ToolResult.success({"value": "small"}))
-        session.add_background("历史" * 2000)
+        session.add_background("历史" * 6500)
         await session.step([])
     field = "messages" if protocol == "chat_completions" else "input"
     final = bodies[-1][field]
@@ -231,7 +236,7 @@ async def test_summary_failure_preserves_original_context(protocol, invalid):
         assert "tools" not in body
         data = answer(
             protocol,
-            "" if invalid == "empty" else "z" * 12000 if invalid == "no_shrink" else "摘要",
+            "" if invalid == "empty" else "z" * 20000 if invalid == "no_shrink" else "摘要",
         )
         if invalid == "tools":
             data = call_answer(protocol, "forbidden")
@@ -249,7 +254,7 @@ async def test_summary_failure_preserves_original_context(protocol, invalid):
             "CURRENT",
             client=client,
         )
-        session.add_background("old " * 2000)
+        session.add_background("old " * 4000)
         original = copy.deepcopy(session.items)
         with pytest.raises(CompactionError):
             await session.step([])
@@ -299,7 +304,7 @@ async def test_fixed_current_and_tool_schemas_fail_without_any_http_request():
             client=client,
         )
         with pytest.raises(ContextLimitError):
-            await session.step([{"name": "huge", "description": "schema " * 2000}])
+            await session.step([{"name": "huge", "description": "schema " * 3000}])
 
 
 async def test_large_image_uses_independent_budget_and_is_preserved():
@@ -469,18 +474,18 @@ async def test_high_fixed_occupancy_can_summarize_recent_group_as_a_whole():
             return httpx.Response(200, json=answer("responses", "保留的背景结论"))
         normal += 1
         return httpx.Response(
-            200, json=answer("responses", "old-answer-" + "a" * 1000 if normal == 1 else "done")
+            200, json=answer("responses", "old-answer-" + "a" * 2000 if normal == 1 else "done")
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         session = ModelSession(
             ModelEndpoint(model="test", max_context_tokens=4096),
             "system",
-            "CURRENT-" + "a" * 5000,
+            "CURRENT-" + "a" * 8000,
             client=client,
         )
         await session.step([])
-        session.add_background("history " * 300)
+        session.add_background("history " * 600)
         await session.step([])
         assert session.context_state["compactions"] == 1
     final = json.dumps(bodies[-1])

@@ -278,7 +278,7 @@ async def test_empty_summary_retries_atomically_with_its_selected_protocol(
         session.add_background("历史资料" * 300)
         session.on_request_event = events.append
         if idle:
-            before, after = await session.compact_idle(
+            before, after, _model = await session.compact_idle(
                 ModelEndpoint(
                     protocol=protocol, model="summary", max_context_tokens=4096, max_retries=1
                 ),
@@ -495,7 +495,7 @@ async def test_cancel_during_retry_stops_waiting_and_preserves_context(
     store = make_store(tmp_path)
     waiting, requested = asyncio.Event(), asyncio.Event()
     attempts = 0
-    delay = 0 if during_request else 60
+    delay = 0.02 if during_request else 60
     original_event = AgentRuntime._model_request_event
 
     def request_event(self, key, event):

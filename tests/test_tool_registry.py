@@ -245,18 +245,24 @@ async def test_deferred_tools_discovery_and_direct_execution_respect_policy() ->
     )
     policy.tools["qq__forbidden_kick"] = False
 
-    # 初始上下文只暴露常驻工具与发现工具 qq__search_tools，但 available() 仍列出全部已开放工具。
+    # 初始上下文只暴露常驻工具与静态元工具 qq__search_tools / qq__call_tool，available() 仍列出全部已开放工具。
     initial_names = [item["name"] for item in registry.definitions(context)]
-    assert initial_names == ["qq__common_action", "qq__search_tools"]
+    assert initial_names == ["qq__common_action", "qq__search_tools", "qq__call_tool"]
     assert registry.available(context.scope) == ["qq__common_action", "qq__rare_ban"]
 
-    # 即使尚未搜索，只要权限开放即可直接调用按需工具；未开放工具仍被拒绝且不可被搜出。
+    # 权限开放时既可通过 qq__call_tool 静态代理调用，也可直接调用；未开放工具仍被拒绝且不可被搜出。
+    proxied = await registry.execute(
+        context, "qq__call_tool", {"name": "qq__rare_ban", "arguments": {"user_id": "20"}}
+    )
+    assert proxied.status == "ok"
     direct = await registry.execute(context, "qq__rare_ban", {"user_id": "20"})
     assert direct.status == "ok"
-    denied = await registry.execute(context, "qq__forbidden_kick", {"user_id": "20"})
+    denied = await registry.execute(
+        context, "qq__call_tool", {"name": "qq__forbidden_kick", "arguments": {"user_id": "20"}}
+    )
     assert denied.error_type == "PermissionDenied"
 
-    # 通过 qq__search_tools 按关键词检索后，匹配工具按解锁顺序追加在固定前缀之后（保护 KV Cache）。
+    # 通过 qq__search_tools 按关键词检索后，返回完整参数定义，且顶层 definitions 严格不变（零前缀缓存破坏）。
     searched = await registry.execute(context, "qq__search_tools", {"query": "禁言"})
     assert (
         searched.status == "ok"
@@ -265,9 +271,9 @@ async def test_deferred_tools_discovery_and_direct_execution_respect_policy() ->
     )
     assert [item["name"] for item in matched if isinstance(item, dict)] == ["qq__rare_ban"]
     after_names = [item["name"] for item in registry.definitions(context)]
-    assert after_names == ["qq__common_action", "qq__search_tools", "qq__rare_ban"]
+    assert after_names == ["qq__common_action", "qq__search_tools", "qq__call_tool"]
 
-    # 搜索未开放工具不会泄露，撤权后已发现的工具也会立即从 definitions 中移除。
+    # 搜索未开放工具不会泄露，撤权后无剩余延迟工具时自动隐藏静态元工具。
     forbidden_search = await registry.execute(context, "qq__search_tools", {"query": "踢出"})
     assert forbidden_search.status == "ok" and isinstance(forbidden_search.data, dict)
     assert forbidden_search.data["matched"] == []
@@ -276,7 +282,7 @@ async def test_deferred_tools_discovery_and_direct_execution_respect_policy() ->
     assert [item["name"] for item in registry.definitions(context)] == ["qq__common_action"]
 
 
-async def test_search_tools_returns_and_unlocks_all_matches_beyond_fifteen() -> None:
+async def test_search_tools_caps_inline_schemas_and_keeps_top_level_definitions_static() -> None:
     registry, context, _ = setup_registry()
     for index in range(22):
         registry.add(
@@ -293,6 +299,10 @@ async def test_search_tools_returns_and_unlocks_all_matches_beyond_fifteen() -> 
     assert searched.status == "ok" and isinstance(searched.data, dict)
     assert searched.data["total_matched"] == 22
     matched = searched.data["matched"]
-    assert isinstance(matched, list) and len(matched) == 22
-    expected = ["qq__search_tools"] + [f"qq__ext_{index:02d}" for index in range(22)]
-    assert [item["name"] for item in registry.definitions(context)] == expected
+    more = searched.data["more_tools"]
+    assert isinstance(matched, list) and len(matched) == 8
+    assert isinstance(more, list) and len(more) == 14
+    assert [item["name"] for item in registry.definitions(context)] == [
+        "qq__search_tools",
+        "qq__call_tool",
+    ]

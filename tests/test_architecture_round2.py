@@ -552,7 +552,7 @@ async def test_subagent_retry_logging_and_observability_across_attempt_and_recov
             assert retry_log["scope_key"] == scope.key
             assert retry_log["request_kind"] == "subagent"
             assert retry_log["http_status"] == 429
-            assert retry_log["error_type"] == "http_error"
+            assert retry_log["error_type"] == "rate_limit_exceeded"
             assert retry_log["retry"] == 1
             assert retry_log["max_retries"] == 3
             assert retry_log["attempt"] == 2
@@ -983,7 +983,7 @@ async def test_provider_coordinator_priority_concurrency_and_cancel_safety() -> 
     t_cancel = asyncio.create_task(worker("subagent"))
     t_model = asyncio.create_task(worker("model"))
     await _wait_until(
-        lambda: int(coord.status()[coord.endpoint_key(cfg)]["queued"]) == 5  # type: ignore[index]
+        lambda: int(coord.status()["endpoints"][coord.endpoint_key(cfg)]["queued"]) == 5  # type: ignore[index]
     )
 
     # 取消其中一个排队等待者，不能泄漏槽位
@@ -994,7 +994,7 @@ async def test_provider_coordinator_priority_concurrency_and_cancel_safety() -> 
     release_holder.set()
     await asyncio.gather(t_hold, t_idle, t_comp, t_sub, t_model)
     assert order == ["model", "subagent", "compaction", "idle_compaction"]
-    assert coord.status()[coord.endpoint_key(cfg)]["active"] == 0  # type: ignore[index]
+    assert coord.status()["endpoints"][coord.endpoint_key(cfg)]["active"] == 0  # type: ignore[index]
 
 
 async def test_idle_compaction_defers_during_429_cooldown_and_caps_retries(
@@ -1002,8 +1002,8 @@ async def test_idle_compaction_defers_during_429_cooldown_and_caps_retries(
 ) -> None:
     store = make_store(tmp_path)
     store.settings.providers["test"].max_retries = 10
-    store.settings.groups["a"].idle_compaction = IdleCompactionSettings(
-        enabled=True, after_minutes=5, min_tokens=0, model=ModelChoice()
+    store.settings.groups["a"].context.idle_compaction = IdleCompactionSettings(
+        enabled=True, after_minutes=5, min_tokens=0, keep_recent_turns=0, model=ModelChoice()
     )
     monkeypatch.setattr("qq_agent_harness.providers.retry_delay", lambda *_: 0)
 
@@ -1031,10 +1031,10 @@ async def test_idle_compaction_defers_during_429_cooldown_and_caps_retries(
             endpoint = store.settings.compaction_endpoint(runtime.sessions[key].scope)
             assert endpoint is not None
 
-            # 1. 目标服务商处于 429 冷却期：compact_idle_sessions 延后且不标记 idle_compacted
+            # 1. 目标服务商处于 429 冷却期：compact_idle_sessions 延后且不标记已完成压缩
             runtime.provider_coordinator.record_rate_limit(endpoint, 30.0)
             assert runtime.compact_idle_sessions(now=ended + 600) == []
-            assert runtime.sessions[key].idle_compacted is False
+            assert runtime.sessions[key].idle_compacted_turn == 0
             assert summary_attempts == 0
 
             # 2. 冷却结束后放行闲时压缩；尽管 provider.max_retries=10，闲时压缩重试被封顶在 IDLE_COMPACTION_MAX_RETRIES
@@ -1287,20 +1287,20 @@ async def test_provider_coordinator_dynamic_limit_changes_and_sync_limits() -> N
     await asyncio.wait_for(entered[1].wait(), 2.0)
 
     t2 = asyncio.create_task(wait1())
-    await _wait_until(lambda: int(coord.status()[key]["queued"]) == 1)  # type: ignore[index]
+    await _wait_until(lambda: int(coord.status()["endpoints"][key]["queued"]) == 1)  # type: ignore[index]
 
     # 释放 1 个在途槽位后仍有 1 个活跃请求，受新上限 1 约束，t2 不应被提前唤醒
     release[0].set()
     await t0
     await asyncio.sleep(0.03)
     assert not third_entered.is_set()
-    assert coord.status()[key]["active"] == 1  # type: ignore[index]
+    assert coord.status()["endpoints"][key]["active"] == 1  # type: ignore[index]
 
     # 释放第 2 个槽位后，active 归零才唤醒 t2
     release[1].set()
     await asyncio.gather(t1, t2)
     assert third_entered.is_set()
-    assert coord.status()[key]["active"] == 0  # type: ignore[index]
+    assert coord.status()["endpoints"][key]["active"] == 0  # type: ignore[index]
 
     # 8B: 1 -> 4 放宽上限（经 sync_limits）时立即唤醒新增额度内的排队请求
     h_entered = asyncio.Event()
@@ -1323,17 +1323,17 @@ async def test_provider_coordinator_dynamic_limit_changes_and_sync_limits() -> N
     th = asyncio.create_task(hold1())
     await asyncio.wait_for(h_entered.wait(), 2.0)
     tw = [asyncio.create_task(queued_worker(i)) for i in range(3)]
-    await _wait_until(lambda: int(coord.status()[key]["queued"]) == 3)  # type: ignore[index]
+    await _wait_until(lambda: int(coord.status()["endpoints"][key]["queued"]) == 3)  # type: ignore[index]
 
     coord.sync_limits([cfg4])
     await asyncio.wait_for(asyncio.gather(*(ev.wait() for ev in woken_events)), 2.0)
     assert sorted(woken) == [0, 1, 2]
-    assert coord.status()[key]["active"] == 4  # type: ignore[index]
+    assert coord.status()["endpoints"][key]["active"] == 4  # type: ignore[index]
 
     h_release.set()
     woken_release.set()
     await asyncio.gather(th, *tw)
-    assert coord.status()[key]["active"] == 0  # type: ignore[index]
+    assert coord.status()["endpoints"][key]["active"] == 0  # type: ignore[index]
 
     # 8C: 1 -> 0（取消限制）时立即释放所有排队等待者且无计数泄漏
     h2_entered = asyncio.Event()
@@ -1353,14 +1353,14 @@ async def test_provider_coordinator_dynamic_limit_changes_and_sync_limits() -> N
     await asyncio.wait_for(h2_entered.wait(), 2.0)
     tu0 = asyncio.create_task(wait_unlim(0))
     tu1 = asyncio.create_task(wait_unlim(1))
-    await _wait_until(lambda: int(coord.status()[key]["queued"]) == 2)  # type: ignore[index]
+    await _wait_until(lambda: int(coord.status()["endpoints"][key]["queued"]) == 2)  # type: ignore[index]
 
     coord.sync_limits([cfg0])
     await asyncio.wait_for(asyncio.gather(u_done[0].wait(), u_done[1].wait()), 2.0)
     h2_release.set()
     await asyncio.gather(th2, tu0, tu1)
-    assert coord.status()[key]["active"] == 0  # type: ignore[index]
-    assert coord.status()[key]["queued"] == 0  # type: ignore[index]
+    assert coord.status()["endpoints"][key]["active"] == 0  # type: ignore[index]
+    assert coord.status()["endpoints"][key]["queued"] == 0  # type: ignore[index]
 
 
 async def test_model_session_429_retry_honors_longer_shared_cooldown() -> None:
@@ -1795,7 +1795,7 @@ def test_put_api_config_syncs_provider_concurrency_limits(tmp_path: Path) -> Non
             t_hold = asyncio.create_task(hold())
             await asyncio.wait_for(holder_in.wait(), 2.0)
             t_wait = asyncio.create_task(wait_next())
-            await _wait_until(lambda: int(coord.status()[key]["queued"]) == 1)
+            await _wait_until(lambda: int(coord.status()["endpoints"][key]["queued"]) == 1)
             return t_hold, t_wait
 
         t_hold, t_wait = client.portal.call(_setup_waiter)
@@ -1816,7 +1816,7 @@ def test_put_api_config_syncs_provider_concurrency_limits(tmp_path: Path) -> Non
             await asyncio.gather(t_hold, t_wait)
 
         client.portal.call(_verify_and_cleanup)
-        assert coord.status()[key]["limit"] == 3  # type: ignore[index]
-        assert coord.status()[key]["active"] == 0  # type: ignore[index]
+        assert coord.status()["endpoints"][key]["limit"] == 3  # type: ignore[index]
+        assert coord.status()["endpoints"][key]["active"] == 0  # type: ignore[index]
 
 

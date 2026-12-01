@@ -14,18 +14,20 @@
 
 ### 模型路由与上下文管理
 
-- **连接与模型解耦**：`[providers.<id>]` 仅配置连接（`responses` 或 `chat_completions` 协议、`base_url`、密钥、代理、SSE 流式及空闲超时 `idle_timeout`、自动重试 `max_retries`）；各会话独立配置会话模型、`reasoning_effort`、输入模态与上下文预算 `max_context_tokens`（默认 `128000`）。
-- **轮内减压与压缩**：请求前结合本地估算与上游返回 `usage` 校准上下文占用。达到预算 80% 时，先执行零模型开销的两级前置减压（裁剪历史超 8 KB 工具回执头尾 → 将历史内联图片/音频卸载为占位说明）；仍超阈值时调用会话模型生成第一人称前情记忆摘要（`<session_memory>`），压缩至 `compaction_target_percent`（默认 `50%`）。
-- **闲时压缩**：启用 `idle_compaction` 后，会话闲置满 `after_minutes` 且可压缩内容达 `min_tokens` 时，后台使用指定轻量模型将人格与最新知识库以外的历史合并为单份摘要，避免提示缓存过期后全量重计费。压缩期间若收到新唤醒消息，立即中断压缩并保留原文处理新消息。
-- **执行调度**：单轮不设模型请求次数或消息发送次数硬上限；同批连续只读工具自动并发执行；轮次执行期间同会话新到达的唤醒消息在步骤边界实时并入；内置重复相同报错防死循环拦截。
+- **连接与模型解耦**：`[providers.<id>]` 仅配置连接（`responses` 或 `chat_completions` 协议、`base_url`、密钥、代理、并发上限 `max_concurrent_requests`、SSE 流式及空闲超时 `idle_timeout`、自动重试 `max_retries`）；各会话独立配置主模型、备选回落模型链 `fallback_models`、输入模态与上下文策略 `[*.context]`。按 `(provider, endpoint, protocol, model)` 独立熔断，日配额耗尽或流式限流自动切换回落模型。
+- **三层上下文减压与压缩**：
+  - **Tier 0 入库溢写**：超长工具输出在入库前截断为首尾预览并转存至会话级有界 LRU 缓冲（`qq__read_spill` 分段回读），热缓存期严格 Append-Only。
+  - **Tier 1 冷缓存瘦身**：缓存变冷（默认 `cache_cold_seconds = 300`）后以零模型开销幂等折叠历史工具回执、卸载旧轮次内联媒体并清理纯明文推理负载。
+  - **Tier 2 统一 Epoch 压缩**：轮内超 `context.trigger_percent`（默认 `80%`）或闲置满足 `context.idle_compaction`（默认 60 分钟 / 80k 可压缩 token / 保留最近 `keep_recent_turns = 2` 轮原文）时，固定 `[system, latest_knowledge]` 前缀并按条目边界分块摘要至 `context.target_percent`（默认 `40%`）。
+- **执行调度**：单轮不设模型请求次数或消息发送次数硬上限；同批连续只读工具自动并发执行；轮次执行期间同会话新到达的唤醒消息在步骤边界实时并入；内置无进展循环防卫拦截。
 
 ### 能力与工具目录
 
-工具参数 Schema 与权限控制共用同一定义。每次请求固定排序提供常驻工具并按解锁顺序追加扩展工具，保护上游前缀缓存。
+工具参数 Schema 与权限控制共用同一定义。顶层工具表在会话期间严格静态不变，扩展工具通过静态代理 `qq__search_tools` 与 `qq__call_tool` 按需检索和调用，超长输出通过 `qq__read_spill` 分段读取，最大化上游 KV 前缀缓存命中率。
 
 | 分类 / 配置段 | 核心工具 | 能力说明 |
 | :--- | :--- | :--- |
-| **QQ 基础与扩展**<br>(`messages` / `members` / `groups` 等) | `qq__send_message`、`qq__read_media`、`qq__save_media_to_workspace`、`qq__get_history`、`qq__search_tools` 等（共 106 个工具） | 高频工具默认常驻；禁言、头衔、公告、待办、相册、群文件、收藏表情等扩展工具通过 `qq__search_tools` 按关键词或分类检索加载。媒体工具支持读取消息附件、用户/群头像及官方图床图片，合并转发与成员列表支持筛选分页。完整动作映射见 WebUI「工具」页。 |
+| **QQ 基础与扩展**<br>(`messages` / `members` / `groups` 等) | 9 个常驻核心工具（`qq__send_message`、`qq__get_history`、`qq__get_message`、`qq__get_forward_messages`、`qq__read_media`、`qq__save_media_to_workspace`、`qq__get_group_info`、`qq__get_group_member_info`、`qq__get_group_member_list`）+ 静态元工具 `qq__search_tools` / `qq__call_tool` / `qq__read_spill` | 仅高频核心工具常驻；其余低频群管、公告、待办、相册、群文件、戳一戳、AI 语音等 97 个扩展动作均延迟，通过 `qq__search_tools` 查参数并经 `qq__call_tool` 执行。完整动作映射见 WebUI「工具」页。 |
 | **共享工作区**<br>(`[workspace]`) | `workspace__read_file` / `write_file` / `edit_file` / `list_files` / `search_files` / `delete_path` / `exec` | 单容器持久化共享目录（默认软上限 50 GB），支持 UTF-8 字节分页读写、精确片段替换、正则搜索及洁净环境变量子进程执行。详见 [共享工作区说明](docs/workspace.md)。 |
 | **后台子代理**<br>(`subagent`) | `subagent__spawn` / `list` / `inspect` / `send` / `cancel` | 异步派生独立上下文后台协程处理长耗时分析或检索，继承当前会话策略（剥离对外发言与群管写操作），支持进度巡检、轨迹抽查、运行中实时纠偏、原上下文续跑及完成后主动唤醒主会话。 |
 | **按需技能**<br>(`skills`) | `skill__load` | 自动注入 `config/skills/` 下的技能摘要索引，按需读取领域作业规范。 |

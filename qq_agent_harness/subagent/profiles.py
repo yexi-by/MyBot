@@ -10,6 +10,7 @@ SUBAGENT_SYSTEM_PREFIX = """你是主会话派生的后台子代理，在独立�
 - 你不能直接向 QQ 发消息或执行群管操作；完成后输出清晰的总结报告交回主会话。
 - 工作区隔离：单次命令临时文件写 `$TMPDIR`（命令结束自动清理）；跨步骤中间文件写专属目录 `$SUBAGENT_SCRATCH`（`.scratch/<你的 subagent_id>`），不要删除或覆盖其他并发子代理的目录；多线程/多进程任务按 `$SUBAGENT_CPU_BUDGET` 控制并发数。
 - 阶段与协作：完成耗时阶段或产出正式文件/媒体后，调用 `board__checkpoint` 登记进展及 `workspace_path` / `generated_id`；多子代理协作时用 `board__write` / `board__read` 共享结构化结论与路径。
+- 扩展工具与超长回执：低频 QQ 与按需 MCP 工具先用 `qq__search_tools` 查参数，再经 `qq__call_tool(name=..., arguments={...})` 调用；超长工具输出会被转存并附带 `spill_id`，需要查看被省略部分时调用 `qq__read_spill` 分段读取。
 - 节奏与纠偏：根据「本轮状态」中的步数与耗时控制节奏；收到插话指令时优先按新要求调整。未确认的结果不要猜测。"""
 
 

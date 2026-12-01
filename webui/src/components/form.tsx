@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { Check, Dices, Eye, EyeOff, Plus, X } from "lucide-react";
 import { ApiError, errorMessage, get } from "../lib/api";
-import { change, useConfig } from "../lib/config";
+import { change, changeMany, useConfig } from "../lib/config";
 import { formatNumber } from "../lib/format";
 import { getAt, object } from "../lib/types";
 import type { Json, Path } from "../lib/types";
@@ -675,7 +675,7 @@ export function ModelPicker({
 }
 
 /** 服务商选择：选项来自配置中的服务商；已删除的旧值保留显示，由校验提示重新选择。 */
-function ProviderSelect({
+export function ProviderSelect({
   id,
   def,
   value,
@@ -726,12 +726,13 @@ export function ConfigField({
   help?: ReactNode;
 }) {
   const state = useConfig();
-  if (def.hidden?.(state.draft, base)) return null;
   const path = [...base, def.key];
+  const error = state.issues.find((issue) => startsWith(issue.path, path))?.message;
+  // 若被条件隐藏的字段本身存在阻塞保存的校验错误，强制展示以便用户直接定位与修复。
+  if (def.hidden?.(state.draft, base) && !error) return null;
   const id = fieldId(path);
   const value = getAt(state.draft, path);
   const dirty = state.changed.some((item) => startsWith(item, path) || startsWith(path, item));
-  const error = state.issues.find((issue) => startsWith(issue.path, path))?.message;
   const update = (next: Json) => change(path, next);
   const shell = (control: ReactNode) => (
     <FieldShell
@@ -818,7 +819,18 @@ export function ConfigField({
           id={id}
           def={def}
           value={typeof value === "string" ? value : ""}
-          onChange={update}
+          onChange={(next) => {
+            const prev = typeof value === "string" ? value : "";
+            const nextStr = typeof next === "string" ? next : "";
+            if (nextStr === prev) return;
+            // 切换服务商时联动清空同组 model.name（切回空服务商时同步清空 reasoning_effort），防止错配模型被自动热保存。
+            const updates: [Path, Json | undefined][] = [[path, nextStr]];
+            const groupObj = object(getAt(state.draft, base));
+            if ("name" in groupObj) updates.push([[...base, "name"], ""]);
+            if (!nextStr && "reasoning_effort" in groupObj)
+              updates.push([[...base, "reasoning_effort"], null]);
+            changeMany(updates);
+          }}
           invalid={!!error}
         />,
       );
@@ -871,7 +883,11 @@ export function ConfigSection({
   plain?: boolean;
 }) {
   const state = useConfig();
-  const visible = def.fields.filter((field) => !field.hidden?.(state.draft, base));
+  const visible = def.fields.filter((field) => {
+    if (!field.hidden?.(state.draft, base)) return true;
+    const fieldPath = [...base, field.key];
+    return state.issues.some((issue) => startsWith(issue.path, fieldPath));
+  });
   if (!visible.length && !children) return null;
   return (
     <section className={plain ? "form-section plain" : "card form-section"} id={"section-" + def.id}>

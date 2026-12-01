@@ -19,11 +19,11 @@ from ..contracts import (
     JsonValue,
     Model,
     NapCatConnection,
-    OrderedSet,
 )
 from ..providers import ModelSession
 from ..session_view import project
 from ..settings import ReasoningEffort
+from ..spill import OutputSpillStore
 
 CATEGORY_LABELS = {"subagent": "子任务委派"}
 
@@ -508,7 +508,7 @@ class SubagentRecord:
     depends_on_ids: tuple[str, ...] = ()
     depends_on_keys: tuple[str, ...] = ()
     wake_policy: Literal["on_complete", "silent"] = "on_complete"
-    discovered_tools: OrderedSet = field(default_factory=OrderedSet)
+    spill_store: OutputSpillStore = field(default_factory=OutputSpillStore)
     read_workspace: Callable[[str], Awaitable[bytes]] | None = None
     write_workspace: Callable[..., Awaitable[None]] | None = None
     fallback_napcat: NapCatConnection | None = None
@@ -556,8 +556,11 @@ class SubagentRecord:
 
     def measure(self) -> int:
         if self.model is None:
-            return 0
-        return len(json.dumps(self.model.items, ensure_ascii=False).encode("utf-8"))
+            return self.spill_store.total_bytes
+        return (
+            len(json.dumps(self.model.items, ensure_ascii=False).encode("utf-8"))
+            + self.spill_store.total_bytes
+        )
 
     def elapsed(self, now: float | None = None) -> float:
         if self.state in ("waiting", "queued", "skipped") and self.total_steps == 0:

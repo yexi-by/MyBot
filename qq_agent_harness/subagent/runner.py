@@ -24,7 +24,13 @@ from ..blackboard import (
     parse_board_arguments,
 )
 from ..contracts import ConversationScope, JsonObject, JsonValue, ToolContext, ToolResult
-from ..engine import ExecutedCalls, ExecutionHooks, LoopGuard, execute_tool_calls
+from ..engine import (
+    ExecutedCalls,
+    ExecutionHooks,
+    LoopGuard,
+    execute_tool_calls,
+    resolve_call_target,
+)
 from ..providers import (
     CompactionError,
     ContextLimitError,
@@ -33,6 +39,7 @@ from ..providers import (
     ToolCall,
 )
 from ..registry import ToolRegistry
+from ..settings import ModelEndpoint
 from .models import (
     MAX_PARALLEL_READ_TOOLS,
     MAX_STALL_NOTICES_PER_RUN,
@@ -56,6 +63,7 @@ class RunnerHost(Protocol):
     workflows: OrderedDict[str, WorkflowRecord]
 
     def _policy_alive(self, record: SubagentRecord) -> str | None: ...
+    def _subagent_endpoints(self, record: SubagentRecord) -> list[ModelEndpoint]: ...
     def _child_context(self, record: SubagentRecord) -> ToolContext: ...
     def _board_for_record(self, record: SubagentRecord) -> SharedBlackboard: ...
     def _sync_media(
@@ -344,18 +352,24 @@ async def run_subagent(host: RunnerHost, record: SubagentRecord, generation: int
 
     def on_tool_result(call: ToolCall, res: ToolResult, _duration_ms: int) -> str | None:
         session.result(call, res)
-        executed[call.id] = (
-            call.name,
-            call.arguments,
-            res.model_copy(
-                update={
-                    "data": None,
-                    "message": res.message or "该调用已执行，详细结果见先前回执",
-                }
-            ),
-        )
+        eff_name, _ = resolve_call_target(call)
+        if (
+            call.id not in executed
+            and res.error_type != "DuplicateCall"
+            and res.status != "cancelled"
+        ):
+            executed[call.id] = (
+                call.name,
+                call.arguments,
+                res.model_copy(
+                    update={
+                        "data": None,
+                        "message": res.message or "该调用已执行，详细结果见先前回执",
+                    }
+                ),
+            )
         if res.status != "cancelled":
-            record.last_tool = call.name
+            record.last_tool = eff_name
         record.last_activity_at = time.time()
         record.updated_at = record.last_activity_at
         host._sync_media(record, child_context, synced_media)
@@ -363,8 +377,9 @@ async def run_subagent(host: RunnerHost, record: SubagentRecord, generation: int
         return None if res.status == "cancelled" else loop_guard.observe(call, res)
 
     def on_batch_start(batch: list[ToolCall]) -> None:
+        first_name = resolve_call_target(batch[0])[0]
         record.current_tool = (
-            batch[0].name if len(batch) == 1 else f"{batch[0].name} 等 {len(batch)} 项"
+            first_name if len(batch) == 1 else f"{first_name} 等 {len(batch)} 项"
         )
         record.current_tool_started_at = time.time()
 
@@ -375,7 +390,7 @@ async def run_subagent(host: RunnerHost, record: SubagentRecord, generation: int
     def on_exclusive_start(call: ToolCall) -> None:
         nonlocal interrupted_call
         interrupted_call = call.id
-        record.current_tool = call.name
+        record.current_tool = resolve_call_target(call)[0]
         record.current_tool_started_at = time.time()
 
     def on_exclusive_end(_call: ToolCall, interrupted: bool) -> None:
@@ -431,6 +446,18 @@ async def run_subagent(host: RunnerHost, record: SubagentRecord, generation: int
             state_obj["wrap_up"] = True
         session.action_state = state_obj
 
+    def on_fallback(prev_ep: ModelEndpoint, next_ep: ModelEndpoint, reason: str) -> None:
+        target_label = (
+            f"{next_ep.provider_name}/{next_ep.model}" if next_ep.provider_name else next_ep.model
+        )
+        host._emit_record(
+            record.scope.key,
+            f"子代理「{record.title}」模型 {prev_ep.model} 不可用（{reason}），已自动回落到 {target_label}",
+            status="warning",
+            subagent_id=record.id,
+            **({"workflow_id": record.workflow_id} if record.workflow_id else {}),
+        )
+
     try:
         finished_cleanly = False
         while record.steps < record.max_steps:
@@ -458,6 +485,8 @@ async def run_subagent(host: RunnerHost, record: SubagentRecord, generation: int
                 wrap_ok = False
                 try:
                     async with asyncio.timeout(max(5.0, soft_grace)):
+                        session.fallback_endpoints = host._subagent_endpoints(record)
+                        session.on_fallback = on_fallback
                         wrap_reply = await session.step([])
                     record.report = wrap_reply.text.strip()
                     record.consecutive_retries = 0
@@ -503,6 +532,8 @@ async def run_subagent(host: RunnerHost, record: SubagentRecord, generation: int
                 *host.registry.definitions(child_context, tool_filter=tool_filter),
                 *local_defs,
             ]
+            session.fallback_endpoints = host._subagent_endpoints(record)
+            session.on_fallback = on_fallback
             reply = await session.step(defs)
             record.consecutive_retries = 0
             record.last_activity_at = time.time()
@@ -538,6 +569,8 @@ async def run_subagent(host: RunnerHost, record: SubagentRecord, generation: int
                 "请汇总已完成内容、关键路径/数据与未完成项。"
             )
             update_action_state(wrap_up=True)
+            session.fallback_endpoints = host._subagent_endpoints(record)
+            session.on_fallback = on_fallback
             wrap_reply = await session.step([])
             record.report = wrap_reply.text.strip()
             record.consecutive_retries = 0

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import tomlkit
 from pydantic import ValidationError
-from tomlkit.container import Container
+from tomlkit.container import Container, OutOfOrderTableProxy
 from tomlkit.exceptions import ConvertError
 
 from .contracts import JsonObject
@@ -32,6 +32,51 @@ def checksum(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
 
 
+def _inline_array_of_tables(items: list[object]) -> object:
+    """将对象数组序列化为内联表数组，避免 tomlkit AoT 抢占邻近子表的注释头。"""
+    arr = tomlkit.array()
+    arr.multiline(bool(items))
+    for elem in items:
+        if isinstance(elem, dict):
+            inline = tomlkit.inline_table()
+            for k, v in elem.items():
+                if v is not None:
+                    inline[str(k)] = v
+            arr.append(inline)
+        else:
+            arr.append(elem)
+    return arr
+
+
+def _merge_proxy(proxy: OutOfOrderTableProxy, value: dict[str, object]) -> None:
+    """对乱序分布的 TOML 子表代理做增量更新，保留各个分片表中的原有注释。"""
+    for key in list(proxy.keys()):
+        if key not in value:
+            del proxy[key]
+    for key, item in value.items():
+        if item is None:
+            if key in proxy:
+                del proxy[key]
+        elif isinstance(item, dict):
+            current = proxy.get(key)
+            current_val = getattr(current, "value", None)
+            if isinstance(current, OutOfOrderTableProxy):
+                _merge_proxy(current, item)
+            elif isinstance(current_val, Container):
+                merge_table(current_val, item)
+            elif isinstance(current, Container):
+                merge_table(current, item)
+            else:
+                table = tomlkit.table()
+                merge_table(table.value, item)
+                proxy[key] = table
+        elif isinstance(item, list) and any(isinstance(elem, dict) for elem in item):
+            if key not in proxy or proxy[key] != item:
+                proxy[key] = _inline_array_of_tables(item)
+        elif key not in proxy or proxy[key] != item:
+            proxy[key] = tomlkit.item(item)
+
+
 def merge_table(target: Container, value: dict[str, object]) -> None:
     for key in list(target):
         if key not in value:
@@ -42,19 +87,42 @@ def merge_table(target: Container, value: dict[str, object]) -> None:
                 del target[key]
         elif isinstance(item, dict):
             current = target.get(key)
-            if not isinstance(current, Container) and not hasattr(current, "value"):
-                target[key] = tomlkit.table()
-            current = target[key]
-            if hasattr(current, "value") and isinstance(current.value, Container):
-                merge_table(current.value, item)
+            current_val = getattr(current, "value", None)
+            if isinstance(current, OutOfOrderTableProxy):
+                _merge_proxy(current, item)
+            elif isinstance(current_val, Container):
+                merge_table(current_val, item)
             elif isinstance(current, Container):
                 merge_table(current, item)
             else:
                 table = tomlkit.table()
                 merge_table(table.value, item)
                 target[key] = table
+        elif isinstance(item, list) and any(isinstance(elem, dict) for elem in item):
+            if key not in target or target[key] != item:
+                target[key] = _inline_array_of_tables(item)
         elif key not in target or target[key] != item:
             target[key] = tomlkit.item(item)
+
+
+def _extract_raw_auth_state(path: Path) -> tuple[str, bool]:
+    """配置全量校验失败时以 fail-closed 方式提取 auth_token；文件损坏无法解析时锁定鉴权。"""
+    try:
+        raw = path.read_bytes().decode("utf-8-sig")
+        doc = tomlkit.parse(raw).unwrap()
+    except OSError, ValueError, UnicodeError:
+        return "", True
+    if not isinstance(doc, dict):
+        return "", True
+    server = doc.get("server")
+    if server is None:
+        return "", False
+    if not isinstance(server, dict):
+        return "", True
+    token = server.get("auth_token", "")
+    if isinstance(token, str):
+        return token, False
+    return "", True
 
 
 class ConfigStore:
@@ -65,11 +133,18 @@ class ConfigStore:
         self.revision = 0
         self.last_sha = ""
         self.settings: HarnessSettings = HarnessSettings()
+        self.config_valid = False
+        self.fallback_auth_token = ""
+        self.auth_locked = False
         try:
             self.reload()
         except ConfigError:
             if not allow_invalid:
                 raise
+            self.fallback_auth_token, self.auth_locked = _extract_raw_auth_state(self.path)
+
+    def effective_auth_token(self) -> str:
+        return self.settings.server.auth_token if self.config_valid else self.fallback_auth_token
 
     def resolve_file(self, relative: str) -> Path:
         requested = Path(relative)
@@ -155,6 +230,9 @@ class ConfigStore:
             self.settings = settings
             self.last_sha = sha
             self.revision += 1
+            self.config_valid = True
+            self.fallback_auth_token = settings.server.auth_token
+            self.auth_locked = False
             return True
 
     def snapshot(self) -> JsonObject:

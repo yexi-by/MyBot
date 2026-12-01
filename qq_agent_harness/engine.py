@@ -8,9 +8,24 @@ from dataclasses import dataclass
 
 from .contracts import JsonObject, ToolContext, ToolDefinition, ToolResult
 from .providers import ToolCall
-from .registry import ToolRegistry
+from .registry import META_TOOL_NAMES, ToolRegistry
 
 type ExecutedCalls = dict[str, tuple[str, JsonObject, ToolResult]]
+
+
+def resolve_call_target(call: ToolCall) -> tuple[str, JsonObject]:
+    """仅当 qq__call_tool 外壳合法且目标非元工具时解包实际目标名与参数，防畸形调用污染循环防卫。"""
+    if call.name == "qq__call_tool" and set(call.arguments).issubset({"name", "arguments"}):
+        target = call.arguments.get("name")
+        raw_args = call.arguments.get("arguments")
+        if (
+            isinstance(target, str)
+            and (clean := target.strip())
+            and clean not in META_TOOL_NAMES
+            and (raw_args is None or isinstance(raw_args, dict))
+        ):
+            return clean, (raw_args if isinstance(raw_args, dict) else {})
+    return call.name, call.arguments
 
 
 class LoopGuard:
@@ -42,25 +57,33 @@ class LoopGuard:
         self._count = 0
 
     def is_blocked(self, call: ToolCall) -> bool:
-        if call.name in self.ignored_tools or self._signature is None:
+        eff_name, eff_args = resolve_call_target(call)
+        if self._signature is None:
             return False
         if self._count < self.block_threshold - 1:
             return False
         if self.block_errors_only and not self._signature[2].startswith("err:"):
             return False
-        canon_args = json.dumps(call.arguments, sort_keys=True, ensure_ascii=False)
-        return self._signature[0] == call.name and self._signature[1] == canon_args
+        canon_args = json.dumps(eff_args, sort_keys=True, ensure_ascii=False)
+        return self._signature[0] == eff_name and self._signature[1] == canon_args
 
     def observe(self, call: ToolCall, result: ToolResult) -> str | None:
-        if call.name in self.ignored_tools:
+        # 已触发熔断拦截的回执不能覆盖原签名或重置计数，避免下一次同参调用直接穿透。
+        if result.error_type == "RepeatedToolCallBlocked":
+            if self._signature is not None:
+                self._count += 1
             return None
-        canon_args = json.dumps(call.arguments, sort_keys=True, ensure_ascii=False)
+        eff_name, eff_args = resolve_call_target(call)
+        # 忽略工具仅在成功调用时豁免，连续报错的检索循环依然会被防卫拦截。
+        if eff_name in self.ignored_tools and result.status == "ok":
+            return None
+        canon_args = json.dumps(eff_args, sort_keys=True, ensure_ascii=False)
         outcome_fp = (
             f"err:{result.error_type}:{result.message}"
             if result.status != "ok"
             else "ok:" + json.dumps(result.data, sort_keys=True, ensure_ascii=False)[:1024]
         )
-        sig = (call.name, canon_args, outcome_fp)
+        sig = (eff_name, canon_args, outcome_fp)
         if sig == self._signature:
             self._count += 1
         else:
@@ -75,7 +98,7 @@ class LoopGuard:
             )
         preview = canon_args if len(canon_args) <= 300 else canon_args[:300] + "…"
         return (
-            f"循环警告：{call.name}（参数 {preview}）已连续重复调用 {self._count} 次无进展，"
+            f"循环警告：{eff_name}（参数 {preview}）已连续重复调用 {self._count} 次无进展，"
             "请立即更换方案或结束任务。"
         )
 
@@ -150,20 +173,16 @@ async def execute_tool_calls(
                 hooks.local_concurrency_safe is not None
                 and hooks.local_concurrency_safe(call.name)
             )
-        tool_def = registry.tools.get(call.name)
-        if tool_def is None or not tool_def.concurrency_safe:
-            return False
-        if hooks.tool_filter is not None and not hooks.tool_filter(tool_def):
-            return False
-        return True
+        return registry.is_concurrency_safe(
+            call.name, call.arguments, tool_filter=hooks.tool_filter
+        )
 
     def is_disallowed_registry_call(call: ToolCall) -> bool:
-        if hooks.tool_filter is None or call.name == "qq__search_tools":
-            return False
         if is_local(call.name):
             return False
-        tool_def = registry.tools.get(call.name)
-        return tool_def is None or not hooks.tool_filter(tool_def)
+        return registry.is_disallowed_by_filter(
+            call.name, call.arguments, tool_filter=hooks.tool_filter
+        )
 
     while idx < len(calls):
         cancelled = hooks.is_cancelled()
@@ -220,12 +239,20 @@ async def execute_tool_calls(
         if can_run_parallel(call):
             batch = [call]
             seen_ids = {call.id}
+            first_name, first_args = resolve_call_target(call)
+            seen_sigs = {(first_name, json.dumps(first_args, sort_keys=True, ensure_ascii=False))}
             idx += 1
             while idx < len(calls) and len(batch) < max_parallel:
                 nxt = calls[idx]
                 if nxt.id in seen_ids or not can_run_parallel(nxt):
                     break
+                nxt_name, nxt_args = resolve_call_target(nxt)
+                nxt_sig = (nxt_name, json.dumps(nxt_args, sort_keys=True, ensure_ascii=False))
+                # 同一并发批内出现完全相同的工具+参数调用时停止合并，避免批量穿透 LoopGuard。
+                if nxt_sig in seen_sigs:
+                    break
                 seen_ids.add(nxt.id)
+                seen_sigs.add(nxt_sig)
                 batch.append(nxt)
                 idx += 1
 

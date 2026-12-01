@@ -1451,12 +1451,27 @@ function SessionSummary({
   const available = detail.available_tools;
   const subagents = detail.subagents ?? [];
   const workflows = detail.workflows ?? [];
-  const hitRatio =
-    context.prompt_tokens_total && context.prompt_tokens_total > 0 && context.cached_tokens_total
-      ? Math.round((context.cached_tokens_total / context.prompt_tokens_total) * 100)
-      : context.input_tokens && context.input_tokens > 0 && context.cached_tokens
-        ? Math.round((context.cached_tokens / context.input_tokens) * 100)
-        : 0;
+  const hasCumulativeHit =
+    typeof context.prompt_tokens_total === "number" && context.prompt_tokens_total > 0;
+  const hitRatio = hasCumulativeHit
+    ? Math.min(
+        100,
+        Math.max(
+          0,
+          Math.round(
+            (typeof context.cache_hit_rate === "number"
+              ? context.cache_hit_rate
+              : (context.cached_tokens_total ?? 0) / context.prompt_tokens_total!) * 100,
+          ),
+        ),
+      )
+    : context.input_tokens && context.input_tokens > 0 && typeof context.cached_tokens === "number"
+      ? Math.min(100, Math.max(0, Math.round((context.cached_tokens / context.input_tokens) * 100)))
+      : null;
+  const warn =
+    typeof context.trigger_tokens === "number" && context.trigger_tokens > 0
+      ? used >= context.trigger_tokens
+      : max > 0 && used / max >= 0.8;
   return (
     <section className="card session-overview">
       {max > 0 && (
@@ -1466,12 +1481,16 @@ function SessionSummary({
             value={used}
             max={max}
             marker={context.trigger_tokens}
-            tone={used / max >= 0.8 ? "warning" : "accent"}
+            tone={warn ? "warning" : "accent"}
           />
           <span className="tiny muted num">
             上下文 {formatNumber(used)} / {formatNumber(max)} token
+            {context.conversation_tokens !== undefined && context.tools_tokens !== undefined
+              ? `（对话 ${formatNumber(context.conversation_tokens)} + 工具 ${formatNumber(context.tools_tokens)}）`
+              : ""}
             {context.cached_tokens ? ` · 本次命中缓存 ${formatNumber(context.cached_tokens)}` : ""}
             {context.reasoning_tokens ? ` · 推理 ${formatNumber(context.reasoning_tokens)}` : ""}
+            {context.epoch && context.epoch > 1 ? ` · Epoch ${context.epoch}` : ""}
             {context.usage_source ? " · " + (usageSources[context.usage_source] ?? context.usage_source) : ""}
           </span>
         </div>
@@ -1493,17 +1512,19 @@ function SessionSummary({
           </dd>
         </div>
         <div>
-          <dt>上下文减压 / 压缩</dt>
+          <dt>上下文瘦身 / 压缩</dt>
           <dd className="num">
             {context.compactions ?? 0} 次摘要
-            {(context.prunes ?? 0) > 0 && (
-              <span className="stat-note">预裁剪 {context.prunes} 次</span>
+            {((context.prunes ?? 0) > 0 || (context.spill_count ?? 0) > 0) && (
+              <span className="stat-note">
+                冷瘦身 {context.prunes ?? 0} · 溢写 {context.spill_count ?? 0}
+              </span>
             )}
           </dd>
         </div>
-        {hitRatio > 0 && (
+        {hitRatio !== null && (
           <div>
-            <dt>累计缓存命中率</dt>
+            <dt>{hasCumulativeHit ? "累计缓存命中率" : "本次缓存命中率"}</dt>
             <dd className="num">{hitRatio}%</dd>
           </div>
         )}
@@ -1790,12 +1811,27 @@ function SubagentSummaryCard({ detail }: { detail: SubagentDetail }) {
   const artifacts = detail.artifacts ?? [];
   const retryTotal = detail.retry_count ?? context.retry_count ?? 0;
   const consecRetries = detail.consecutive_retries ?? 0;
-  const hitRatio =
-    context.prompt_tokens_total && context.prompt_tokens_total > 0 && context.cached_tokens_total
-      ? Math.round((context.cached_tokens_total / context.prompt_tokens_total) * 100)
-      : context.input_tokens && context.input_tokens > 0 && context.cached_tokens
-        ? Math.round((context.cached_tokens / context.input_tokens) * 100)
-        : 0;
+  const hasCumulativeHit =
+    typeof context.prompt_tokens_total === "number" && context.prompt_tokens_total > 0;
+  const hitRatio = hasCumulativeHit
+    ? Math.min(
+        100,
+        Math.max(
+          0,
+          Math.round(
+            (typeof context.cache_hit_rate === "number"
+              ? context.cache_hit_rate
+              : (context.cached_tokens_total ?? 0) / context.prompt_tokens_total!) * 100,
+          ),
+        ),
+      )
+    : context.input_tokens && context.input_tokens > 0 && typeof context.cached_tokens === "number"
+      ? Math.min(100, Math.max(0, Math.round((context.cached_tokens / context.input_tokens) * 100)))
+      : null;
+  const warn =
+    typeof context.trigger_tokens === "number" && context.trigger_tokens > 0
+      ? used >= context.trigger_tokens
+      : max > 0 && used / max >= 0.8;
   return (
     <section className="card session-overview">
       {max > 0 && (
@@ -1805,12 +1841,16 @@ function SubagentSummaryCard({ detail }: { detail: SubagentDetail }) {
             value={used}
             max={max}
             marker={context.trigger_tokens}
-            tone={used / max >= 0.8 ? "warning" : "accent"}
+            tone={warn ? "warning" : "accent"}
           />
           <span className="tiny muted num">
             上下文 {formatNumber(used)} / {formatNumber(max)} token
+            {context.conversation_tokens !== undefined && context.tools_tokens !== undefined
+              ? `（对话 ${formatNumber(context.conversation_tokens)} + 工具 ${formatNumber(context.tools_tokens)}）`
+              : ""}
             {context.cached_tokens ? ` · 本次命中缓存 ${formatNumber(context.cached_tokens)}` : ""}
             {context.reasoning_tokens ? ` · 推理 ${formatNumber(context.reasoning_tokens)}` : ""}
+            {context.epoch && context.epoch > 1 ? ` · Epoch ${context.epoch}` : ""}
             {context.usage_source ? " · " + (usageSources[context.usage_source] ?? context.usage_source) : ""}
           </span>
         </div>
@@ -1850,9 +1890,20 @@ function SubagentSummaryCard({ detail }: { detail: SubagentDetail }) {
             )}
           </dd>
         </div>
-        {hitRatio > 0 && (
+        <div>
+          <dt>上下文瘦身 / 压缩</dt>
+          <dd className="num">
+            {context.compactions ?? 0} 次摘要
+            {((context.prunes ?? 0) > 0 || (context.spill_count ?? 0) > 0) && (
+              <span className="stat-note">
+                冷瘦身 {context.prunes ?? 0} · 溢写 {context.spill_count ?? 0}
+              </span>
+            )}
+          </dd>
+        </div>
+        {hitRatio !== null && (
           <div>
-            <dt>累计缓存命中率</dt>
+            <dt>{hasCumulativeHit ? "累计缓存命中率" : "本次缓存命中率"}</dt>
             <dd className="num">{hitRatio}%</dd>
           </div>
         )}

@@ -95,9 +95,9 @@ async def test_async_spawn_suspend_interrupt_by_at_and_auto_wake(tmp_path: Path)
     store.settings.providers["test"].protocol = "chat_completions"
     store.settings.providers["test"].stream = False
     store.settings.groups["a"].policy.categories["subagent"] = True
-    store.settings.groups["a"].idle_compaction.enabled = True
-    store.settings.groups["a"].idle_compaction.after_minutes = 1
-    store.settings.groups["a"].idle_compaction.min_tokens = 1
+    store.settings.groups["a"].context.idle_compaction.enabled = True
+    store.settings.groups["a"].context.idle_compaction.after_minutes = 1
+    store.settings.groups["a"].context.idle_compaction.min_tokens = 1
 
     registry = ToolRegistry(lambda: store.settings)
     sub_entered = asyncio.Event()
