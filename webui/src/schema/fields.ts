@@ -551,7 +551,7 @@ export const subagentModelSection: SectionDef = {
       min: 4096,
       integer: true,
       unit: "token",
-      help: "子代理独立上下文长度预算；达到 80% 时自动轮内压缩。",
+      help: "子代理独立上下文长度预算；按当前会话上下文触发阈值自动轮内压缩。",
       hidden: ownSubagentModelOff,
     },
   ],
@@ -1002,11 +1002,11 @@ export interface FieldInstance {
   route: string;
 }
 const enc = encodeURIComponent;
-export function fieldInstances(config: ObjectValue): FieldInstance[] {
+export function fieldInstances(config: ObjectValue, includeHidden = false): FieldInstance[] {
   const output: FieldInstance[] = [];
   const add = (section: SectionDef, base: Path, route: string) =>
     section.fields.forEach((field) => {
-      if (!field.hidden?.(config, base))
+      if (includeHidden || !field.hidden?.(config, base))
         output.push({ field, path: [...base, field.key], section, route });
     });
   add(napcatSection, ["napcat"], "/settings/napcat");
@@ -1079,24 +1079,48 @@ const conversationParts: Record<string, string> = {
   headers: "自定义请求头",
   env: "环境变量",
 };
+const fallbackFieldNames: Record<string, string> = {
+  provider: "服务商",
+  name: "模型名称",
+  reasoning_effort: "思考等级",
+  max_context_tokens: "上下文预算",
+};
+
 function scoped(prefix: string, rest: Path, name: string | undefined) {
+  // 识别三处回落模型链元素路径（会话 / 闲时压缩 / 子代理），展示精确顺位与字段名。
+  const fbIndex = rest.indexOf("fallback_models");
+  if (fbIndex >= 0) {
+    const scopeName =
+      fbIndex === 0
+        ? "回落模型链"
+        : rest[0] === "context" && rest[1] === "idle_compaction"
+          ? "闲时压缩回落链"
+          : rest[0] === "subagent"
+            ? "子代理回落链"
+            : "回落模型链";
+    const slot = rest[fbIndex + 1];
+    const leaf = rest[fbIndex + 2];
+    const slotNum = typeof slot === "number" || /^\d+$/.test(String(slot ?? "")) ? Number(slot) + 1 : null;
+    const leafLabel = typeof leaf === "string" ? (fallbackFieldNames[leaf] ?? leaf) : "";
+    return [prefix, scopeName, slotNum !== null ? `第 ${slotNum} 顺位` : "", leafLabel]
+      .filter(Boolean)
+      .join(" · ");
+  }
   // 会话模型、压缩模型与子代理模型的字段同名，带上所属部分以便区分。
   const part =
     rest[0] === "model"
       ? "会话模型"
-      : rest[0] === "fallback_models"
-        ? "回落模型"
-        : rest[0] === "context" && rest[1] === "idle_compaction" && rest[2] === "model"
-          ? "压缩模型"
-          : rest[0] === "context" && rest[1] === "idle_compaction"
-            ? "闲时压缩"
-            : rest[0] === "context"
-              ? "上下文策略"
-              : rest[0] === "subagent" && rest[1] === "model"
-                ? "子代理模型"
-                : rest[0] === "subagent"
-                  ? "子代理"
-                  : "";
+      : rest[0] === "context" && rest[1] === "idle_compaction" && rest[2] === "model"
+        ? "压缩模型"
+        : rest[0] === "context" && rest[1] === "idle_compaction"
+          ? "闲时压缩"
+          : rest[0] === "context"
+            ? "上下文策略"
+            : rest[0] === "subagent" && rest[1] === "model"
+              ? "子代理模型"
+              : rest[0] === "subagent"
+                ? "子代理"
+                : "";
   if (name) return prefix + (part ? " · " + part : "") + " · " + name;
   const key = String(rest[0] === "policy" ? (rest[1] ?? "") : (rest[0] ?? ""));
   return conversationParts[key] ? prefix + " · " + conversationParts[key] : prefix;
@@ -1105,7 +1129,7 @@ function scoped(prefix: string, rest: Path, name: string | undefined) {
 /** 保存记录与错误提示中显示的字段名，带上所属会话或连接。 */
 export function fieldLabel(config: ObjectValue, path: Path): string {
   const key = path.join("\u0000");
-  const name = fieldInstances(config).find((item) => item.path.join("\u0000") === key)
+  const name = fieldInstances(config, true).find((item) => item.path.join("\u0000") === key)
     ?.field.label;
   const [head, id] = path;
   if (head === "groups") return scoped("群 " + id, path.slice(2), name);
@@ -1124,7 +1148,7 @@ function limit(field: FieldDef, value: number) {
 
 export function validateClient(config: ObjectValue): { path: Path; message: string }[] {
   const errors: { path: Path; message: string }[] = [];
-  for (const { field, path } of fieldInstances(config)) {
+  for (const { field, path } of fieldInstances(config, true)) {
     if (field.type !== "number" && field.type !== "bytes") continue;
     const value: Json | undefined = getAt(config, path);
     if (value === null && field.nullable) continue;
@@ -1197,11 +1221,24 @@ export function validateClient(config: ObjectValue): { path: Path; message: stri
       const rawList = getAt(conversation, listPart);
       if (Array.isArray(rawList)) {
         rawList.forEach((item, index) => {
-          const provider = object(item).provider;
+          const entry = object(item);
+          const provider = entry.provider;
           if (typeof provider === "string" && provider && !Object.hasOwn(providers, provider)) {
             errors.push({
               path: [...base, ...listPart, index, "provider"],
               message: "所选服务商不存在，请重新选择",
+            });
+          }
+          const maxCtx = entry.max_context_tokens;
+          if (
+            typeof maxCtx !== "number" ||
+            !Number.isFinite(maxCtx) ||
+            !Number.isInteger(maxCtx) ||
+            maxCtx < 4096
+          ) {
+            errors.push({
+              path: [...base, ...listPart, index, "max_context_tokens"],
+              message: "上下文预算须为不小于 4096 的整数",
             });
           }
         });

@@ -108,6 +108,7 @@ export interface ProviderEndpointHealth {
 export interface ModelCircuitHealth {
   endpoint: string;
   provider: string;
+  protocol?: string;
   model: string;
   state: "closed" | "open" | "half_open";
   reason: string;

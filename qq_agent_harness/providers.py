@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+import copy
 import json
 import time
 import uuid
@@ -385,7 +386,11 @@ async def _consume_responses_sse(
             if isinstance(resp, dict):
                 final_response = resp
                 status_seen = str(resp.get("status") or "")
-        elif etype in ("response.output_item.added", "response.output_item.done"):
+                if isinstance(u := resp.get("usage"), dict):
+                    usage = u
+        elif isinstance(u := event.get("usage"), dict):
+            usage = u
+        if etype in ("response.output_item.added", "response.output_item.done"):
             raw_idx = event.get("output_index", len(items_by_index))
             idx = raw_idx if isinstance(raw_idx, int) and not isinstance(raw_idx, bool) else 0
             if isinstance(item := event.get("item"), dict):
@@ -509,18 +514,31 @@ class ModelSession:
         return self.ledger.contains(kind)
 
     async def configure(self, settings: ModelEndpoint, system: str) -> None:
-        """更新连接与人格；切换服务商、协议或模型时保留可见事实与最新知识库，重置新 Epoch。"""
+        """更新连接与人格；先构建新客户端再原子切换路由与状态，防止代理无效或取消时瘫痪旧会话。"""
         changed_route = settings.route_key() != self.settings.route_key()
-        if changed_route:
-            self.ledger.reset_for_route_change(system)
-        else:
-            self.ledger.update_system(system)
+        new_client: httpx.AsyncClient | None = None
+        old_client: httpx.AsyncClient | None = None
         if self.owns_client and settings.proxy != self.settings.proxy:
-            await self.client.aclose()
-            self.client = httpx.AsyncClient(
+            new_client = httpx.AsyncClient(
                 timeout=settings.timeout, proxy=settings.proxy, trust_env=False
             )
+            old_client = self.client
+
+        if changed_route:
+            self.ledger.reset_for_route_change(
+                system,
+                target_protocol=settings.protocol,
+                target_modalities=settings.modalities,
+            )
+            self._compaction_failed = False
+        else:
+            self.ledger.update_system(system)
+
+        if new_client is not None:
+            self.client = new_client
         self.settings = settings.model_copy(deep=True)
+        if old_client is not None:
+            await old_client.aclose()
 
     def begin_turn(self, conversation: str) -> None:
         """开启新一轮唤醒；上一轮所有未闭合工具组必须已闭合。"""
@@ -739,8 +757,15 @@ class ModelSession:
         return changed, before, after
 
     def _event(self, phase: str, tokens: int, **extra: JsonValue) -> None:
-        conv_tokens = self.ledger.conversation_tokens()
-        tools_tokens = self.ledger.tools_tokens()
+        raw_conv = self.ledger.conversation_tokens()
+        raw_tools = self.ledger.tools_tokens()
+        raw_sum = raw_conv + raw_tools
+        if raw_sum > 0 and tokens > 0 and raw_sum > tokens:
+            tools_tokens = min(tokens, round(tokens * (raw_tools / raw_sum)))
+            conv_tokens = max(0, tokens - tools_tokens)
+        else:
+            conv_tokens = raw_conv
+            tools_tokens = raw_tools
         trigger = self.settings.max_context_tokens * self.settings.compaction_trigger_percent // 100
         state: JsonObject = {
             "input_tokens": tokens,
@@ -768,7 +793,7 @@ class ModelSession:
             state["cached_tokens_total"] = self.ledger.cached_tokens_total
             state["prompt_tokens_total"] = self.ledger.prompt_tokens_total
             state["cache_hit_rate"] = round(
-                self.ledger.cached_tokens_total / self.ledger.prompt_tokens_total, 4
+                min(1.0, self.ledger.cached_tokens_total / self.ledger.prompt_tokens_total), 4
             )
         self.context_state = state
         if self.on_context_event is not None:
@@ -781,14 +806,18 @@ class ModelSession:
         retry: int,
         maximum: int,
         *,
+        config: ModelEndpoint | None = None,
         error: ModelRequestError | None = None,
         delay: float = 0,
     ) -> None:
         if self.on_request_event is not None:
+            ep = config or self.settings
             self.on_request_event(
                 {
                     "phase": phase,
                     "request_kind": kind,
+                    "provider": ep.provider_name,
+                    "model": ep.model,
                     "attempt": retry + 1,
                     "retry": retry,
                     "max_retries": maximum,
@@ -810,6 +839,28 @@ class ModelSession:
         else:
             max_retries = config.max_retries
 
+        def parse_and_validate(data: JsonObject) -> ModelResponse:
+            reply, output = self._parse_reply(config, data)
+            if not reply.calls and not reply.text.strip():
+                raise ModelRequestError(
+                    "模型接口返回空响应（无可见正文且无工具调用）",
+                    reason="empty_response",
+                    error_class="transient",
+                    retryable=True,
+                )
+            details = usage_details(data, config.protocol)
+            resp = ModelResponse(
+                reply,
+                output,
+                details.input_tokens,
+                details.output_tokens,
+                details.cached_tokens,
+                details.reasoning_tokens,
+            )
+            if kind in ("compaction", "idle_compaction"):
+                resp.summary = self._summary_text(config, data)
+            return resp
+
         for retry in range(max_retries + 1):
             if kind != "idle_compaction":
                 self.request_count += 1
@@ -817,71 +868,89 @@ class ModelSession:
                 self.context_state["request_count"] = self.request_count
                 self.context_state["retry_count"] = self.retry_count
             if retry:
-                self._request_event(kind, "attempt", retry, max_retries)
+                self._request_event(kind, "attempt", retry, max_retries, config=config)
+
+            retry_error: ModelRequestError | None = None
+            base_delay = 0.0
+            shared_delay = 0.0
+            breaker_opened = False
             try:
                 if self.coordinator is not None:
-                    async with self.coordinator.acquire(config, kind):
-                        started_at = time.monotonic()
-                        data = await self._post(
-                            client, config, body, on_activity=self.on_activity
-                        )
-                        self.coordinator.record_success(config, started_at)
+                    async with self.coordinator.acquire(config, kind) as lease:
+                        try:
+                            data = await self._post(
+                                client, config, body, on_activity=self.on_activity
+                            )
+                            response = parse_and_validate(data)
+                        except QuotaExhaustedError as error:
+                            lease.record_quota_exhausted(error.reset_seconds, reason=error.reason)
+                            self._request_event(
+                                kind, "failed", retry, max_retries, config=config, error=error
+                            )
+                            raise
+                        except ModelRequestError as error:
+                            base_delay = retry_delay(retry + 1, error.retry_after)
+                            if error.error_class == "rate_limit_short" and error.retryable:
+                                shared_delay = lease.record_rate_limit(base_delay)
+                            elif error.error_class == "transient" and error.retryable:
+                                breaker_opened = lease.record_transient_failure(reason=error.reason)
+                            retry_error = error
+                        else:
+                            # 仅在响应解析、空回复与摘要校验全部通过后才记录成功并闭合熔断器。
+                            lease.record_success()
+                            if retry:
+                                self._request_event(
+                                    kind, "recovered", retry, max_retries, config=config
+                                )
+                            return response
                 else:
-                    data = await self._post(client, config, body, on_activity=self.on_activity)
-                reply, output = self._parse_reply(config, data)
-                if not reply.calls and not reply.text.strip():
-                    raise ModelRequestError(
-                        "模型接口返回空响应（无可见正文且无工具调用）",
-                        reason="empty_response",
-                        error_class="transient",
-                        retryable=True,
-                    )
-                details = usage_details(data, config.protocol)
-                response = ModelResponse(
-                    reply,
-                    output,
-                    details.input_tokens,
-                    details.output_tokens,
-                    details.cached_tokens,
-                    details.reasoning_tokens,
-                )
-                if kind in ("compaction", "idle_compaction"):
-                    response.summary = self._summary_text(config, data)
-            except CircuitOpenError as error:
-                self._request_event(kind, "failed", retry, max_retries, error=error)
-                raise
-            except QuotaExhaustedError as error:
-                if self.coordinator is not None:
-                    self.coordinator.record_quota_exhausted(
-                        config, error.reset_seconds, reason=error.reason
-                    )
-                self._request_event(kind, "failed", retry, max_retries, error=error)
-                raise
-            except ModelRequestError as error:
-                base_delay = retry_delay(retry + 1, error.retry_after)
-                shared_delay = 0.0
-                breaker_opened = False
-                if self.coordinator is not None:
-                    if error.error_class == "rate_limit_short" and error.retryable:
-                        shared_delay = self.coordinator.record_rate_limit(config, base_delay)
-                    elif error.error_class == "transient" and error.retryable:
-                        breaker_opened = self.coordinator.record_transient_failure(
-                            config, reason=error.reason
+                    try:
+                        data = await self._post(client, config, body, on_activity=self.on_activity)
+                        response = parse_and_validate(data)
+                    except QuotaExhaustedError as error:
+                        self._request_event(
+                            kind, "failed", retry, max_retries, config=config, error=error
                         )
-                if not error.retryable or breaker_opened or retry == max_retries:
-                    self._request_event(kind, "failed", retry, max_retries, error=error)
-                    if retry:
-                        raise ProviderError(f"{error}；已重试 {retry} 次") from None
-                    raise
-                delay = round(shared_delay, 3) if shared_delay > base_delay else base_delay
+                        raise
+                    except ModelRequestError as error:
+                        base_delay = retry_delay(retry + 1, error.retry_after)
+                        retry_error = error
+                    else:
+                        if retry:
+                            self._request_event(
+                                kind, "recovered", retry, max_retries, config=config
+                            )
+                        return response
+            except CircuitOpenError as error:
+                self._request_event(kind, "failed", retry, max_retries, config=config, error=error)
+                raise
+
+            assert retry_error is not None
+            if not retry_error.retryable or breaker_opened or retry == max_retries:
                 self._request_event(
-                    kind, "retry", retry + 1, max_retries, error=error, delay=delay
+                    kind, "failed", retry, max_retries, config=config, error=retry_error
                 )
-                await asyncio.sleep(delay)
-            else:
                 if retry:
-                    self._request_event(kind, "recovered", retry, max_retries)
-                return response
+                    raise ModelRequestError(
+                        f"{retry_error}；已重试 {retry} 次",
+                        reason=retry_error.reason,
+                        error_class=retry_error.error_class,
+                        retryable=False,
+                        http_status=retry_error.http_status,
+                        reset_seconds=retry_error.reset_seconds,
+                    ) from None
+                raise retry_error
+            delay = round(shared_delay, 3) if shared_delay > base_delay else base_delay
+            self._request_event(
+                kind,
+                "retry",
+                retry + 1,
+                max_retries,
+                config=config,
+                error=retry_error,
+                delay=delay,
+            )
+            await asyncio.sleep(delay)
         raise AssertionError("模型请求循环未返回结果")
 
     @staticmethod
@@ -892,7 +961,7 @@ class ModelSession:
         *,
         on_activity: Callable[[], None] | None = None,
     ) -> JsonObject:
-        base_url = config.base_url.rstrip("/")
+        base_url = config.endpoint_base()
         endpoint = "/chat/completions" if config.protocol == "chat_completions" else "/responses"
         url = base_url + endpoint
         idle_limit = min(config.timeout, config.idle_timeout)
@@ -923,15 +992,18 @@ class ModelSession:
                                 if err_size <= 65_536:
                                     err_chunks.append(chunk)
                             raw_err = b"".join(err_chunks)
-                            error_payload: JsonObject = {}
+                            error_payload: JsonValue = {}
                             if err_size <= 65_536 and raw_err:
                                 try:
-                                    error_payload = JSON_OBJECT.validate_json(raw_err)
+                                    parsed_err = json.loads(raw_err.decode("utf-8", errors="replace"))
+                                    if isinstance(parsed_err, (dict, list)):
+                                        error_payload = parsed_err
                                 except ValueError:
                                     error_payload = {}
                                 if (
                                     use_stream_opts
                                     and response.status_code in (400, 422)
+                                    and isinstance(error_payload, dict)
                                     and _rejected_stream_options(error_payload)
                                 ):
                                     _NO_STREAM_OPTIONS_ENDPOINTS.add(base_url)
@@ -966,6 +1038,14 @@ class ModelSession:
                 classified = classify_provider_error(200, resp_headers, data)
                 _raise_classified(classified)
             if data.get("status") not in (None, "completed"):
+                inc_details = data.get("incomplete_details")
+                inc_reason = (
+                    inc_details.get("reason")
+                    if isinstance(inc_details, dict)
+                    else None
+                )
+                if inc_reason in ("max_output_tokens", "content_filter"):
+                    raise ProviderError("模型输出被截断或过滤，不能继续执行")
                 raise ModelRequestError(
                     "模型接口未返回完整成功结果",
                     reason="incomplete_response",
@@ -1061,44 +1141,73 @@ class ModelSession:
             self.cold_trim(idle=False)
 
         candidates = self._select_candidates(self.fallback_endpoints)
+        base_ledger = copy.deepcopy(self.ledger)
+        base_settings = self.settings.model_copy(deep=True)
         last_error: ProviderError | None = None
         data: ModelResponse | None = None
         sent_body_est = 0
         tools_est = 0
+        switched_route = False
 
-        for idx, candidate in enumerate(candidates):
-            if candidate.route_key() != self.settings.route_key():
-                prev = self.settings
-                reason = str(last_error) if last_error else "首选模型当前熔断冷却中"
-                if self.on_fallback is not None:
-                    self.on_fallback(prev, candidate, reason)
-                await self.configure(candidate, self.ledger.system_prompt)
+        try:
+            for idx, candidate in enumerate(candidates):
+                if candidate.route_key() != self.settings.route_key():
+                    prev = self.settings
+                    reason = str(last_error) if last_error else "首选模型当前熔断冷却中"
+                    if self.on_fallback is not None:
+                        self.on_fallback(prev, candidate, reason)
+                    # 每次切换都从原始未嵌套的 base_ledger 出发，防止多候选失败产生多层 transfer 套娃。
+                    self.ledger = copy.deepcopy(base_ledger)
+                    await self.configure(candidate, base_ledger.system_prompt)
+                    switched_route = True
 
-            compaction_chain = [
-                ep.model_copy(update={"reasoning_effort": None})
-                for ep in (candidate, *(candidates[idx + 1 :]))
-            ]
-            await self._ensure_budget(tools, compaction_endpoints=compaction_chain)
-            body = self._normal_body(tools)
-            tools_est = self._estimate_tools(tools)
-            sent_body_est = estimate_tokens(body)
-            try:
+                compaction_chain = [
+                    ep.model_copy(update={"reasoning_effort": None})
+                    for ep in (candidate, *(candidates[idx + 1 :]))
+                ]
+                await self._ensure_budget(tools, compaction_endpoints=compaction_chain)
+                body = self._normal_body(tools)
+                tools_est = self._estimate_tools(tools)
+                sent_body_est = (
+                    self.ledger.conversation_est_tokens() + tools_est + self._action_est()
+                )
                 try:
-                    data = await self._request(body)
-                except ContextWindowExceeded:
-                    await self._compact(tools, force=True, endpoints=compaction_chain)
-                    body = self._normal_body(tools)
-                    tools_est = self._estimate_tools(tools)
-                    sent_body_est = estimate_tokens(body)
-                    data = await self._request(body)
-                break
-            except (ContextLimitError, CompactionError):
-                raise
-            except ProviderError as err:
-                last_error = err
-                if idx + 1 < len(candidates):
-                    continue
-                raise
+                    try:
+                        data = await self._request(body)
+                    except ContextWindowExceeded:
+                        await self._compact(tools, force=True, endpoints=compaction_chain)
+                        body = self._normal_body(tools)
+                        tools_est = self._estimate_tools(tools)
+                        sent_body_est = (
+                            self.ledger.conversation_est_tokens() + tools_est + self._action_est()
+                        )
+                        data = await self._request(body)
+                    break
+                except (ContextLimitError, CompactionError):
+                    raise
+                except ProviderError as err:
+                    last_error = err
+                    if idx + 1 < len(candidates):
+                        continue
+                    raise
+        except Exception:
+            if switched_route:
+                self.ledger = base_ledger
+                if self.owns_client and base_settings.proxy != self.settings.proxy:
+                    try:
+                        restored_client = httpx.AsyncClient(
+                            timeout=base_settings.timeout,
+                            proxy=base_settings.proxy,
+                            trust_env=False,
+                        )
+                    except Exception:
+                        restored_client = None
+                    if restored_client is not None:
+                        old_client = self.client
+                        self.client = restored_client
+                        await old_client.aclose()
+                self.settings = base_settings
+            raise
 
         if data is None:
             raise last_error or ProviderError("没有可用的模型端点")
@@ -1266,11 +1375,12 @@ class ModelSession:
     ) -> tuple[str, ModelEndpoint]:
         if not endpoints:
             raise CompactionError("没有可用的摘要压缩模型")
+        if not chunks:
+            raise CompactionError("没有可用于生成摘要的可见内容")
         candidates = list(endpoints)
         if self.coordinator is not None and len(candidates) > 1:
             healthy = [ep for ep in candidates if self.coordinator.is_available(ep)]
-            if healthy:
-                candidates = healthy
+            candidates = healthy if healthy else [candidates[0]]
 
         last_err: ProviderError | None = None
         for ep in candidates:
@@ -1280,6 +1390,8 @@ class ModelSession:
                 body = self._summary_body(ep, chunk)
                 try:
                     resp = await self._send_with_endpoint(ep, body, kind)
+                except ContextWindowExceeded:
+                    raise
                 except ProviderError as err:
                     last_err = err
                     failed = True
@@ -1288,6 +1400,28 @@ class ModelSession:
             if not failed:
                 return "\n\n".join(summaries), ep
         raise CompactionError(f"上下文摘要请求失败，原上下文已保留：{last_err}")
+
+    async def _summarize_entries(
+        self,
+        entries: list[ContextEntry],
+        endpoints: Sequence[ModelEndpoint],
+        kind: Literal["compaction", "idle_compaction"],
+        *,
+        scale: float,
+    ) -> tuple[str, ModelEndpoint]:
+        """按校准倍率安全分块摘要；若仍遇上游窗口溢出，减半预算重分块重试一次。"""
+        summary_overhead = estimate_tokens(SUMMARY_SYSTEM) + 128
+        raw_budget = int(min(ep.max_context_tokens for ep in endpoints) * 0.60 / max(1.0, scale))
+        chunk_budget = max(256, raw_budget - summary_overhead)
+        for shrink in range(2):
+            chunks = chunk_entries_for_summary(entries, max_chunk_tokens=chunk_budget)
+            try:
+                return await self._summarize_chunks(chunks, endpoints, kind)
+            except ContextWindowExceeded as exc:
+                if shrink == 1 or chunk_budget <= 256:
+                    raise CompactionError(f"摘要分片超出模型上下文窗口：{exc}") from None
+                chunk_budget = max(256, chunk_budget // 2)
+        raise CompactionError("上下文摘要分片未能完成")
 
     @staticmethod
     def _summary_text(config: ModelEndpoint, data: JsonObject) -> str:
@@ -1376,26 +1510,27 @@ class ModelSession:
         latest_knowledge = [e for e in self.ledger.entries[1:] if e.kind == "knowledge"][-1:]
         pinned_prefix = [system_entry, *latest_knowledge]
         knowledge_ids = {e.entry_id for e in self.ledger.entries[1:] if e.kind == "knowledge"}
+        body = [e for e in self.ledger.entries[1:] if e.entry_id not in knowledge_ids]
 
-        # 本轮固定保护：本轮唤醒消息与运行说明。
-        fixed_tail = [
+        # 本轮固定保护：本轮无工具组归属的唤醒消息、用户直发媒体与运行说明（不含附属于工具组的 notice，防幽灵组）。
+        fixed_current = [
             e
-            for e in self.ledger.entries[1:]
-            if e.entry_id not in knowledge_ids
-            and e.turn == self.ledger.turn
-            and e.kind in ("wake", "notice")
+            for e in body
+            if e.turn == self.ledger.turn
+            and e.group_id is None
+            and e.kind in ("wake", "notice", "media")
         ]
-        fixed_ids = {e.entry_id for e in (*pinned_prefix, *fixed_tail)}
+        fixed_ids = {e.entry_id for e in (*pinned_prefix, *fixed_current)}
 
         fixed_est = (
-            sum(e.est_tokens for e in (*pinned_prefix, *fixed_tail))
+            sum(e.est_tokens for e in (*pinned_prefix, *fixed_current))
             + self.ledger.tools_est_tokens
             + action_est
         )
         if round(fixed_est * scale) >= hard_limit:
             raise ContextLimitError("当前消息、系统指令、知识库或工具定义超过上下文预算")
 
-        # 保留最近的完整工具调用组（按约 25% 窗口或剩余目标空间）。
+        # 仅在本轮内保留连续尾部工具组（绝不跨轮抽取上一轮工具组导致时间线倒错）。
         tail_budget = min(
             hard_limit * 25 // 100,
             max(0, target - round(fixed_est * scale) - hard_limit * 5 // 100),
@@ -1403,7 +1538,9 @@ class ModelSession:
         retained_group_ids: set[str] = set()
         retained_tokens = 0
         for group in reversed(list(self.ledger.groups.values())):
-            group_entries = [e for e in self.ledger.entries if e.group_id == group.group_id]
+            if group.turn != self.ledger.turn:
+                break
+            group_entries = [e for e in body if e.group_id == group.group_id]
             group_tokens = round(sum(e.est_tokens for e in group_entries) * scale)
             if retained_tokens + group_tokens > tail_budget:
                 break
@@ -1411,22 +1548,14 @@ class ModelSession:
             retained_tokens += group_tokens
 
         protected_ids = set(fixed_ids)
-        for entry in self.ledger.entries:
+        for entry in body:
             if entry.group_id in retained_group_ids:
                 protected_ids.add(entry.entry_id)
 
-        compactable = [
-            e
-            for e in self.ledger.entries[1:]
-            if e.entry_id not in knowledge_ids and e.entry_id not in protected_ids
-        ]
+        compactable = [e for e in body if e.entry_id not in protected_ids]
         if not compactable:
-            # 若近期工具组过大导致无其他可压缩项，允许把历史工具组一并压入摘要。
-            compactable = [
-                e
-                for e in self.ledger.entries[1:]
-                if e.entry_id not in knowledge_ids and e.entry_id not in fixed_ids
-            ]
+            # 若本轮近期工具组过大导致无其他可压缩项，允许把本轮工具组一并压入摘要。
+            compactable = [e for e in body if e.entry_id not in fixed_ids]
         if not compactable:
             raise ContextLimitError("没有可压缩的背景资料，当前上下文无法继续缩小")
 
@@ -1436,26 +1565,42 @@ class ModelSession:
             if endpoints
             else [self.settings.model_copy(update={"reasoning_effort": None})]
         )
-        summary_overhead = estimate_tokens(SUMMARY_SYSTEM) + 128
-        chunk_budget = max(
-            256, min(ep.max_context_tokens for ep in summary_endpoints) * 65 // 100 - summary_overhead
-        )
-        chunks = chunk_entries_for_summary(compactable, max_chunk_tokens=chunk_budget)
 
         summary_text = ""
         used_ep = summary_endpoints[0]
         candidate_entries: list[ContextEntry] = []
         after = before
         compactable_ids = {e.entry_id for e in compactable}
+        last_compact_pos = max(
+            idx for idx, entry in enumerate(body) if entry.entry_id in compactable_ids
+        )
+        pre_summary_tail = [
+            entry
+            for idx, entry in enumerate(body)
+            if idx < last_compact_pos and entry.entry_id not in compactable_ids
+        ]
+        post_summary_tail = [
+            entry
+            for idx, entry in enumerate(body)
+            if idx > last_compact_pos and entry.entry_id not in compactable_ids
+        ]
 
         for attempt in range(2):
             if attempt == 0:
-                summary_text, used_ep = await self._summarize_chunks(
-                    chunks, summary_endpoints, "compaction"
+                summary_text, used_ep = await self._summarize_entries(
+                    compactable, summary_endpoints, "compaction", scale=scale
                 )
             else:
-                summary_text, used_ep = await self._summarize_chunks(
-                    [summary_text], summary_endpoints, "compaction"
+                re_entry = ContextEntry(
+                    entry_id=uuid.uuid4().hex[:12],
+                    kind="summary",
+                    turn=self.ledger.turn,
+                    epoch=self.ledger.epoch,
+                    at=time.time(),
+                    payload={"role": "user", "content": summary_text},
+                )
+                summary_text, used_ep = await self._summarize_entries(
+                    [re_entry], summary_endpoints, "compaction", scale=scale
                 )
             summary_entry = ContextEntry(
                 entry_id=uuid.uuid4().hex[:12],
@@ -1467,12 +1612,12 @@ class ModelSession:
                 origin="turn",
                 model=used_ep.model,
             )
-            tail_entries = [
-                e
-                for e in self.ledger.entries[1:]
-                if e.entry_id not in knowledge_ids and e.entry_id not in compactable_ids
+            candidate_entries = [
+                *pinned_prefix,
+                *pre_summary_tail,
+                summary_entry,
+                *post_summary_tail,
             ]
-            candidate_entries = [*pinned_prefix, summary_entry, *tail_entries]
             candidate_est = (
                 sum(e.est_tokens for e in candidate_entries)
                 + self.ledger.tools_est_tokens
@@ -1484,9 +1629,13 @@ class ModelSession:
         else:
             raise CompactionError("摘要未能缩小上下文至安全预算，原上下文已保留")
 
-        # 原子切换新 Epoch。
+        # 原子切换新 Epoch，仅保留存在真实输出/工具回执的工具组，防止幽灵组残留。
         self.ledger.entries = candidate_entries
-        live_groups = {e.group_id for e in candidate_entries if e.group_id is not None}
+        live_groups = {
+            e.group_id
+            for e in candidate_entries
+            if e.group_id is not None and e.kind in ("output", "tool_result")
+        }
         self.ledger.groups = {
             gid: grp for gid, grp in self.ledger.groups.items() if gid in live_groups
         }
@@ -1496,6 +1645,7 @@ class ModelSession:
         self.ledger.last_usage = UsageDetails()
         self.ledger.last_request_at = 0.0
         self.ledger.version += 1
+        self._compaction_failed = False
         self._event(
             "compacted",
             after,
@@ -1526,14 +1676,8 @@ class ModelSession:
 
         before = self.idle_pressure()
         compactable_est = sum(e.est_tokens for e in compactable)
-        summary_overhead = estimate_tokens(SUMMARY_SYSTEM) + 128
-        chunk_budget = max(
-            256, min(ep.max_context_tokens for ep in endpoint_list) * 65 // 100 - summary_overhead
-        )
-        chunks = chunk_entries_for_summary(compactable, max_chunk_tokens=chunk_budget)
-
-        summary_text, used_ep = await self._summarize_chunks(
-            chunks, endpoint_list, "idle_compaction"
+        summary_text, used_ep = await self._summarize_entries(
+            compactable, endpoint_list, "idle_compaction", scale=self.ledger.scale_factor()
         )
         summary_entry = ContextEntry(
             entry_id=uuid.uuid4().hex[:12],
@@ -1550,7 +1694,11 @@ class ModelSession:
 
         candidate_entries = [*pinned_prefix, summary_entry, *tail]
         self.ledger.entries = candidate_entries
-        live_groups = {e.group_id for e in candidate_entries if e.group_id is not None}
+        live_groups = {
+            e.group_id
+            for e in candidate_entries
+            if e.group_id is not None and e.kind in ("output", "tool_result")
+        }
         self.ledger.groups = {
             gid: grp for gid, grp in self.ledger.groups.items() if gid in live_groups
         }
@@ -1560,6 +1708,7 @@ class ModelSession:
         self.ledger.last_usage = UsageDetails()
         self.ledger.last_request_at = 0.0
         self.ledger.version += 1
+        self._compaction_failed = False
         after = self.idle_pressure()
         self._event(
             "compacted",

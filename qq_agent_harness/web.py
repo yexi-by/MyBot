@@ -148,6 +148,7 @@ def create_app(config_path: Path, *, connect_mcp: bool = True) -> FastAPI:
     for tool in workspace_tools(workspace_service):
         registry.add(tool)
     runtime = AgentRuntime(store, registry, hub)
+    runtime.provider_coordinator.sync_providers(store.settings.providers)
     runtime.read_workspace = workspace_service.read_file
     runtime.write_workspace = workspace_service.write_bytes
     media = MediaReader(startup.napcat)
@@ -180,7 +181,9 @@ def create_app(config_path: Path, *, connect_mcp: bool = True) -> FastAPI:
         return hmac.new(cookie_secret, auth_token.encode("utf-8"), hashlib.sha256).hexdigest()
 
     def is_authenticated(request: Request) -> bool:
-        expected = store.settings.server.auth_token
+        if store.auth_locked:
+            return False
+        expected = store.effective_auth_token()
         if not expected:
             return True
         auth_header = request.headers.get("authorization", "")
@@ -198,7 +201,7 @@ def create_app(config_path: Path, *, connect_mcp: bool = True) -> FastAPI:
             try:
                 changed = store.reload()
                 if changed:
-                    runtime.provider_coordinator.sync_limits(store.settings.providers.values())
+                    runtime.provider_coordinator.sync_providers(store.settings.providers)
                     subagents.schedule()
                     runtime.record("", "config", "配置已更新并生效")
                 invalid = False
@@ -309,12 +312,17 @@ def create_app(config_path: Path, *, connect_mcp: bool = True) -> FastAPI:
 
     @app.get("/api/auth/status")
     async def auth_status(request: Request) -> JsonObject:
-        protected = bool(store.settings.server.auth_token)
-        return {"protected": protected, "authenticated": is_authenticated(request)}
+        protected = store.auth_locked or bool(store.effective_auth_token())
+        result: JsonObject = {"protected": protected, "authenticated": is_authenticated(request)}
+        if store.auth_locked:
+            result["locked"] = True
+        return result
 
     @app.post("/api/auth/login")
     async def auth_login(payload: LoginRequest) -> JSONResponse:
-        expected = store.settings.server.auth_token
+        if store.auth_locked:
+            raise HTTPException(401, "配置文件无法解析，控制台访问已锁定")
+        expected = store.effective_auth_token()
         if not expected:
             return JSONResponse({"authenticated": True, "protected": False})
         if not secrets.compare_digest(payload.token, expected):
@@ -385,7 +393,7 @@ def create_app(config_path: Path, *, connect_mcp: bool = True) -> FastAPI:
     @app.put("/api/config")
     async def save_config(request: SaveConfig, response: Response) -> JsonObject:
         store.save(request.config, request.sha)
-        runtime.provider_coordinator.sync_limits(store.settings.providers.values())
+        runtime.provider_coordinator.sync_providers(store.settings.providers)
         subagents.schedule()
         snap = snapshot()
         expected = store.settings.server.auth_token

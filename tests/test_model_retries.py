@@ -495,7 +495,7 @@ async def test_cancel_during_retry_stops_waiting_and_preserves_context(
     store = make_store(tmp_path)
     waiting, requested = asyncio.Event(), asyncio.Event()
     attempts = 0
-    delay = 0 if during_request else 60
+    delay = 0.02 if during_request else 60
     original_event = AgentRuntime._model_request_event
 
     def request_event(self, key, event):

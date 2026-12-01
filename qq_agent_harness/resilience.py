@@ -1,4 +1,4 @@
-"""上游错误语义分类、按 (endpoint, model) 隔离的熔断器与请求并发优先级调度。"""
+"""上游错误语义分类、按路由隔离的健康熔断器与请求并发优先级调度。"""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Literal
+from urllib.parse import urlsplit
 
 from .contracts import JsonObject, JsonValue
 from .diagnostics import remote_error_metadata
@@ -26,6 +27,7 @@ ErrorClass = Literal[
     "permanent",
 ]
 CircuitState = Literal["closed", "open", "half_open"]
+CircuitKey = tuple[str, str, str, str]  # (provider_scope, sanitized_base, protocol, model)
 
 COMPACTION_MAX_RETRIES = 2
 IDLE_COMPACTION_MAX_RETRIES = 1
@@ -51,7 +53,9 @@ _PERMANENT_CODES = frozenset(
         "invalid_argument",
         "invalid_value",
         "authentication_error",
+        "unauthenticated",
         "permission_error",
+        "permission_denied",
         "model_not_found",
         "unsupported_parameter",
         "content_filter",
@@ -77,18 +81,36 @@ _RATE_LIMIT_CODES = frozenset(
     }
 )
 
-_QUOTA_PHRASES = (
+# 明确指向日配额/余额/账号池耗尽的短语（即使 HTTP 400/403 亦应触发熔断与回落）。
+_HARD_QUOTA_PHRASES = (
     "daily limit",
     "per day",
     "per_day",
     "per_user_per_day",
-    "generate_content_tokens_per_model_per_user",
-    "exceeded your current quota",
-    "quota exceeded",
     "all available accounts",
     "insufficient quota",
     "credit balance is too low",
     "billing hard limit",
+    "billing limit",
+    "account is out of credits",
+)
+
+# 广义配额词：若文本携带明确短时等待（<=120s）或 per-minute/rpm/tpm 线索，按短限流处理而非长熔断。
+_SOFT_QUOTA_PHRASES = (
+    "generate_content_tokens_per_model_per_user",
+    "exceeded your current quota",
+    "quota exceeded",
+)
+
+_SHORT_WINDOW_HINTS = (
+    "per minute",
+    "per_minute",
+    "per second",
+    "per_second",
+    "requests per minute",
+    "tokens per minute",
+    "rpm",
+    "tpm",
 )
 
 _OVERFLOW_CODES = frozenset(
@@ -108,18 +130,36 @@ _OVERFLOW_PHRASES = (
 )
 
 _DURATION_RE = re.compile(
-    r"(?:retry\s+(?:in|after)|wait|reset\s+in)\s+"
-    r"(?:(?P<h>\d+(?:\.\d+)?)h)?"
-    r"(?:(?P<m>\d+(?:\.\d+)?)m(?!s))?"
-    r"(?:(?P<s>\d+(?:\.\d+)?)s)?",
+    r"(?:(?:retry|try\s+again)\s+(?:in|after)|wait|resets?\s+in)\s+"
+    r"(?:(?P<h>\d+(?:\.\d+)?)\s*(?:hours?|hrs?|h(?![a-z]))\s*)?"
+    r"(?:(?P<m>\d+(?:\.\d+)?)\s*(?:minutes?|mins?|m(?![a-z]))\s*)?"
+    r"(?:(?P<s>\d+(?:\.\d+)?)\s*(?:seconds?|secs?|s(?![a-z])))?",
     re.IGNORECASE,
 )
 
 _ISO_AVAILABLE_RE = re.compile(
-    r"(?:earliest\s+available\s+at|available\s+at|reset\s+at)\s+"
+    r"(?:earliest\s+available\s+at|available\s+at|resets?\s+at)\s+"
     r"(?P<iso>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))",
     re.IGNORECASE,
 )
+
+
+def sanitize_endpoint_url(url: str) -> str:
+    """剥离 URL 中的 userinfo、查询参数与片段，并统一裸域名 /v1 规范，防止凭据泄漏到展示与日志。"""
+    stripped = url.strip().rstrip("/")
+    if not stripped:
+        return ""
+    parsed = urlsplit(stripped)
+    if not parsed.scheme or not parsed.netloc:
+        return stripped.split("?", 1)[0].split("#", 1)[0]
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"{host}:{parsed.port}" if parsed.port is not None else host
+    path = parsed.path.rstrip("/")
+    if not path:
+        path = "/v1"
+    return f"{parsed.scheme}://{netloc}{path}"
 
 
 class ProviderError(RuntimeError):
@@ -184,7 +224,7 @@ class QuotaExhaustedError(ModelRequestError):
 
 
 class CircuitOpenError(ModelRequestError):
-    """目标 (endpoint, model) 熔断器打开，快速拒绝请求以便切换回落或跳过后台压缩。"""
+    """目标路由熔断器打开，快速拒绝请求以便切换回落或跳过后台压缩。"""
 
     def __init__(
         self,
@@ -236,9 +276,11 @@ def parse_retry_after_raw(value: str | None) -> float | None:
 
 
 def retry_after_seconds(value: str | None) -> float | None:
-    """短时退避使用的 Retry-After（上限 60 秒）。"""
+    """短时退避使用的 Retry-After（上限 60 秒；<=0 时回退指数退避）。"""
     raw = parse_retry_after_raw(value)
-    return min(RATE_LIMIT_COOLDOWN_CAP_SECONDS, raw) if raw is not None else None
+    if raw is None or raw <= 0.0:
+        return None
+    return min(RATE_LIMIT_COOLDOWN_CAP_SECONDS, raw)
 
 
 def parse_duration_hint(text: str) -> float | None:
@@ -270,32 +312,55 @@ def parse_duration_hint(text: str) -> float | None:
     return best
 
 
-def is_context_overflow(data: JsonObject) -> bool:
-    error = data.get("error")
-    if not isinstance(error, dict):
-        return False
-    codes = {
-        value[:128].lower() for key in ("code", "type") if isinstance(value := error.get(key), str)
-    }
+def _extract_error_fields(payload: JsonValue | None) -> tuple[JsonObject, set[str], str]:
+    """兼容 dict error、字符串 error、顶层平铺字段与 Gemini 数组错误体，仅返回结构化字段。"""
+    data: JsonObject = {}
+    if isinstance(payload, list) and payload and isinstance(payload[0], dict):
+        data = payload[0]
+    elif isinstance(payload, dict):
+        data = payload
+    error_obj = data.get("error")
+    error_dict: JsonObject = {}
+    raw_message = ""
+    if isinstance(error_obj, dict):
+        error_dict = error_obj
+        if isinstance(msg := error_dict.get("message"), str):
+            raw_message = msg
+    elif isinstance(error_obj, str):
+        raw_message = error_obj
+    else:
+        error_dict = data
+        if isinstance(msg := data.get("message"), str):
+            raw_message = msg
+    codes: set[str] = set()
+    for src in (error_dict, data):
+        for key in ("code", "type", "status"):
+            if isinstance(value := src.get(key), str) and value.strip():
+                codes.add(value.strip()[:128].lower())
+    # 移除纯响应状态词，避免干扰错误码集合。
+    codes.discard("failed")
+    codes.discard("error")
+    normalized_data: JsonObject = data if isinstance(data.get("error"), dict) else {"error": error_dict}
+    return normalized_data, codes, raw_message
+
+
+def is_context_overflow(data: JsonValue) -> bool:
+    _, codes, raw_message = _extract_error_fields(data)
     if codes & _OVERFLOW_CODES:
         return True
-    message_value = error.get("message")
-    message = message_value[:4096].lower() if isinstance(message_value, str) else ""
+    message = raw_message[:4096].lower()
     return any(phrase in message for phrase in _OVERFLOW_PHRASES)
 
 
-def permanent_request_error(data: JsonObject) -> bool:
-    error = data.get("error")
-    if not isinstance(error, dict):
-        return False
-    codes = {
-        value[:128].lower() for key in ("code", "type") if isinstance(value := error.get(key), str)
-    }
+def permanent_request_error(data: JsonValue) -> bool:
+    _, codes, _ = _extract_error_fields(data)
     return bool(codes & (_PERMANENT_CODES | _QUOTA_CODES))
 
 
 def retry_delay(retry: int, retry_after: float | None) -> float:
-    return retry_after if retry_after is not None else min(30.0, 2.0 ** min(retry - 1, 5))
+    if retry_after is not None and math.isfinite(retry_after) and retry_after > 0.0:
+        return retry_after
+    return min(30.0, 2.0 ** min(retry - 1, 5))
 
 
 def _header_get(headers: Mapping[str, str] | None, name: str) -> str | None:
@@ -311,26 +376,21 @@ def _header_get(headers: Mapping[str, str] | None, name: str) -> str | None:
 def classify_provider_error(
     http_status: int,
     headers: Mapping[str, str] | None = None,
-    payload: JsonObject | None = None,
+    payload: JsonValue | None = None,
 ) -> ClassifiedError:
     """统一分类 HTTP 错误与 HTTP 200 SSE 流内错误帧，输出脱敏分类结果。"""
-    data: JsonObject = payload if isinstance(payload, dict) else {}
-    error_obj = data.get("error")
-    error_dict = error_obj if isinstance(error_obj, dict) else {}
-    codes = {
-        value[:128].lower()
-        for key in ("code", "type")
-        if isinstance(value := error_dict.get(key), str)
-    }
-    raw_message = error_dict.get("message")
-    msg_lower = raw_message[:4096].lower() if isinstance(raw_message, str) else ""
-    details = remote_error_metadata(data)
+    data_obj = payload[0] if isinstance(payload, list) and payload and isinstance(payload[0], dict) else payload
+    raw_dict: JsonObject = data_obj if isinstance(data_obj, dict) else {}
+    norm_data, codes, raw_message = _extract_error_fields(payload)
+    msg_lower = raw_message[:4096].lower()
+    details = remote_error_metadata(norm_data)
     suffix = f"；{details}" if details else ""
 
-    # 1. 上下文溢出优先识别
+    # 1. 上下文溢出优先识别（兼容 Responses status=failed 与 Chat Completions SSE error 帧）
     if (
-        http_status in (400, 422) or (http_status == 200 and data.get("status") == "failed")
-    ) and is_context_overflow(data):
+        http_status in (400, 422)
+        or (http_status == 200 and (raw_dict.get("status") == "failed" or bool(raw_dict.get("error"))))
+    ) and is_context_overflow(payload):
         return ClassifiedError(
             error_class="context_overflow",
             message="模型接口报告输入上下文超过窗口",
@@ -340,23 +400,35 @@ def classify_provider_error(
         )
 
     raw_retry_after = parse_retry_after_raw(_header_get(headers, "retry-after"))
-    hint_seconds = parse_duration_hint(raw_message) if isinstance(raw_message, str) else None
+    hint_seconds = parse_duration_hint(raw_message) if raw_message else None
     is_rate_code = bool(codes & _RATE_LIMIT_CODES)
     is_quota_code = bool(codes & _QUOTA_CODES)
-    is_quota_phrase = any(phrase in msg_lower for phrase in _QUOTA_PHRASES)
+    is_hard_quota = any(phrase in msg_lower for phrase in _HARD_QUOTA_PHRASES)
+    is_soft_quota = any(phrase in msg_lower for phrase in _SOFT_QUOTA_PHRASES)
+    has_short_window_hint = any(phrase in msg_lower for phrase in _SHORT_WINDOW_HINTS)
 
-    # 2. 长时 / 日配额耗尽：绝不盲目短退避重试 10 分钟
-    long_wait_detected = (
-        (raw_retry_after is not None and raw_retry_after > SHORT_RATE_LIMIT_MAX_SECONDS)
-        or (hint_seconds is not None and hint_seconds > SHORT_RATE_LIMIT_MAX_SECONDS)
+    positive_waits = [v for v in (raw_retry_after, hint_seconds) if v is not None and v > 0.0]
+    longest_wait = max(positive_waits) if positive_waits else None
+    long_wait_detected = longest_wait is not None and longest_wait > SHORT_RATE_LIMIT_MAX_SECONDS
+    explicit_short_wait = (
+        longest_wait is not None and longest_wait <= SHORT_RATE_LIMIT_MAX_SECONDS
+    )
+
+    # 2. 长时 / 日配额耗尽：绝不盲目短退避重试
+    # 若仅命中广义 quota 词但明确给出了短时等待或每分钟限流提示，则降级为短时限流。
+    soft_quota_is_exhausted = (
+        is_soft_quota
+        and (http_status in (200, 402, 429, 503) or is_rate_code)
+        and not explicit_short_wait
+        and not has_short_window_hint
     )
     if (
         is_quota_code
-        or (is_quota_phrase and (http_status in (200, 402, 429, 503) or is_rate_code))
+        or is_hard_quota
+        or soft_quota_is_exhausted
         or ((http_status == 429 or is_rate_code) and long_wait_detected)
     ):
-        reset_candidates = [v for v in (raw_retry_after, hint_seconds) if v is not None and v > 0]
-        reset_seconds = max(reset_candidates) if reset_candidates else QUOTA_DEFAULT_OPEN_SECONDS
+        reset_seconds = longest_wait if longest_wait is not None else QUOTA_DEFAULT_OPEN_SECONDS
         wait_label = _format_duration_cn(reset_seconds)
         return ClassifiedError(
             error_class="quota_exhausted",
@@ -367,12 +439,11 @@ def classify_provider_error(
             reset_seconds=reset_seconds,
         )
 
-    # 3. 短时限流（含 HTTP 429 与 HTTP 200 SSE 流内 rate_limit_exceeded）
-    if http_status == 429 or is_rate_code:
-        short_candidates = [v for v in (raw_retry_after, hint_seconds) if v is not None]
+    # 3. 短时限流（含 HTTP 429、HTTP 200 SSE 流内 rate_limit_exceeded 及降级后的短时配额限流）
+    if http_status == 429 or is_rate_code or (is_soft_quota and (explicit_short_wait or has_short_window_hint)):
         capped_retry = (
-            min(RATE_LIMIT_COOLDOWN_CAP_SECONDS, max(0.0, max(short_candidates)))
-            if short_candidates
+            min(RATE_LIMIT_COOLDOWN_CAP_SECONDS, longest_wait)
+            if longest_wait is not None
             else None
         )
         prefix = (
@@ -419,7 +490,7 @@ def classify_provider_error(
         http_status=http_status,
         retry_after=(
             min(RATE_LIMIT_COOLDOWN_CAP_SECONDS, raw_retry_after)
-            if raw_retry_after is not None
+            if raw_retry_after is not None and raw_retry_after > 0.0
             else None
         ),
     )
@@ -450,6 +521,7 @@ class _EndpointSlot:
     active: int = 0
     limit: int = 0
     seq: int = 0
+    managed: bool = False
     waiters: list[_ProviderWaiter] = field(default_factory=list)
 
 
@@ -463,31 +535,118 @@ class _ModelCircuit:
     reset_at_wall: float | None = None
     consecutive_failures: int = 0
     probe_in_flight: bool = False
+    probe_token: int = 0
     provider_name: str = ""
 
 
+class AcquireLease:
+    """由 ProviderCoordinator.acquire() 签发的单次请求租约，在块内原子上报执行结果。"""
+
+    def __init__(
+        self,
+        coordinator: ProviderCoordinator,
+        config: ProviderSettings | ModelEndpoint,
+        *,
+        started_at: float,
+        probe_circuit: _ModelCircuit | None,
+        probe_token: int,
+    ) -> None:
+        self._coordinator = coordinator
+        self._config = config
+        self.started_at = started_at
+        self.is_probe = probe_circuit is not None
+        self._probe_circuit = probe_circuit
+        self._probe_token = probe_token
+        self.settled = False
+
+    def record_success(self) -> None:
+        self.settled = True
+        self._coordinator.record_success(
+            self._config,
+            self.started_at,
+            probe_circuit=self._probe_circuit,
+            probe_token=self._probe_token,
+        )
+
+    def record_quota_exhausted(
+        self, reset_seconds: float | None = None, *, reason: str = "quota_exhausted"
+    ) -> float:
+        self.settled = True
+        return self._coordinator.record_quota_exhausted(
+            self._config,
+            reset_seconds,
+            reason=reason,
+            probe_circuit=self._probe_circuit,
+            probe_token=self._probe_token,
+        )
+
+    def record_rate_limit(self, delay_seconds: float) -> float:
+        self.settled = True
+        return self._coordinator.record_rate_limit(
+            self._config,
+            delay_seconds,
+            probe_circuit=self._probe_circuit,
+            probe_token=self._probe_token,
+        )
+
+    def record_transient_failure(self, *, reason: str = "upstream_errors") -> bool:
+        self.settled = True
+        return self._coordinator.record_transient_failure(
+            self._config,
+            reason=reason,
+            probe_circuit=self._probe_circuit,
+            probe_token=self._probe_token,
+        )
+
+
+def _provider_conn_signature(provider: ProviderSettings) -> tuple[object, ...]:
+    return (
+        provider.endpoint_base(),
+        provider.protocol,
+        provider.api_key,
+        provider.proxy or "",
+        tuple(sorted((k.lower(), v) for k, v in provider.headers.items())),
+    )
+
+
+def _probe_reopen_delay(circuit: _ModelCircuit) -> float:
+    if circuit.reason == "quota_exhausted" and circuit.reset_at_wall is not None:
+        rem_wall = circuit.reset_at_wall - time.time()
+        return min(QUOTA_PROBE_MAX_SECONDS, max(60.0, rem_wall))
+    return TRANSIENT_BREAKER_SECONDS
+
+
 class ProviderCoordinator:
-    """跨会话/子代理共享的服务商并发槽位与按 (endpoint, model) 隔离的健康熔断器。"""
+    """跨会话/子代理共享的服务商并发槽位与按 (provider, endpoint, protocol, model) 隔离的健康熔断器。"""
 
     def __init__(self) -> None:
         self._endpoints: dict[str, _EndpointSlot] = {}
-        self._circuits: dict[tuple[str, str], _ModelCircuit] = {}
+        self._circuits: dict[CircuitKey, _ModelCircuit] = {}
+        self._provider_signatures: dict[str, tuple[object, ...]] = {}
 
     @staticmethod
     def endpoint_key(endpoint: ProviderSettings | str) -> str:
         if isinstance(endpoint, str):
-            return endpoint.strip().rstrip("/")
-        return endpoint.endpoint_base()
+            return sanitize_endpoint_url(endpoint)
+        return endpoint.sanitized_endpoint_base()
 
     @classmethod
     def model_key(
         cls, endpoint: ProviderSettings | ModelEndpoint | str, model: str = ""
-    ) -> tuple[str, str]:
+    ) -> CircuitKey:
         base = cls.endpoint_key(endpoint)
         resolved_model = model.strip()
-        if not resolved_model and isinstance(endpoint, ModelEndpoint):
-            resolved_model = endpoint.model.strip()
-        return (base, resolved_model)
+        provider_scope = base
+        protocol = ""
+        if isinstance(endpoint, ModelEndpoint):
+            if not resolved_model:
+                resolved_model = endpoint.model.strip()
+            if endpoint.provider_name:
+                provider_scope = endpoint.provider_name
+            protocol = endpoint.protocol
+        elif isinstance(endpoint, ProviderSettings):
+            protocol = endpoint.protocol
+        return (provider_scope, base, protocol, resolved_model)
 
     def _slot(self, endpoint: ProviderSettings | str) -> _EndpointSlot:
         key = self.endpoint_key(endpoint)
@@ -514,12 +673,23 @@ class ProviderCoordinator:
     def _matching_circuits(
         self, endpoint: ProviderSettings | ModelEndpoint | str, model: str = ""
     ) -> list[_ModelCircuit]:
-        base, name = self.model_key(endpoint, model)
+        scope, base, protocol, name = self.model_key(endpoint, model)
+        candidate_keys: list[CircuitKey] = [(scope, base, protocol, name)]
+        if name:
+            candidate_keys.append((scope, base, protocol, ""))
+            if scope != base:
+                candidate_keys.append((base, base, protocol, ""))
+            if protocol:
+                candidate_keys.append((base, base, "", ""))
+        elif protocol and scope != base:
+            candidate_keys.append((base, base, protocol, ""))
+            candidate_keys.append((base, base, "", ""))
         result: list[_ModelCircuit] = []
-        if (exact := self._circuits.get((base, name))) is not None:
-            result.append(exact)
-        if name and (wildcard := self._circuits.get((base, ""))) is not None:
-            result.append(wildcard)
+        seen_ids: set[int] = set()
+        for key in candidate_keys:
+            if (circuit := self._circuits.get(key)) is not None and id(circuit) not in seen_ids:
+                seen_ids.add(id(circuit))
+                result.append(circuit)
         return result
 
     def cooldown_remaining(
@@ -552,7 +722,7 @@ class ProviderCoordinator:
     def is_available(
         self, endpoint: ProviderSettings | ModelEndpoint | str, model: str = ""
     ) -> bool:
-        """当前模型是否可立即尝试（未熔断，或熔断到达探针窗口且无在途探针）。"""
+        """当前路由是否可立即尝试（未熔断，或熔断到达探针窗口且无在途探针）。"""
         now = time.monotonic()
         for circuit in self._matching_circuits(endpoint, model):
             if circuit.state == "open":
@@ -570,18 +740,29 @@ class ProviderCoordinator:
         delay_seconds: float,
         *,
         model: str = "",
+        probe_circuit: _ModelCircuit | None = None,
+        probe_token: int = 0,
     ) -> float:
         if delay_seconds <= 0.0 or not math.isfinite(delay_seconds):
             return 0.0
         now = time.monotonic()
         capped = min(RATE_LIMIT_COOLDOWN_CAP_SECONDS, delay_seconds)
-        circuit = self._circuit(endpoint, model)
+        circuit = probe_circuit if probe_circuit is not None else self._circuit(endpoint, model)
         circuit.cooldown_set_at = now
         circuit.cooldown_until = max(circuit.cooldown_until, now + capped)
-        circuit.probe_in_flight = False
+        if probe_circuit is not None and circuit.probe_token == probe_token:
+            circuit.probe_in_flight = False
+        elif probe_circuit is None:
+            circuit.probe_in_flight = False
         if circuit.state == "half_open":
             circuit.state = "open"
-            circuit.probe_at = circuit.cooldown_until
+            delay = (
+                _probe_reopen_delay(circuit)
+                if circuit.reason == "quota_exhausted"
+                else max(capped, TRANSIENT_BREAKER_SECONDS)
+            )
+            circuit.probe_at = now + delay
+            circuit.cooldown_until = max(circuit.cooldown_until, circuit.probe_at)
         if not circuit.reason:
             circuit.reason = "rate_limit_short"
         return max(0.0, circuit.cooldown_until - now)
@@ -593,6 +774,8 @@ class ProviderCoordinator:
         *,
         model: str = "",
         reason: str = "quota_exhausted",
+        probe_circuit: _ModelCircuit | None = None,
+        probe_token: int = 0,
     ) -> float:
         now = time.monotonic()
         wall_now = time.time()
@@ -602,14 +785,15 @@ class ProviderCoordinator:
             else QUOTA_DEFAULT_OPEN_SECONDS
         )
         probe_delay = min(effective_reset, QUOTA_PROBE_MAX_SECONDS)
-        circuit = self._circuit(endpoint, model)
+        circuit = probe_circuit if probe_circuit is not None else self._circuit(endpoint, model)
         circuit.state = "open"
         circuit.reason = reason
         circuit.cooldown_set_at = now
         circuit.probe_at = now + probe_delay
         circuit.cooldown_until = circuit.probe_at
         circuit.reset_at_wall = wall_now + effective_reset
-        circuit.probe_in_flight = False
+        if probe_circuit is None or circuit.probe_token == probe_token:
+            circuit.probe_in_flight = False
         circuit.consecutive_failures += 1
         return probe_delay
 
@@ -619,29 +803,30 @@ class ProviderCoordinator:
         *,
         model: str = "",
         reason: str = "upstream_errors",
+        probe_circuit: _ModelCircuit | None = None,
+        probe_token: int = 0,
     ) -> bool:
         now = time.monotonic()
-        circuit = self._circuit(endpoint, model)
+        circuit = probe_circuit if probe_circuit is not None else self._circuit(endpoint, model)
         circuit.consecutive_failures += 1
         if circuit.state == "half_open":
             circuit.state = "open"
-            circuit.probe_in_flight = False
+            if probe_circuit is None or circuit.probe_token == probe_token:
+                circuit.probe_in_flight = False
             circuit.cooldown_set_at = now
-            delay = (
-                min(QUOTA_PROBE_MAX_SECONDS, max(60.0, (circuit.reset_at_wall or 0) - time.time()))
-                if circuit.reason == "quota_exhausted" and circuit.reset_at_wall
-                else TRANSIENT_BREAKER_SECONDS
-            )
+            delay = _probe_reopen_delay(circuit)
             circuit.probe_at = now + delay
             circuit.cooldown_until = circuit.probe_at
             return True
         if circuit.consecutive_failures >= TRANSIENT_BREAKER_THRESHOLD:
             circuit.state = "open"
-            circuit.reason = reason
+            if circuit.reason != "quota_exhausted":
+                circuit.reason = reason
+                circuit.reset_at_wall = time.time() + TRANSIENT_BREAKER_SECONDS
             circuit.cooldown_set_at = now
-            circuit.probe_at = now + TRANSIENT_BREAKER_SECONDS
+            delay = _probe_reopen_delay(circuit)
+            circuit.probe_at = now + delay
             circuit.cooldown_until = circuit.probe_at
-            circuit.reset_at_wall = time.time() + TRANSIENT_BREAKER_SECONDS
             circuit.probe_in_flight = False
             return True
         return False
@@ -652,12 +837,23 @@ class ProviderCoordinator:
         started_at: float,
         *,
         model: str = "",
+        probe_circuit: _ModelCircuit | None = None,
+        probe_token: int = 0,
     ) -> None:
+        if probe_circuit is not None:
+            if probe_circuit.probe_token != probe_token:
+                return
+            probe_circuit.state = "closed"
+            probe_circuit.reason = ""
+            probe_circuit.cooldown_until = 0.0
+            probe_circuit.probe_at = 0.0
+            probe_circuit.reset_at_wall = None
+            probe_circuit.consecutive_failures = 0
+            probe_circuit.probe_in_flight = False
+            return
         key = self.model_key(endpoint, model)
         circuit = self._circuits.get(key)
-        if circuit is not None and (
-            started_at >= circuit.cooldown_set_at or circuit.state == "half_open"
-        ):
+        if circuit is not None and started_at >= circuit.cooldown_set_at:
             circuit.state = "closed"
             circuit.reason = ""
             circuit.cooldown_until = 0.0
@@ -686,7 +882,7 @@ class ProviderCoordinator:
             self._dispatch_waiters(slot)
 
     def sync_limits(self, providers: Iterable[ProviderSettings]) -> None:
-        """配置热重载时同步最新端点并发上限，放宽或取消上限后立即唤醒排队请求。"""
+        """同步端点并发上限，放宽或取消上限后立即唤醒排队请求。"""
         grouped: dict[str, list[int]] = {}
         for provider in providers:
             key = self.endpoint_key(provider)
@@ -700,12 +896,54 @@ class ProviderCoordinator:
             effective = min(positives) if positives else 0
             self._apply_limit(slot, effective)
 
+    def sync_providers(self, providers: Mapping[str, ProviderSettings]) -> None:
+        """配置启动/热重载同步：聚合并发上限、连接参数变更时清熔断、清理已删服务商残留状态。"""
+        grouped: dict[str, list[int]] = {}
+        new_sigs: dict[str, tuple[object, ...]] = {}
+        active_provider_names = set(providers.keys())
+        active_bases: set[str] = set()
+        changed_providers: set[str] = set()
+
+        for name, provider in providers.items():
+            base = self.endpoint_key(provider)
+            if base:
+                active_bases.add(base)
+                grouped.setdefault(base, []).append(max(0, provider.max_concurrent_requests))
+            sig = _provider_conn_signature(provider)
+            new_sigs[name] = sig
+            prev_sig = self._provider_signatures.get(name)
+            if prev_sig is not None and prev_sig != sig:
+                changed_providers.add(name)
+
+        self._provider_signatures = new_sigs
+
+        for base, limits in grouped.items():
+            slot = self._slot(base)
+            slot.managed = True
+            positives = [val for val in limits if val > 0]
+            effective = min(positives) if positives else 0
+            self._apply_limit(slot, effective)
+
+        # 清理已删除或连接参数已变更服务商的旧熔断器。
+        for key in list(self._circuits):
+            scope, base, _proto, _model = key
+            if scope in changed_providers:
+                del self._circuits[key]
+            elif scope not in active_provider_names and base not in active_bases:
+                del self._circuits[key]
+
+        # 清理不再存在且无在途请求的旧端点槽位。
+        for base in list(self._endpoints):
+            slot = self._endpoints[base]
+            if base not in active_bases and slot.active == 0 and not slot.waiters:
+                del self._endpoints[base]
+
     def status(self) -> JsonObject:
         now = time.monotonic()
         endpoints_view: JsonObject = {}
         for key, slot in self._endpoints.items():
             ep_cooldown = 0.0
-            for (base, _model), circuit in self._circuits.items():
+            for (_scope, base, _proto, _model), circuit in self._circuits.items():
                 if base == key:
                     ep_cooldown = max(
                         ep_cooldown,
@@ -719,7 +957,7 @@ class ProviderCoordinator:
                 "cooldown_remaining": round(max(0.0, ep_cooldown), 2),
             }
         models_view: list[JsonValue] = []
-        for (base, model), circuit in sorted(self._circuits.items()):
+        for (scope, base, protocol, model), circuit in sorted(self._circuits.items()):
             effective_state = circuit.state
             rem = 0.0
             if circuit.state == "open":
@@ -731,7 +969,8 @@ class ProviderCoordinator:
             models_view.append(
                 {
                     "endpoint": base,
-                    "provider": circuit.provider_name,
+                    "provider": circuit.provider_name or (scope if scope != base else ""),
+                    "protocol": protocol,
                     "model": model,
                     "state": effective_state,
                     "reason": circuit.reason if (effective_state != "closed" or rem > 0) else "",
@@ -773,72 +1012,75 @@ class ProviderCoordinator:
     @asynccontextmanager
     async def acquire(
         self, config: ProviderSettings | ModelEndpoint, kind: RequestKind
-    ) -> AsyncIterator[None]:
+    ) -> AsyncIterator[AcquireLease]:
         base = self.endpoint_key(config)
         slot = self._slot(base)
-        self._apply_limit(slot, config.max_concurrent_requests)
-        circuit = self._circuit(config)
+        if not slot.managed:
+            self._apply_limit(slot, config.max_concurrent_requests)
+        exact_circuit = self._circuit(config)
         priority = REQUEST_PRIORITY.get(kind, 1)
         held = False
-        is_probe = False
+        probe_circuit: _ModelCircuit | None = None
+        probe_token = 0
+        lease: AcquireLease | None = None
+        label_model = self.model_key(config)[3] or "*"
+        label_prefix = exact_circuit.provider_name or base
+
         try:
             while True:
+                # 1. 先检查是否明显处于熔断或短冷却，避免占用并发槽位空等。
                 now = time.monotonic()
-                # 1. 熔断器打开检查
-                if circuit.state == "open":
-                    rem = circuit.probe_at - now
-                    if rem > 0.0:
-                        if circuit.reason == "quota_exhausted" or kind == "idle_compaction":
+                matching = self._matching_circuits(config)
+                short_wait = 0.0
+                for circ in matching:
+                    if circ.state == "open":
+                        rem = circ.probe_at - now
+                        if rem > 0.0:
                             wait_label = _format_duration_cn(
                                 max(
                                     rem,
-                                    (circuit.reset_at_wall - time.time())
-                                    if circuit.reset_at_wall
+                                    (circ.reset_at_wall - time.time())
+                                    if circ.reset_at_wall
                                     else rem,
                                 )
                             )
                             raise CircuitOpenError(
-                                f"模型 {circuit.provider_name or base}/{self.model_key(config)[1] or '*'} "
-                                f"已熔断（{circuit.reason}，预计约 {wait_label} 后恢复）",
-                                reason=circuit.reason,
+                                f"模型 {label_prefix}/{label_model} 已熔断"
+                                f"（{circ.reason or 'circuit_open'}，预计约 {wait_label} 后恢复）",
+                                reason=circ.reason or "circuit_open",
                                 error_class=(
                                     "quota_exhausted"
-                                    if circuit.reason == "quota_exhausted"
+                                    if circ.reason == "quota_exhausted"
                                     else "transient"
                                 ),
                                 remaining_seconds=rem,
                             )
-                        await asyncio.sleep(rem)
-                        continue
-                    if circuit.probe_in_flight:
+                        if circ.probe_in_flight:
+                            raise CircuitOpenError(
+                                "模型正在执行熔断恢复探针，跳过并发拥塞",
+                                reason=circ.reason or "half_open_busy",
+                                error_class=(
+                                    "quota_exhausted"
+                                    if circ.reason == "quota_exhausted"
+                                    else "transient"
+                                ),
+                                remaining_seconds=5.0,
+                            )
+                    elif circ.state == "half_open" and circ.probe_in_flight:
                         raise CircuitOpenError(
                             "模型正在执行熔断恢复探针，跳过并发拥塞",
-                            reason=circuit.reason or "half_open_busy",
+                            reason=circ.reason or "half_open_busy",
                             error_class=(
                                 "quota_exhausted"
-                                if circuit.reason == "quota_exhausted"
+                                if circ.reason == "quota_exhausted"
                                 else "transient"
                             ),
                             remaining_seconds=5.0,
                         )
-                    circuit.state = "half_open"
-                    circuit.probe_in_flight = True
-                    is_probe = True
-                elif circuit.state == "half_open" and circuit.probe_in_flight and not is_probe:
-                    raise CircuitOpenError(
-                        "模型正在执行熔断恢复探针，跳过并发拥塞",
-                        reason=circuit.reason or "half_open_busy",
-                        error_class=(
-                            "quota_exhausted"
-                            if circuit.reason == "quota_exhausted"
-                            else "transient"
-                        ),
-                        remaining_seconds=5.0,
-                    )
+                    elif circ.cooldown_until > now:
+                        short_wait = max(short_wait, circ.cooldown_until - now)
 
-                # 2. 短时限流冷却等待
-                short_wait = self.cooldown_remaining(config)
-                if not is_probe and short_wait > 0.0:
+                if short_wait > 0.0:
                     if kind == "idle_compaction":
                         raise CircuitOpenError(
                             "模型处于限流冷却期，跳过本次闲时压缩",
@@ -849,25 +1091,116 @@ class ProviderCoordinator:
                     await asyncio.sleep(short_wait)
                     continue
 
-                # 3. 端点并发槽位获取
+                # 2. 获取端点并发槽位。
                 await self._acquire_slot(slot, priority)
                 held = True
 
-                # 重新校验是否在排队期间触发了新熔断/冷却
-                if not is_probe:
-                    if self.is_circuit_open(config) or self.cooldown_remaining(config) > 0.0:
-                        self._release_slot(slot)
-                        held = False
-                        continue
+                # 3. 拿到槽位后在无 await 临界区内复核全部匹配熔断器，并原子认领探针所有权。
+                now = time.monotonic()
+                matching = self._matching_circuits(config)
+                recheck_short = 0.0
+                claimed_probe: _ModelCircuit | None = None
+                for circ in matching:
+                    if circ.state == "open":
+                        rem = circ.probe_at - now
+                        if rem > 0.0:
+                            self._release_slot(slot)
+                            held = False
+                            wait_label = _format_duration_cn(
+                                max(
+                                    rem,
+                                    (circ.reset_at_wall - time.time())
+                                    if circ.reset_at_wall
+                                    else rem,
+                                )
+                            )
+                            raise CircuitOpenError(
+                                f"模型 {label_prefix}/{label_model} 已熔断"
+                                f"（{circ.reason or 'circuit_open'}，预计约 {wait_label} 后恢复）",
+                                reason=circ.reason or "circuit_open",
+                                error_class=(
+                                    "quota_exhausted"
+                                    if circ.reason == "quota_exhausted"
+                                    else "transient"
+                                ),
+                                remaining_seconds=rem,
+                            )
+                        if circ.probe_in_flight:
+                            self._release_slot(slot)
+                            held = False
+                            raise CircuitOpenError(
+                                "模型正在执行熔断恢复探针，跳过并发拥塞",
+                                reason=circ.reason or "half_open_busy",
+                                error_class=(
+                                    "quota_exhausted"
+                                    if circ.reason == "quota_exhausted"
+                                    else "transient"
+                                ),
+                                remaining_seconds=5.0,
+                            )
+                        if claimed_probe is None:
+                            claimed_probe = circ
+                    elif circ.state == "half_open":
+                        if circ.probe_in_flight:
+                            self._release_slot(slot)
+                            held = False
+                            raise CircuitOpenError(
+                                "模型正在执行熔断恢复探针，跳过并发拥塞",
+                                reason=circ.reason or "half_open_busy",
+                                error_class=(
+                                    "quota_exhausted"
+                                    if circ.reason == "quota_exhausted"
+                                    else "transient"
+                                ),
+                                remaining_seconds=5.0,
+                            )
+                        if claimed_probe is None:
+                            claimed_probe = circ
+                    elif circ.cooldown_until > now:
+                        recheck_short = max(recheck_short, circ.cooldown_until - now)
+
+                if claimed_probe is None and recheck_short > 0.0:
+                    self._release_slot(slot)
+                    held = False
+                    if kind == "idle_compaction":
+                        raise CircuitOpenError(
+                            "模型处于限流冷却期，跳过本次闲时压缩",
+                            reason="rate_limit_short",
+                            error_class="rate_limit_short",
+                            remaining_seconds=recheck_short,
+                        )
+                    await asyncio.sleep(recheck_short)
+                    continue
+
+                if claimed_probe is not None:
+                    claimed_probe.state = "half_open"
+                    claimed_probe.probe_in_flight = True
+                    claimed_probe.probe_token += 1
+                    probe_circuit = claimed_probe
+                    probe_token = claimed_probe.probe_token
                 break
-            yield
+
+            lease = AcquireLease(
+                self,
+                config,
+                started_at=time.monotonic(),
+                probe_circuit=probe_circuit,
+                probe_token=probe_token,
+            )
+            yield lease
         finally:
-            if is_probe and circuit.probe_in_flight:
-                circuit.probe_in_flight = False
-                if circuit.state == "half_open":
-                    # 探针被取消或发生未分类异常时退回 open 短窗口，避免永久卡在 half_open
-                    circuit.state = "open"
-                    circuit.probe_at = time.monotonic() + TRANSIENT_BREAKER_SECONDS
-                    circuit.cooldown_until = circuit.probe_at
+            if (
+                probe_circuit is not None
+                and (lease is None or not lease.settled)
+                and probe_circuit.probe_token == probe_token
+                and probe_circuit.probe_in_flight
+            ):
+                probe_circuit.probe_in_flight = False
+                if probe_circuit.state == "half_open":
+                    # 探针被取消或发生未分类异常时按原原因安全退回 open，避免破坏配额恢复窗口或卡死在 half_open。
+                    delay = _probe_reopen_delay(probe_circuit)
+                    probe_circuit.state = "open"
+                    probe_circuit.probe_at = time.monotonic() + delay
+                    probe_circuit.cooldown_until = probe_circuit.probe_at
             if held:
                 self._release_slot(slot)

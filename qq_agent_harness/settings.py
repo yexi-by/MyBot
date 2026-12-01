@@ -143,6 +143,20 @@ class ProviderSettings(Model):
             return f"{stripped}/v1"
         return stripped
 
+    def sanitized_endpoint_base(self) -> str:
+        """用于日志、状态与界面展示的脱敏基址：剥离 userinfo、查询参数与片段。"""
+        base = self.endpoint_base()
+        if not base:
+            return ""
+        parsed = urlsplit(base)
+        if not parsed.scheme or not parsed.netloc:
+            return base.split("?", 1)[0].split("#", 1)[0]
+        host = parsed.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        netloc = f"{host}:{parsed.port}" if parsed.port is not None else host
+        return f"{parsed.scheme}://{netloc}{parsed.path}"
+
     def request_headers(self) -> dict[str, str]:
         headers = dict(self.headers)
         if not any(key.lower() == "authorization" for key in headers):
@@ -163,8 +177,8 @@ class ModelEndpoint(ProviderSettings):
     cache_cold_seconds: int = Field(default=300, ge=0, le=86_400)
     modalities: list[Modality] = Field(default_factory=lambda: ["text", "image"])
 
-    def route_key(self) -> tuple[str, str, str]:
-        return (self.endpoint_base(), self.protocol, self.model)
+    def route_key(self) -> tuple[str, str, str, str]:
+        return (self.provider_name or self.endpoint_base(), self.endpoint_base(), self.protocol, self.model)
 
 
 class NapCatSettings(Model):
@@ -347,7 +361,7 @@ class HarnessSettings(Model):
 
     @staticmethod
     def _dedupe_endpoints(endpoints: list[ModelEndpoint]) -> list[ModelEndpoint]:
-        seen: set[tuple[str, str, str]] = set()
+        seen: set[tuple[str, str, str, str]] = set()
         result: list[ModelEndpoint] = []
         for endpoint in endpoints:
             key = endpoint.route_key()
@@ -358,12 +372,15 @@ class HarnessSettings(Model):
         return result
 
     def session_endpoints(self, scope: ConversationScope) -> list[ModelEndpoint]:
-        """主会话可用模型链：首选会话模型在前，随后是 fallback_models（按路由去重）。"""
+        """主会话可用模型链：必须配置有效首选模型，随后附加 fallback_models（按路由去重）。"""
         conversation = self.conversation(scope)
         ctx = conversation.context
         modalities = list(conversation.model.modalities)
-        resolved: list[ModelEndpoint] = []
-        for choice in (conversation.model, *conversation.fallback_models):
+        primary = self._endpoint_from_choice(conversation.model, context=ctx, modalities=modalities)
+        if primary is None:
+            return []
+        resolved: list[ModelEndpoint] = [primary]
+        for choice in conversation.fallback_models:
             endpoint = self._endpoint_from_choice(choice, context=ctx, modalities=modalities)
             if endpoint is not None:
                 resolved.append(endpoint)

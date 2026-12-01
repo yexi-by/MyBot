@@ -24,7 +24,13 @@ from ..blackboard import (
     parse_board_arguments,
 )
 from ..contracts import ConversationScope, JsonObject, JsonValue, ToolContext, ToolResult
-from ..engine import ExecutedCalls, ExecutionHooks, LoopGuard, execute_tool_calls
+from ..engine import (
+    ExecutedCalls,
+    ExecutionHooks,
+    LoopGuard,
+    execute_tool_calls,
+    resolve_call_target,
+)
 from ..providers import (
     CompactionError,
     ContextLimitError,
@@ -346,18 +352,24 @@ async def run_subagent(host: RunnerHost, record: SubagentRecord, generation: int
 
     def on_tool_result(call: ToolCall, res: ToolResult, _duration_ms: int) -> str | None:
         session.result(call, res)
-        executed[call.id] = (
-            call.name,
-            call.arguments,
-            res.model_copy(
-                update={
-                    "data": None,
-                    "message": res.message or "该调用已执行，详细结果见先前回执",
-                }
-            ),
-        )
+        eff_name, _ = resolve_call_target(call)
+        if (
+            call.id not in executed
+            and res.error_type != "DuplicateCall"
+            and res.status != "cancelled"
+        ):
+            executed[call.id] = (
+                call.name,
+                call.arguments,
+                res.model_copy(
+                    update={
+                        "data": None,
+                        "message": res.message or "该调用已执行，详细结果见先前回执",
+                    }
+                ),
+            )
         if res.status != "cancelled":
-            record.last_tool = call.name
+            record.last_tool = eff_name
         record.last_activity_at = time.time()
         record.updated_at = record.last_activity_at
         host._sync_media(record, child_context, synced_media)
@@ -365,8 +377,9 @@ async def run_subagent(host: RunnerHost, record: SubagentRecord, generation: int
         return None if res.status == "cancelled" else loop_guard.observe(call, res)
 
     def on_batch_start(batch: list[ToolCall]) -> None:
+        first_name = resolve_call_target(batch[0])[0]
         record.current_tool = (
-            batch[0].name if len(batch) == 1 else f"{batch[0].name} 等 {len(batch)} 项"
+            first_name if len(batch) == 1 else f"{first_name} 等 {len(batch)} 项"
         )
         record.current_tool_started_at = time.time()
 
@@ -377,7 +390,7 @@ async def run_subagent(host: RunnerHost, record: SubagentRecord, generation: int
     def on_exclusive_start(call: ToolCall) -> None:
         nonlocal interrupted_call
         interrupted_call = call.id
-        record.current_tool = call.name
+        record.current_tool = resolve_call_target(call)[0]
         record.current_tool_started_at = time.time()
 
     def on_exclusive_end(_call: ToolCall, interrupted: bool) -> None:

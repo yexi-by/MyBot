@@ -16,6 +16,9 @@ DEFAULT_SPILL_READ_LIMIT = 4_000
 MAX_SPILL_READ_LIMIT = 16_000
 
 EXEMPT_OUTPUT_GATE_TOOLS = frozenset({"qq__read_spill", "qq__search_tools"})
+_ALLOWED_MEDIA_KEYS = frozenset(
+    {"type", "mime_type", "base64", "url", "name", "size", "generated_id"}
+)
 
 
 @dataclass(frozen=True)
@@ -26,6 +29,32 @@ class SpillEntry:
     total_chars: int
     content: str
     size_bytes: int
+
+
+def _truncate_utf8_bytes(text: str, max_bytes: int) -> str:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    suffix = "\n[... 溢写原文超过单条内存上限，末尾已截断 ...]"
+    suffix_bytes = len(suffix.encode("utf-8"))
+    keep = max(0, max_bytes - suffix_bytes)
+    clipped = encoded[:keep].decode("utf-8", errors="ignore")
+    return clipped + suffix
+
+
+def _is_standard_media_list(value: JsonValue) -> bool:
+    if not isinstance(value, list):
+        return False
+    for item in value:
+        if not isinstance(item, dict):
+            return False
+        if not set(item).issubset(_ALLOWED_MEDIA_KEYS):
+            return False
+        if not isinstance(item.get("type"), str) or not isinstance(item.get("mime_type"), str):
+            return False
+        if not isinstance(item.get("base64"), str) and not isinstance(item.get("url"), str):
+            return False
+    return True
 
 
 class OutputSpillStore:
@@ -51,14 +80,15 @@ class OutputSpillStore:
         return self._total_bytes
 
     def put(self, tool_name: str, content: str) -> SpillEntry:
-        size = len(content.encode("utf-8"))
+        bounded_content = _truncate_utf8_bytes(content, self.max_bytes)
+        size = len(bounded_content.encode("utf-8"))
         spill_id = "sp_" + uuid.uuid4().hex[:10]
         entry = SpillEntry(
             spill_id=spill_id,
             tool_name=tool_name,
             created_at=time.time(),
-            total_chars=len(content),
-            content=content,
+            total_chars=len(bounded_content),
+            content=bounded_content,
             size_bytes=size,
         )
         self._entries[spill_id] = entry
@@ -104,6 +134,21 @@ class OutputSpillStore:
         self._total_bytes = 0
 
 
+def _build_preview(raw_text: str, max_chars: int) -> tuple[str, int] | None:
+    body_budget = max(512, max_chars - 320)
+    head_len = max(320, int(body_budget * 0.78))
+    tail_len = max(128, body_budget - head_len)
+    if head_len + tail_len >= len(raw_text):
+        return None
+    omitted = len(raw_text) - head_len - tail_len
+    preview = (
+        raw_text[:head_len]
+        + f"\n\n[... 工具输出过长，已省略中间 {omitted} 字符（总长 {len(raw_text)} 字符）...]\n\n"
+        + raw_text[-tail_len:]
+    )
+    return preview, head_len
+
+
 def gate_tool_output(
     tool_name: str,
     result: ToolResult,
@@ -112,12 +157,46 @@ def gate_tool_output(
     store: OutputSpillStore | None = None,
 ) -> tuple[ToolResult, str | None]:
     """入库控长闸门：超过 max_chars 时保留首尾预览并把完整原文转存到 OutputSpillStore。"""
-    if tool_name in EXEMPT_OUTPUT_GATE_TOOLS or result.data is None or max_chars <= 0:
+    if tool_name in EXEMPT_OUTPUT_GATE_TOOLS or max_chars <= 0:
         return result, None
+
+    # 1. 处理无 data 但 message 异常超长的报错/回执，避免绕过闸门撑爆上下文。
+    if result.data is None:
+        if len(result.message) <= max_chars:
+            return result, None
+        built = _build_preview(result.message, max_chars)
+        if built is None:
+            return result, None
+        preview, head_len = built
+        spill_id = store.put(tool_name, result.message).spill_id if store is not None else None
+        gated_data: JsonObject = {
+            "truncated": True,
+            "total_chars": len(result.message),
+            "preview": preview,
+        }
+        if spill_id is not None:
+            gated_data["spill_id"] = spill_id
+            gated_data["hint"] = (
+                f"完整消息已转存，如需查看省略部分请调用 qq__read_spill(spill_id='{spill_id}', "
+                f"offset={head_len}, limit={DEFAULT_SPILL_READ_LIMIT})"
+            )
+        return (
+            ToolResult(
+                status=result.status,
+                data=gated_data,
+                error_type=result.error_type,
+                message="工具返回消息超长，已保留首尾预览并转存完整原文",
+            ),
+            spill_id,
+        )
 
     preserved_media: JsonValue | None = None
     payload_for_text: JsonValue = result.data
-    if isinstance(result.data, dict) and "media" in result.data:
+    if (
+        isinstance(result.data, dict)
+        and "media" in result.data
+        and _is_standard_media_list(result.data["media"])
+    ):
         preserved_media = result.data["media"]
         payload_for_text = {key: value for key, value in result.data.items() if key != "media"}
 
@@ -126,27 +205,33 @@ def gate_tool_output(
         if isinstance(payload_for_text, str)
         else json.dumps(payload_for_text, ensure_ascii=False)
     )
-    if len(raw_text) <= max_chars:
+    msg_over = len(result.message) > max(512, max_chars // 2)
+    if len(raw_text) <= max_chars and not msg_over:
         return result, None
 
-    spill_id: str | None = None
-    if store is not None:
-        spill_id = store.put(tool_name, raw_text).spill_id
+    if len(raw_text) <= max_chars and msg_over:
+        spill_id = store.put(tool_name, result.message).spill_id if store is not None else None
+        clipped_msg = result.message[:512] + f"…（已省略其余 {len(result.message) - 512} 字符）"
+        if spill_id:
+            clipped_msg += f" [spill_id={spill_id}]"
+        return (
+            ToolResult(
+                status=result.status,
+                data=result.data,
+                error_type=result.error_type,
+                message=clipped_msg,
+            ),
+            spill_id,
+        )
 
-    # 预留约 10% 给提示包装，确保最终序列化长度稳定落在预算附近。
-    body_budget = max(512, max_chars - 320)
-    head_len = max(320, int(body_budget * 0.78))
-    tail_len = max(128, body_budget - head_len)
-    if head_len + tail_len >= len(raw_text):
+    # 先判断截断后是否确实能缩短，避免早退前写入孤儿溢写条目。
+    built = _build_preview(raw_text, max_chars)
+    if built is None:
         return result, None
+    preview, head_len = built
 
-    omitted = len(raw_text) - head_len - tail_len
-    preview = (
-        raw_text[:head_len]
-        + f"\n\n[... 工具输出过长，已省略中间 {omitted} 字符（总长 {len(raw_text)} 字符）...]\n\n"
-        + raw_text[-tail_len:]
-    )
-    gated_data: JsonObject = {
+    spill_id = store.put(tool_name, raw_text).spill_id if store is not None else None
+    gated_data = {
         "truncated": True,
         "total_chars": len(raw_text),
         "preview": preview,
@@ -160,10 +245,14 @@ def gate_tool_output(
     if preserved_media is not None:
         gated_data["media"] = preserved_media
 
+    safe_message = result.message or "工具输出超长，已保留首尾预览并转存完整原文"
+    if len(safe_message) > 512:
+        safe_message = safe_message[:512] + "…"
+
     gated_result = ToolResult(
         status=result.status,
         data=gated_data,
         error_type=result.error_type,
-        message=result.message or "工具输出超长，已保留首尾预览并转存完整原文",
+        message=safe_message,
     )
     return gated_result, spill_id

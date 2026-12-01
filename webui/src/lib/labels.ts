@@ -81,6 +81,21 @@ const subagentProfiles: Record<string, string> = {
 export const subagentProfileLabel = (profile: string | undefined): string =>
   (profile && subagentProfiles[profile]) || profile || "通用";
 
+const circuitReasons: Record<string, string> = {
+  quota_exhausted: "配额耗尽",
+  rate_limit_short: "短时限流",
+  rate_limit_exceeded: "上游限流",
+  upstream_errors: "上游连续异常",
+  http_error: "接口异常",
+  failed_response: "流式失败",
+  empty_response: "空响应",
+  RequestTimeout: "请求超时",
+  circuit_open: "熔断保护",
+  half_open_busy: "探针探测中",
+};
+export const circuitReason = (reason: string | undefined): string =>
+  (reason && circuitReasons[reason]) || reason || "";
+
 const turnStates: Record<string, Label> = {
   idle: { text: "等待唤醒", tone: "neutral" },
   queued: { text: "排队中", tone: "neutral" },

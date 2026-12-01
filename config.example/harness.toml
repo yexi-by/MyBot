@@ -33,6 +33,7 @@ api_key = ""
 timeout = 600.0
 idle_timeout = 120.0
 max_retries = 10
+# 单端点并发请求上限（默认 0 表示不限，生产推荐 2–4 防触发上游并发限流）。
 max_concurrent_requests = 2
 stream = true
 store_supported = true
@@ -105,6 +106,7 @@ members = true
 
 [private.policy.parameters]
 
+# 外部 MCP 服务；可选配置 defer_threshold（默认 12，超过自动折叠为静态代理）与 eager_tools（常驻工具名列表）。
 [mcp]
 
 [workspace]

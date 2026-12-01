@@ -25,7 +25,13 @@ from .contracts import (
     ToolResult,
     remember_generated,
 )
-from .engine import ExecutedCalls, ExecutionHooks, LoopGuard, execute_tool_calls
+from .engine import (
+    ExecutedCalls,
+    ExecutionHooks,
+    LoopGuard,
+    execute_tool_calls,
+    resolve_call_target,
+)
 from .napcat.arguments import ReadMedia
 from .napcat.media import MediaBatch
 from .prompts import SILENT_RESPONSE, compose_prompt
@@ -411,13 +417,25 @@ class AgentRuntime:
         )
 
     async def _cleanup_worker(self, key: str) -> None:
-        self.pending.pop(key, None)
         self.turns.pop(key, None)
         self.workers.pop(key, None)
         self.started_workers.discard(key)
         self.stopping.discard(key)
         self.compacting.discard(key)
         self.idle_interrupts.discard(key)
+        if self.closing:
+            self.pending.pop(key, None)
+        elif self.pending.get(key):
+            # 在 cancel() 退出或异常收敛间隙新到达的消息保留队列并拉起新 worker 接续，避免吞消息。
+            self.turns[key] = {
+                "scope_key": key,
+                "state": "queued",
+                "started_at": time.time(),
+            }
+            self.workers[key] = asyncio.create_task(self._worker(key))
+            return
+        else:
+            self.pending.pop(key, None)
         await self._trim_sessions()
 
     async def _worker(self, key: str, *, idle: bool = False) -> None:
@@ -687,21 +705,28 @@ class AgentRuntime:
         def record_completed(call: ToolCall, result: ToolResult, duration_ms: int) -> str | None:
             assert session is not None
             session.result(call, result)
-            executed[call.id] = (
-                call.name,
-                call.arguments,
-                result.model_copy(
-                    update={
-                        "data": None,
-                        "message": result.message or "该调用已执行，详细结果见先前回执",
-                    }
-                ),
-            )
+            eff_name, _ = resolve_call_target(call)
+            # 严禁覆写既有幂等记录（如 DuplicateCall），亦不把未执行的 cancelled 调用写入已执行映射。
+            if (
+                call.id not in executed
+                and result.error_type != "DuplicateCall"
+                and result.status != "cancelled"
+            ):
+                executed[call.id] = (
+                    call.name,
+                    call.arguments,
+                    result.model_copy(
+                        update={
+                            "data": None,
+                            "message": result.message or "该调用已执行，详细结果见先前回执",
+                        }
+                    ),
+                )
             self.record(
                 key,
                 "tool",
                 result.message or "工具执行完成",
-                tool=call.name,
+                tool=eff_name,
                 status=result.status,
                 duration_ms=duration_ms,
             )
@@ -723,6 +748,7 @@ class AgentRuntime:
             on_exclusive_end=on_exclusive_end,
         )
 
+        turn_started = False
         try:
             history, history_error = await self._load_history(scope, config)
             wake_payload: JsonObject = {"来源会话": scope.model_dump()}
@@ -745,11 +771,13 @@ class AgentRuntime:
                 session.spill_store = retained.spill_store
                 context.generated_media = retained.generated_media
                 context.spill_store = retained.spill_store
+                turn_started = True
             else:
                 session = retained.model
                 session.spill_store = retained.spill_store
                 await session.configure(endpoint, compose_prompt(persona))
                 session.begin_turn(conversation)
+                turn_started = True
             self.sessions.move_to_end(key)
             self.turns[key]["session_id"] = retained.session_id
             session.coordinator = self.provider_coordinator
@@ -856,7 +884,7 @@ class AgentRuntime:
                 "turn_failed scope=%s error_type=%s", key, type(exc).__name__, exc_info=True
             )
         finally:
-            if session is not None and retained is not None:
+            if turn_started and session is not None and retained is not None:
                 self._update_actions(session, context, executed)
                 session.end_turn(outcome, interrupted_call)
                 retained.updated_at = time.time()
@@ -934,8 +962,12 @@ class AgentRuntime:
             "sent_receipts": receipts,
             "send_attempts": context.send_attempts,
             "executed_calls": [
-                {"call_id": call_id, "tool": name, "status": result.status}
-                for call_id, (name, _arguments, result) in executed.items()
+                {
+                    "call_id": call_id,
+                    "tool": resolve_call_target(ToolCall(call_id, name, arguments))[0],
+                    "status": result.status,
+                }
+                for call_id, (name, arguments, result) in executed.items()
             ],
         }
         if self.subagents is not None:
@@ -961,6 +993,11 @@ class AgentRuntime:
                 status="completed",
             )
         elif phase == "compacted":
+            if retained := self.sessions.get(key):
+                retained.skills_catalog = []
+                retained.deferred_mcp_catalog = []
+                if retained.knowledge and not session.contains("knowledge"):
+                    retained.knowledge = []
             self.record(
                 key,
                 "compaction",
@@ -1158,12 +1195,13 @@ class AgentRuntime:
                 await self.cancel(key)
             if self.subagents is not None:
                 await self.subagents.clear_scope(key)
-            if self.sessions.get(key) is not retained:
-                raise KeyError(key)
-            if key in self.workers:
-                raise SessionBusy("停止期间会话又被唤醒，请稍后再试")
         elif self.subagents is not None:
             await self.subagents.clear_scope(key)
+        # 所有 await 完成后统一重检，防止 clear_scope 让出事件循环期间被并发唤醒或淘汰。
+        if self.sessions.get(key) is not retained:
+            raise KeyError(key)
+        if key in self.workers or self._has_active_subagents(key):
+            raise SessionBusy("重置期间会话又被唤醒，请稍后再试")
         model, retained.model = retained.model, None
         retained.session_id = uuid.uuid4().hex
         retained.knowledge = []
@@ -1175,6 +1213,7 @@ class AgentRuntime:
         retained.idle_compacted_turn = 0
         retained.idle_failures = 0
         retained.idle_retry_after = 0.0
+        retained.idle_tokens = 0
         # 清空已读历史，下次唤醒像新会话一样补入近期 QQ 历史。
         retained.message_ids.clear()
         retained.outcome = "reset"

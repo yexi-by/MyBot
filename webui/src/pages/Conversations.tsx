@@ -12,7 +12,7 @@ import {
 } from "lucide-react";
 import { Combobox } from "../components/Combobox";
 import { Dialog } from "../components/Dialog";
-import { ConfigSection } from "../components/form";
+import { ConfigSection, ModelPicker, NumberInput, ProviderSelect } from "../components/form";
 import { Menu } from "../components/Menu";
 import { PermissionEditor } from "../components/PermissionEditor";
 import { Banner, Button, EmptyState, IconButton, StatusDot, Switch } from "../components/primitives";
@@ -36,7 +36,7 @@ import {
   useResource,
 } from "../lib/resource";
 import { getAt, object } from "../lib/types";
-import type { ObjectValue, Path } from "../lib/types";
+import type { Json, ObjectValue, Path } from "../lib/types";
 import { confirm, toast } from "../lib/ui";
 import type { Route } from "../routes";
 import {
@@ -45,6 +45,7 @@ import {
   conversationEntries,
   defaultConversation,
   defaultModelChoice,
+  fieldId,
   idleCompactionSection,
   limitsSection,
   promptsSection,
@@ -53,13 +54,25 @@ import {
   subagentSection,
   wakeSection,
 } from "../schema/fields";
+import type { FieldDef } from "../schema/fields";
 
 type ConversationRoute = Extract<Route, { page: "conversations" }>;
 const groupIdPattern = /^\d{5,15}$/;
 const allCopyParts = () => conversationCopyParts.map((part) => part.id);
 const refKey = (ref: ConversationRef) => ref.base.join(":");
 
-/** 模型回落链编辑器：主模型配额耗尽或熔断时按顺序自动切换。 */
+const pathMatches = (issuePath: Path, target: Path) =>
+  target.length <= issuePath.length &&
+  target.every((part, idx) => String(issuePath[idx]) === String(part));
+
+const fallbackProviderDef: FieldDef = {
+  key: "provider",
+  label: "备用服务商",
+  type: "provider",
+  placeholder: "选择服务商",
+};
+
+/** 模型回落链编辑器：支持服务商/模型联动、校验定位与顺位重排。 */
 function FallbackModelsCard({
   base,
   title = "备用回落模型链",
@@ -69,11 +82,20 @@ function FallbackModelsCard({
   title?: string;
   description?: string;
 }) {
-  const { draft } = useConfig();
+  const { draft, issues } = useConfig();
   const raw = getAt(draft, base);
   const items = Array.isArray(raw) ? raw.map((item) => object(item)) : [];
   const providerNames = Object.keys(object(draft.providers));
-  const providerOptions = providerNames.map((name) => ({ value: name, label: name }));
+  const rowIdsRef = useRef<string[]>([]);
+  const nextIdRef = useRef(1);
+  if (rowIdsRef.current.length !== items.length) {
+    while (rowIdsRef.current.length < items.length) {
+      rowIdsRef.current.push("fb-" + nextIdRef.current++);
+    }
+    if (rowIdsRef.current.length > items.length) {
+      rowIdsRef.current.length = items.length;
+    }
+  }
   const reasoningOptions = [
     { value: "", label: "不发送（使用接口默认）" },
     ...["none", "minimal", "low", "medium", "high", "xhigh", "max"].map((v) => ({
@@ -85,24 +107,32 @@ function FallbackModelsCard({
   const updateList = (next: ObjectValue[]) => change(base, next);
   const addItem = () => {
     const firstProvider = providerNames[0] ?? "";
+    rowIdsRef.current.push("fb-" + nextIdRef.current++);
     updateList([...items, { ...defaultModelChoice(), provider: firstProvider }]);
   };
-  const removeItem = (idx: number) => updateList(items.filter((_, i) => i !== idx));
+  const removeItem = (idx: number) => {
+    rowIdsRef.current.splice(idx, 1);
+    updateList(items.filter((_, i) => i !== idx));
+  };
   const moveItem = (idx: number, delta: number) => {
     const target = idx + delta;
     if (target < 0 || target >= items.length) return;
+    const [movedId] = rowIdsRef.current.splice(idx, 1);
+    rowIdsRef.current.splice(target, 0, movedId);
     const copy = [...items];
     const [picked] = copy.splice(idx, 1);
     copy.splice(target, 0, picked);
     updateList(copy);
   };
-  const patchItem = (idx: number, key: string, value: string | number | null) => {
-    const copy = items.map((item, i) => (i === idx ? { ...item, [key]: value } : item));
+  const patchItem = (idx: number, patch: Record<string, Json>) => {
+    const copy = items.map((item, i) => (i === idx ? { ...item, ...patch } : item));
     updateList(copy);
   };
+  const issueFor = (idx: number, key: string) =>
+    issues.find((issue) => pathMatches(issue.path, [...base, idx, key]))?.message;
 
   return (
-    <section className="card" id="section-fallback-models">
+    <section className="card" id={"section-" + base.map(String).join("-")}>
       <header className="card-header">
         <div className="grow">
           <h2>{title}</h2>
@@ -118,20 +148,25 @@ function FallbackModelsCard({
             const prov = typeof item.provider === "string" ? item.provider : "";
             const name = typeof item.name === "string" ? item.name : "";
             const effort = typeof item.reasoning_effort === "string" ? item.reasoning_effort : "";
-            const maxCtx =
-              typeof item.max_context_tokens === "number" ? item.max_context_tokens : 128000;
+            const provErr = issueFor(idx, "provider");
+            const nameErr = issueFor(idx, "name");
+            const effortErr = issueFor(idx, "reasoning_effort");
+            const ctxErr = issueFor(idx, "max_context_tokens");
             return (
               <div
-                key={idx}
+                key={rowIdsRef.current[idx] ?? idx}
                 className="stack"
                 style={{
                   padding: "12px",
-                  borderRadius: "var(--radius-md)",
+                  borderRadius: "var(--r)",
                   border: "1px solid var(--border)",
                 }}
               >
                 <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
-                  <span className="small muted">第 {idx + 1} 顺位回落模型</span>
+                  <span className="small muted">
+                    第 {idx + 1} 顺位回落模型
+                    {prov && !name.trim() ? "（未填写模型名称，暂不生效）" : ""}
+                  </span>
                   <div className="row">
                     <Button
                       size="sm"
@@ -163,47 +198,70 @@ function FallbackModelsCard({
                     gap: "10px",
                   }}
                 >
-                  <label className="field-stacked">
-                    <span className="field-label">服务商</span>
-                    <Combobox
-                      label="备用服务商"
+                  <div className="field-stacked">
+                    <label className="field-label" htmlFor={fieldId([...base, idx, "provider"])}>
+                      服务商
+                    </label>
+                    <ProviderSelect
+                      id={fieldId([...base, idx, "provider"])}
+                      def={fallbackProviderDef}
                       value={prov}
-                      onChange={(val) => patchItem(idx, "provider", val)}
-                      options={providerOptions}
-                      placeholder="选择服务商"
-                    />
-                  </label>
-                  <label className="field-stacked">
-                    <span className="field-label">模型名称</span>
-                    <input
-                      className="input mono"
-                      value={name}
-                      placeholder="例如 gemini-2.5-flash"
-                      onChange={(event) => patchItem(idx, "name", event.target.value)}
-                    />
-                  </label>
-                  <label className="field-stacked">
-                    <span className="field-label">思考等级</span>
-                    <Combobox
-                      label="思考等级"
-                      value={effort}
-                      onChange={(val) => patchItem(idx, "reasoning_effort", val || null)}
-                      options={reasoningOptions}
-                    />
-                  </label>
-                  <label className="field-stacked">
-                    <span className="field-label">上下文预算 (token)</span>
-                    <input
-                      className="input mono"
-                      type="number"
-                      min={4096}
-                      value={maxCtx}
-                      onChange={(event) => {
-                        const parsed = Number(event.target.value);
-                        if (Number.isFinite(parsed)) patchItem(idx, "max_context_tokens", Math.trunc(parsed));
+                      invalid={!!provErr}
+                      onChange={(val) => {
+                        const nextProv = typeof val === "string" ? val : "";
+                        if (nextProv !== prov) {
+                          patchItem(idx, { provider: nextProv, name: "" });
+                        }
                       }}
                     />
-                  </label>
+                    {provErr && <p className="field-error">{provErr}</p>}
+                  </div>
+                  <div className="field-stacked">
+                    <label className="field-label" htmlFor={fieldId([...base, idx, "name"])}>
+                      模型名称
+                    </label>
+                    <ModelPicker
+                      id={fieldId([...base, idx, "name"])}
+                      providerId={prov}
+                      value={name}
+                      invalid={!!nameErr}
+                      onChange={(val) => patchItem(idx, { name: typeof val === "string" ? val : "" })}
+                    />
+                    {nameErr && <p className="field-error">{nameErr}</p>}
+                  </div>
+                  <div className="field-stacked">
+                    <label
+                      className="field-label"
+                      htmlFor={fieldId([...base, idx, "reasoning_effort"])}
+                    >
+                      思考等级
+                    </label>
+                    <Combobox
+                      id={fieldId([...base, idx, "reasoning_effort"])}
+                      label="思考等级"
+                      value={effort}
+                      invalid={!!effortErr}
+                      onChange={(val) => patchItem(idx, { reasoning_effort: val || null })}
+                      options={reasoningOptions}
+                    />
+                    {effortErr && <p className="field-error">{effortErr}</p>}
+                  </div>
+                  <div className="field-stacked">
+                    <label
+                      className="field-label"
+                      htmlFor={fieldId([...base, idx, "max_context_tokens"])}
+                    >
+                      上下文预算
+                    </label>
+                    <NumberInput
+                      id={fieldId([...base, idx, "max_context_tokens"])}
+                      value={item.max_context_tokens}
+                      unit="token"
+                      invalid={!!ctxErr}
+                      onChange={(val) => patchItem(idx, { max_context_tokens: val })}
+                    />
+                    {ctxErr && <p className="field-error">{ctxErr}</p>}
+                  </div>
                 </div>
               </div>
             );
@@ -978,16 +1036,19 @@ function ConversationDetail({ route }: { route: ConversationRoute }) {
             </Banner>
           )
         )}
-        {idle.enabled === true && !!compactor.provider && !compactor.name && (
-          <Banner tone="warning" icon={CircleAlert}>
-            压缩模型还没有填写模型名称，闲时压缩会暂时使用会话模型。
-          </Banner>
-        )}
-        {!!subagentModel.provider && !subagentModel.name && (
-          <Banner tone="warning" icon={CircleAlert}>
-            子代理模型还没有填写模型名称，后台子代理会暂时沿用会话模型。
-          </Banner>
-        )}
+        {idle.enabled === true &&
+          !!compactor.provider &&
+          (typeof compactor.name !== "string" || !compactor.name.trim()) && (
+            <Banner tone="warning" icon={CircleAlert}>
+              压缩模型还没有填写模型名称，闲时压缩会暂时使用会话模型。
+            </Banner>
+          )}
+        {!!subagentModel.provider &&
+          (typeof subagentModel.name !== "string" || !subagentModel.name.trim()) && (
+            <Banner tone="warning" icon={CircleAlert}>
+              子代理模型还没有填写模型名称，后台子代理会暂时沿用会话模型。
+            </Banner>
+          )}
 
         {kind === "private" ? (
           <p className="muted small">私聊中的每条消息都会唤醒 Agent，不需要唤醒关键词。</p>
@@ -1065,8 +1126,25 @@ function ConversationDetail({ route }: { route: ConversationRoute }) {
           def={compactionModelSection}
           base={[...base, "context", "idle_compaction", "model"]}
         />
+        {((idle.enabled === true && !!compactor.provider) ||
+          (Array.isArray(idle.fallback_models) && idle.fallback_models.length > 0)) && (
+          <FallbackModelsCard
+            base={[...base, "context", "idle_compaction", "fallback_models"]}
+            title="闲时压缩备用回落链"
+            description="独立压缩模型失败或限流时按顺序切换，不会回退消耗主会话高配额模型。"
+          />
+        )}
         <ConfigSection def={subagentSection} base={[...base, "subagent"]} />
         <ConfigSection def={subagentModelSection} base={[...base, "subagent", "model"]} />
+        {(!!subagentModel.provider ||
+          (Array.isArray(object(conversation.subagent).fallback_models) &&
+            (object(conversation.subagent).fallback_models as Json[]).length > 0)) && (
+          <FallbackModelsCard
+            base={[...base, "subagent", "fallback_models"]}
+            title="子代理备用回落链"
+            description="独立子代理模型触发配额耗尽或熔断时按顺序自动切换。"
+          />
+        )}
 
         <div id="section-permissions">
           <PermissionEditor base={base} kind={kind} />

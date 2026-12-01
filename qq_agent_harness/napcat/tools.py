@@ -146,7 +146,7 @@ ACTION_SPECS = (
     ),
     ActionSpec(
         "get_group_info_ex",
-        "读取群扩展协议字段（查群主或群介绍请用 get_group_detail_info）",
+        "读取群扩展协议字段（查群主或群介绍请经 qq__call_tool 调用 qq__get_group_detail_info）",
         a.Empty,
         "groups",
         deferred=True,
@@ -161,7 +161,7 @@ ACTION_SPECS = (
     ActionSpec("get_group_share_link", "获取当前群的分享链接", a.Empty, "groups", deferred=True),
     ActionSpec(
         "get_group_member_list",
-        "按身份、昵称、群名片、QQ 号或头衔查找群成员（已知 QQ 号时可用 get_group_member_info）",
+        "按身份、昵称、群名片、QQ 号或头衔查找群成员（已知 QQ 号时可用 qq__get_group_member_info）",
         a.GroupMemberList,
         "members",
     ),
@@ -438,14 +438,14 @@ ACTION_SPECS = (
     ),
     ActionSpec(
         "get_ai_characters",
-        "查询 QQ 群 AI 语音的角色声线 ID，拿到 character 后可在 send_message 中发 ai_voice",
+        "查询 QQ 群 AI 语音的角色声线 ID，拿到 character 后可在 qq__send_message 中发 ai_voice",
         a.AICharacters,
         "media",
         deferred=True,
     ),
     ActionSpec(
         "get_ai_record",
-        "生成 QQ AI 语音音频资源（仅在需要读取音频数据时使用；直接发送 QQ AI 语音请用 send_message 的 ai_voice）",
+        "生成 QQ AI 语音音频资源（仅在需要读取音频数据时使用；直接发送 QQ AI 语音请用 qq__send_message 的 ai_voice）",
         a.AIRecord,
         "media",
         deferred=True,

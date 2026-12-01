@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import time
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -303,11 +305,14 @@ def _compact_tool_result_text(raw: str, *, tool_name: str | None, spill_ref: str
     snippet = " ".join(preview_source[:COLD_PRUNE_PREVIEW_CHARS].split())
     if len(preview_source) > COLD_PRUNE_PREVIEW_CHARS:
         snippet += "…"
+    compact_message = (message or "历史轮次工具回执已冷缓存瘦身")
+    if len(compact_message) > 200:
+        compact_message = compact_message[:200] + "…"
     compact: JsonObject = {
         "status": status,
         "pruned": True,
         "tool": tool_name or "",
-        "message": message or "历史轮次工具回执已冷缓存瘦身",
+        "message": compact_message,
         "summary": snippet,
     }
     if error_type is not None:
@@ -319,14 +324,16 @@ def _compact_tool_result_text(raw: str, *, tool_name: str | None, spill_ref: str
 
 
 def _split_oversized_entry(entry: ContextEntry, item: JsonValue, budget: int) -> list[JsonValue]:
-    """将单条超出分片预算的条目按估算 token 安全切分为多个合法 JSON 片段，不丢失内容。"""
+    """将单条超出分片预算的条目按最终序列化 token 安全切分为多个合法 JSON 片段，不丢失内容。"""
     raw = json.dumps(item, ensure_ascii=False)
     pieces: list[JsonValue] = []
     remaining = raw
     part_idx = 0
     while remaining:
         part_idx += 1
-        low, high = 1, len(remaining)
+        # 收紧二分上界为 O(budget) 避免 MB 级单条退化为 O(N^2/B)，并按最终 JSON 串计量消除二次转义低估。
+        low = 1
+        high = min(len(remaining), max(64, budget * 4))
         while low < high:
             mid = (low + high + 1) // 2
             probe: JsonObject = {
@@ -335,7 +342,8 @@ def _split_oversized_entry(entry: ContextEntry, item: JsonValue, budget: int) ->
                 "part": part_idx,
                 "content": remaining[:mid],
             }
-            if estimate_tokens(probe) <= budget:
+            wire_tokens = estimate_text_tokens(json.dumps([probe], ensure_ascii=False))
+            if wire_tokens <= budget:
                 low = mid
             else:
                 high = mid - 1
@@ -353,7 +361,7 @@ def _split_oversized_entry(entry: ContextEntry, item: JsonValue, budget: int) ->
 def chunk_entries_for_summary(
     entries: list[ContextEntry], *, max_chunk_tokens: int
 ) -> list[str]:
-    """按完整 ContextEntry 边界分块；单条超限时安全拆分，确保每片严格低于预算。"""
+    """按完整 ContextEntry 边界分块；单条超限时安全拆分，确保每片最终序列化文本严格低于预算。"""
     budget = max(256, max_chunk_tokens)
     chunks: list[str] = []
     current_items: list[JsonValue] = []
@@ -363,21 +371,21 @@ def chunk_entries_for_summary(
         item = visible_data(entry.payload)
         if item is None:
             continue
-        item_tokens = estimate_tokens(item)
+        single_wire = estimate_text_tokens(json.dumps([item], ensure_ascii=False))
         units: list[JsonValue] = (
             _split_oversized_entry(entry, item, max(128, budget - 8))
-            if item_tokens > budget
+            if single_wire > budget
             else [item]
         )
         for unit in units:
-            unit_tokens = estimate_tokens(unit)
-            if current_items and current_tokens + unit_tokens > budget:
+            unit_wire = estimate_text_tokens(json.dumps(unit, ensure_ascii=False)) + 2
+            if current_items and current_tokens + unit_wire > budget:
                 chunks.append(json.dumps(current_items, ensure_ascii=False))
                 current_items = [unit]
-                current_tokens = 2 + unit_tokens
+                current_tokens = 2 + unit_wire
             else:
                 current_items.append(unit)
-                current_tokens += unit_tokens
+                current_tokens += unit_wire
 
     if current_items:
         chunks.append(json.dumps(current_items, ensure_ascii=False))
@@ -491,14 +499,14 @@ class ContextLedger:
         if kind == "knowledge":
             # 知识库固定紧随 system 置于不可变静态前缀区，跨 Epoch 压缩依然命中缓存。
             old_indices = [i for i, existing in enumerate(self.entries) if existing.kind == "knowledge"]
-            if old_indices:
-                first_idx = old_indices[0]
-                for idx in reversed(old_indices):
-                    del self.entries[idx]
-                self.entries.insert(first_idx, entry)
+            prefix_mutated = bool(old_indices) or len(self.entries) > 2
+            for idx in reversed(old_indices):
+                del self.entries[idx]
+            self.entries.insert(1 if self.entries else 0, entry)
+            if prefix_mutated:
                 self.last_usage = UsageDetails()
-            else:
-                self.entries.insert(1 if self.entries else 0, entry)
+                self.usage_anchor = None
+                self.last_request_at = 0.0
             self.version += 1
             return entry
 
@@ -536,14 +544,124 @@ class ContextLedger:
         self.version += 1
         return True
 
-    def reset_for_route_change(self, system: str) -> None:
-        """切换服务商、协议或模型时保留可见事实，重置为新 Epoch 而不带旧协议对象。"""
+    @staticmethod
+    def _convert_media_payload(
+        payload: JsonObject,
+        *,
+        target_protocol: str,
+        target_modalities: Sequence[str],
+    ) -> tuple[JsonObject | None, int]:
+        """跨协议切换路由时转换当前轮次未消费的原生媒体格式，避免故障转移丢失图片/音频。"""
+        parts = payload.get("content")
+        if not isinstance(parts, list):
+            return None, 0
+        text_type = "text" if target_protocol == "chat_completions" else "input_text"
+        converted: list[JsonValue] = []
+        media_bytes = 0
+        has_media = False
+        for part in parts:
+            if not isinstance(part, dict):
+                continue
+            pkind = part.get("type")
+            if pkind in ("text", "input_text") and isinstance(text := part.get("text"), str):
+                converted.append({"type": text_type, "text": text})
+            elif pkind in ("image_url", "input_image"):
+                url = part.get("image_url")
+                if isinstance(url, dict):
+                    url = url.get("url")
+                if not isinstance(url, str) or not url:
+                    continue
+                if "image" not in target_modalities:
+                    converted.append({"type": text_type, "text": "[当前备选模型不支持图片输入，已省略]"})
+                    continue
+                encoded = url.partition(",")[2]
+                media_bytes += len(encoded) * 3 // 4
+                has_media = True
+                if target_protocol == "chat_completions":
+                    converted.append({"type": "image_url", "image_url": {"url": url}})
+                else:
+                    converted.append({"type": "input_image", "image_url": url})
+            elif pkind == "input_audio" and isinstance(aud := part.get("input_audio"), dict):
+                if target_protocol != "chat_completions" or "audio" not in target_modalities:
+                    converted.append({"type": text_type, "text": "[当前备选模型不支持音频输入，已省略]"})
+                    continue
+                data_str = aud.get("data")
+                if isinstance(data_str, str):
+                    media_bytes += len(data_str) * 3 // 4
+                has_media = True
+                converted.append(dict(part))
+        if not converted:
+            return None, 0
+        if not has_media and all(
+            isinstance(p, dict) and p.get("type") == text_type for p in converted
+        ):
+            return {"role": "user", "content": converted}, 0
+        return {"role": "user", "content": converted}, media_bytes
+
+    def reset_for_route_change(
+        self,
+        system: str,
+        *,
+        target_protocol: str | None = None,
+        target_modalities: Sequence[str] | None = None,
+    ) -> None:
+        """切换服务商、协议或模型时保留可见事实；若处于进行中的当前轮次，则无损保留本轮唤醒与原生媒体。"""
         pinned_knowledge = [
             entry for entry in self.entries[1:] if entry.kind == "knowledge"
         ][-1:]
         pinned_ids = {entry.entry_id for entry in pinned_knowledge}
+        turn_open = not any(
+            entry.turn == self.turn and entry.kind == "boundary" for entry in self.entries
+        )
+
+        # 进行中的轮次降级切换时，保留本轮原始唤醒消息与尚未被目标模型消费的原生媒体。
+        preserved_live: list[ContextEntry] = []
+        preserved_ids: set[str] = set()
+        if turn_open:
+            for entry in self.entries[1:]:
+                if entry.entry_id in pinned_ids or entry.turn != self.turn:
+                    continue
+                if entry.kind == "wake" or (entry.kind == "media" and not entry.pruned):
+                    preserved_ids.add(entry.entry_id)
+                    if (
+                        entry.kind == "media"
+                        and target_protocol is not None
+                        and target_modalities is not None
+                    ):
+                        converted_payload, converted_bytes = self._convert_media_payload(
+                            entry.payload,
+                            target_protocol=target_protocol,
+                            target_modalities=target_modalities,
+                        )
+                        if converted_payload is not None:
+                            preserved_live.append(
+                                ContextEntry(
+                                    entry_id=entry.entry_id,
+                                    kind="media",
+                                    turn=self.turn,
+                                    epoch=self.epoch + 1,
+                                    at=entry.at,
+                                    payload=converted_payload,
+                                    media_bytes=converted_bytes,
+                                )
+                            )
+                    else:
+                        preserved_live.append(
+                            ContextEntry(
+                                entry_id=entry.entry_id,
+                                kind=entry.kind,
+                                turn=self.turn,
+                                epoch=self.epoch + 1,
+                                at=entry.at,
+                                payload=copy.deepcopy(entry.payload),
+                                media_bytes=entry.media_bytes,
+                            )
+                        )
+
         other_payloads: list[JsonValue] = [
-            entry.payload for entry in self.entries[1:] if entry.entry_id not in pinned_ids
+            entry.payload
+            for entry in self.entries[1:]
+            if entry.entry_id not in pinned_ids and entry.entry_id not in preserved_ids
         ]
         self.epoch += 1
         self.groups.clear()
@@ -579,6 +697,7 @@ class ContextLedger:
                     payload=history_payload,
                 )
             )
+        new_entries.extend(preserved_live)
         self.entries = new_entries
         self.version += 1
 
@@ -641,7 +760,7 @@ class ContextLedger:
         self.last_usage = details
         self.last_request_at = time.monotonic()
         self.tools_est_tokens = max(0, tools_est)
-        if details.input_tokens is not None:
+        if details.input_tokens is not None and details.input_tokens > 0:
             self.prompt_tokens_total += details.input_tokens
             if details.cached_tokens is not None:
                 self.cached_tokens_total += details.cached_tokens
@@ -665,7 +784,6 @@ class ContextLedger:
         allow_current_turn_old_groups: bool = False,
     ) -> tuple[bool, int, int]:
         """Tier 1 零模型开销瘦身：仅在冷缓存或即将切换 Epoch 时执行，不破坏热缓存。"""
-        before_conv_est = self.conversation_est_tokens()
         before = self.total_tokens()
         cutoff_turn = self.turn if protect_turn is None else protect_turn
         protected_groups: set[str] = set()
@@ -682,11 +800,16 @@ class ContextLedger:
         text_type = "text" if protocol == "chat_completions" else "input_text"
         new_entries: list[ContextEntry] = []
 
-        # 1. 去重旧知识库条目，仅保留最新版本。
+        # 1. 去重旧知识库条目，仅保留最新版本；识别仍保留非推理输出的工具组以防破坏协议配对。
         latest_knowledge_id = next(
             (e.entry_id for e in reversed(self.entries) if e.kind == "knowledge"),
             None,
         )
+        groups_requiring_reasoning = {
+            e.group_id
+            for e in self.entries
+            if e.group_id is not None and e.kind == "output" and e.payload.get("type") != "reasoning"
+        }
 
         for entry in self.entries:
             if entry.kind == "knowledge" and entry.entry_id != latest_knowledge_id:
@@ -778,19 +901,24 @@ class ContextLedger:
                 new_entries.append(entry)
                 continue
 
-            # 4. 清理已完成历史轮次的冗余推理负载。
+            # 4. 清理已完成历史轮次的冗余推理负载，同时严格保护工具调用的推理配对与签名。
             if entry.kind == "output" and not in_protected_turn:
                 if entry.payload.get("type") == "reasoning":
-                    changed = True
-                    continue
-                stripped = False
-                for rkey in ("reasoning_content", "reasoning_details"):
-                    if rkey in entry.payload:
-                        del entry.payload[rkey]
+                    if entry.group_id is None or entry.group_id not in groups_requiring_reasoning:
+                        changed = True
+                        continue
+                else:
+                    stripped = False
+                    if "reasoning_content" in entry.payload:
+                        del entry.payload["reasoning_content"]
                         stripped = True
-                if stripped:
-                    entry.recompute_tokens()
-                    changed = True
+                    # Chat Completions 下带 tool_calls 的历史消息需保留 reasoning_details（可能含 thought_signature）。
+                    if "reasoning_details" in entry.payload and not entry.payload.get("tool_calls"):
+                        del entry.payload["reasoning_details"]
+                        stripped = True
+                    if stripped:
+                        entry.recompute_tokens()
+                        changed = True
 
             new_entries.append(entry)
 
@@ -798,22 +926,17 @@ class ContextLedger:
             return False, before, before
 
         self.entries = new_entries
-        live_groups = {e.group_id for e in self.entries if e.group_id is not None}
+        live_groups = {
+            e.group_id
+            for e in self.entries
+            if e.group_id is not None and e.kind in ("output", "tool_result")
+        }
         self.groups = {gid: grp for gid, grp in self.groups.items() if gid in live_groups}
         self.prunes += 1
         self.version += 1
         self.last_usage = UsageDetails()
-        after_conv_est = self.conversation_est_tokens()
-        if self.usage_anchor is not None and before_conv_est > 0:
-            actual, anchor_est = self.usage_anchor
-            tools_share = min(actual, round(self.tools_est_tokens * self.scale_factor()))
-            conv_before = max(0, actual - tools_share)
-            conv_after = round(conv_before * (after_conv_est / before_conv_est))
-            extra_est = max(0, anchor_est - before_conv_est - self.tools_est_tokens)
-            self.usage_anchor = (
-                max(1, tools_share + conv_after),
-                after_conv_est + self.tools_est_tokens + extra_est,
-            )
+        # 冷瘦身后直接清空旧 usage_anchor（保留已校准的 calibration_ratio），避免将旧 actual 错配到含增量的新估算。
+        self.usage_anchor = None
         after = self.total_tokens()
         return True, before, after
 
@@ -852,12 +975,8 @@ class ContextLedger:
         tail_ids = {entry.entry_id for entry in tail}
         compactable = [entry for entry in body if entry.entry_id not in tail_ids]
 
-        # 若待摘要部分仅剩一份已由闲时压缩生成的摘要，无需重复压缩。
-        if (
-            len(compactable) == 1
-            and compactable[0].kind == "summary"
-            and compactable[0].origin == "idle"
-        ):
+        # 若待摘要部分仅剩一份已生成的摘要（无论轮内还是闲时），无需重复摘要造成信息衰减。
+        if len(compactable) == 1 and compactable[0].kind == "summary":
             return pinned_prefix, [], tail
 
         return pinned_prefix, compactable, tail

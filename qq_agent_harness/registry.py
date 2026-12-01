@@ -141,7 +141,10 @@ def has_at_all(value: JsonValue) -> bool:
     if isinstance(value, dict):
         if value.get("type") == "at" or value.get("kind") == "at":
             data = value.get("data", value)
-            if isinstance(data, dict) and str(data.get("qq", data.get("user_id", ""))) == "all":
+            if (
+                isinstance(data, dict)
+                and str(data.get("qq", data.get("user_id", ""))).strip().casefold() == "all"
+            ):
                 return True
         return any(has_at_all(item) for item in value.values())
     return isinstance(value, list) and any(has_at_all(item) for item in value)
@@ -178,7 +181,13 @@ class ToolRegistry:
     def policy(self, scope: ConversationScope) -> Policy:
         return self.settings().conversation(scope).policy
 
-    def permitted(self, scope: ConversationScope, tool: ToolDefinition) -> tuple[bool, str]:
+    def permitted(
+        self,
+        scope: ConversationScope,
+        tool: ToolDefinition,
+        *,
+        tool_filter: Callable[[ToolDefinition], bool] | None = None,
+    ) -> tuple[bool, str]:
         conversation = self.settings().conversation(scope)
         if not conversation.enabled:
             return False, "当前会话未启用"
@@ -196,7 +205,11 @@ class ToolRegistry:
         allowed = policy.tools.get(tool.name, policy.categories.get(tool.category, False))
         for dependency in tool.requires:
             prerequisite = self.tools.get(dependency)
-            if prerequisite is None or not self.permitted(scope, prerequisite)[0]:
+            if prerequisite is None:
+                return False, f"还需开放 {dependency}"
+            if tool_filter is not None and not tool_filter(prerequisite):
+                return False, f"当前执行上下文不允许前置依赖工具 {dependency}"
+            if not self.permitted(scope, prerequisite, tool_filter=tool_filter)[0]:
                 return False, f"还需开放 {dependency}"
         return allowed, "" if allowed else "当前会话未开放此能力"
 
@@ -213,7 +226,7 @@ class ToolRegistry:
             tool = self.tools[name]
             if tool_filter is not None and not tool_filter(tool):
                 continue
-            if not self.permitted(context.scope, tool)[0]:
+            if not self.permitted(context.scope, tool, tool_filter=tool_filter)[0]:
                 continue
             if tool.deferred:
                 has_deferred = True
@@ -224,7 +237,11 @@ class ToolRegistry:
                 result.append(copy.deepcopy(_SEARCH_TOOL_DEFINITION))
             if _CALL_TOOL_NAME not in self.tools:
                 result.append(copy.deepcopy(_CALL_TOOL_DEFINITION))
-        if context.spill_store is not None and _READ_SPILL_TOOL_NAME not in self.tools:
+        if (
+            context.spill_store is not None
+            and self.settings().conversation(context.scope).enabled
+            and _READ_SPILL_TOOL_NAME not in self.tools
+        ):
             result.append(copy.deepcopy(_READ_SPILL_TOOL_DEFINITION))
         return result
 
@@ -238,8 +255,13 @@ class ToolRegistry:
         if name in (_SEARCH_TOOL_NAME, _READ_SPILL_TOOL_NAME) and name not in self.tools:
             return True
         if name == _CALL_TOOL_NAME and name not in self.tools:
+            if not set(arguments).issubset({"name", "arguments"}):
+                return False
             target_name = arguments.get("name")
             if not isinstance(target_name, str) or not target_name.strip():
+                return False
+            raw_args = arguments.get("arguments")
+            if raw_args is not None and not isinstance(raw_args, dict):
                 return False
             tool = self.tools.get(target_name.strip())
             if tool is None or not tool.concurrency_safe:
@@ -268,7 +290,7 @@ class ToolRegistry:
             target = self.tools.get(target_name.strip())
             return target is not None and not tool_filter(target)
         tool = self.tools.get(name)
-        return tool is None or not tool_filter(tool)
+        return tool is not None and not tool_filter(tool)
 
     def _search_tools(
         self,
@@ -304,7 +326,7 @@ class ToolRegistry:
             self.tools[name]
             for name in sorted(self.tools)
             if (tool_filter is None or tool_filter(self.tools[name]))
-            and self.permitted(context.scope, self.tools[name])[0]
+            and self.permitted(context.scope, self.tools[name], tool_filter=tool_filter)[0]
         ]
         deferred_tools = [tool for tool in permitted_tools if tool.deferred]
         if not query and not category:
@@ -424,10 +446,11 @@ class ToolRegistry:
         target_args: JsonObject = dict(raw_args) if isinstance(raw_args, dict) else {}
         return await self.execute(context, target_name, target_args, tool_filter=tool_filter)
 
-    @staticmethod
-    def _read_spill(context: ToolContext, arguments: JsonObject) -> ToolResult:
+    def _read_spill(self, context: ToolContext, arguments: JsonObject) -> ToolResult:
         if context.cancelled():
             return ToolResult(status="cancelled", message="本轮已停止")
+        if not self.settings().conversation(context.scope).enabled:
+            return ToolResult.failure("当前会话未启用", "PermissionDenied")
         if context.spill_store is None:
             return ToolResult.failure("当前会话未启用工具输出溢写缓冲", "ToolUnavailable")
         unknown_keys = set(arguments) - {"spill_id", "offset", "limit"}
@@ -570,7 +593,7 @@ class ToolRegistry:
                 "当前执行上下文不允许调用该工具（对外发送或群管请交回主会话执行）",
                 "PermissionDenied",
             )
-        permitted, reason = self.permitted(context.scope, tool)
+        permitted, reason = self.permitted(context.scope, tool, tool_filter=tool_filter)
         if not permitted:
             return ToolResult.failure(reason, "PermissionDenied")
         if context.cancelled():
@@ -640,7 +663,11 @@ class ToolRegistry:
             if denied:
                 return denied
             child = self.tools.get(child_name)
-            if child is None or not self.permitted(context.scope, child)[0]:
+            if child is None:
+                return ToolResult.failure("子查询所需工具未开放", "PermissionDenied")
+            if tool_filter is not None and not tool_filter(child):
+                return ToolResult.failure("当前执行上下文不允许子查询所需工具", "PermissionDenied")
+            if not self.permitted(context.scope, child, tool_filter=tool_filter)[0]:
                 return ToolResult.failure("子查询所需工具未开放", "PermissionDenied")
             child_args = copy.deepcopy(child_arguments)
             try:

@@ -115,7 +115,7 @@ export function hasSessionModel(config: ObjectValue, conversation: ObjectValue):
     typeof model.provider === "string" &&
     Object.hasOwn(object(config.providers), model.provider) &&
     typeof model.name === "string" &&
-    model.name !== ""
+    model.name.trim() !== ""
   );
 }
 

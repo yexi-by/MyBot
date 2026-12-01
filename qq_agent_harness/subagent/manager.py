@@ -667,11 +667,25 @@ class SubagentManager:
         store = self.get_store()
         if not store.settings.conversation(record.scope).enabled:
             raise ValueError("所属会话当前未启用，无法续跑子代理")
-        endpoint = store.settings.subagent_endpoint(
+        endpoints = store.settings.subagent_endpoints(
             record.scope, reasoning_effort=record.reasoning_effort
         )
-        if endpoint is None:
+        if not endpoints:
             raise ValueError("所属会话未配置有效模型，无法续跑子代理")
+        # 若子代理当前已位于健康备选路由且主模型仍在冷却，优先沿用当前路由，避免 B->A->B 双重重置。
+        current_ep = record.model.settings if record.model is not None else None
+        if (
+            current_ep is not None
+            and not self.provider_coordinator.is_available(endpoints[0])
+            and self.provider_coordinator.is_available(current_ep)
+            and any(ep.route_key() == current_ep.route_key() for ep in endpoints)
+        ):
+            endpoint = next(ep for ep in endpoints if ep.route_key() == current_ep.route_key())
+        else:
+            endpoint = next(
+                (ep for ep in endpoints if self.provider_coordinator.is_available(ep)),
+                endpoints[0],
+            )
 
         if record.model is None:
             if record.state != "skipped":
@@ -968,14 +982,19 @@ class SubagentManager:
     def _child_context(self, record: SubagentRecord) -> ToolContext:
         assert record.fallback_napcat is not None
         live_napcat = _LiveNapCat(self.get_napcat, record.scope.bot_id, record.fallback_napcat)
+        tool_filter = _build_profile_filter(record.profile, record.tool_categories)
+        read_tool = self.registry.tools.get("workspace__read_file")
+        write_tool = self.registry.tools.get("workspace__write_file")
+        allow_read = read_tool is None or tool_filter(read_tool)
+        allow_write = write_tool is None or tool_filter(write_tool)
         return ToolContext(
             scope=record.scope,
             turn_id=record.id,
             napcat=live_napcat,
             cancelled=lambda: record.cancel_requested or self.closed,
             spill_store=record.spill_store,
-            read_workspace=record.read_workspace,
-            write_workspace=record.write_workspace,
+            read_workspace=record.read_workspace if allow_read else None,
+            write_workspace=record.write_workspace if allow_write else None,
             is_subagent=True,
             subagent_id=record.id,
         )

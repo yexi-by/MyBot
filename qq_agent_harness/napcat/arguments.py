@@ -383,7 +383,9 @@ class PokePart(Model):
 
 class AIVoicePart(Model):
     type: Literal["ai_voice"]
-    character: Id = Field(description="get_ai_characters 返回的 QQ AI 声线角色 ID")
+    character: Id = Field(
+        description="QQ AI 声线角色 ID（可先通过 qq__search_tools / qq__call_tool 调用 qq__get_ai_characters 获取）"
+    )
     text: str = Field(min_length=1, description="要用 QQ AI 声线读出的文字")
 
 

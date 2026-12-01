@@ -36,6 +36,8 @@ import {
   dayKey,
   formatBytes,
   formatClock,
+  formatCooldown,
+  formatDateTimeShort,
   formatDay,
   formatDuration,
   formatNumber,
@@ -44,6 +46,7 @@ import {
 } from "../lib/format";
 import {
   activityKind,
+  circuitReason,
   mcpState,
   resultStatus,
   subagentProfileLabel,
@@ -235,12 +238,27 @@ function ContextMeter({ context, showSource = false }: { context: TurnContext; s
   const max = context.max_tokens ?? 0;
   const used = context.input_tokens ?? 0;
   if (max <= 0) return null;
-  const hitRatio =
-    context.prompt_tokens_total && context.prompt_tokens_total > 0 && context.cached_tokens_total
-      ? Math.round((context.cached_tokens_total / context.prompt_tokens_total) * 100)
-      : context.input_tokens && context.input_tokens > 0 && context.cached_tokens
-        ? Math.round((context.cached_tokens / context.input_tokens) * 100)
-        : 0;
+  const hasCumulativeHit =
+    typeof context.prompt_tokens_total === "number" && context.prompt_tokens_total > 0;
+  const hitRatio = hasCumulativeHit
+    ? Math.min(
+        100,
+        Math.max(
+          0,
+          Math.round(
+            (typeof context.cache_hit_rate === "number"
+              ? context.cache_hit_rate
+              : (context.cached_tokens_total ?? 0) / context.prompt_tokens_total!) * 100,
+          ),
+        ),
+      )
+    : context.input_tokens && context.input_tokens > 0 && typeof context.cached_tokens === "number"
+      ? Math.min(100, Math.max(0, Math.round((context.cached_tokens / context.input_tokens) * 100)))
+      : null;
+  const warn =
+    typeof context.trigger_tokens === "number" && context.trigger_tokens > 0
+      ? used >= context.trigger_tokens
+      : used / max >= 0.8;
   return (
     <div className="turn-context">
       <Meter
@@ -248,14 +266,14 @@ function ContextMeter({ context, showSource = false }: { context: TurnContext; s
         value={used}
         max={max}
         marker={context.trigger_tokens}
-        tone={used / max >= 0.8 ? "warning" : "accent"}
+        tone={warn ? "warning" : "accent"}
       />
       <span className="tiny muted num">
         上下文 {formatNumber(used)} / {formatNumber(max)} token
         {context.conversation_tokens !== undefined && context.tools_tokens !== undefined
           ? `（对话 ${formatNumber(context.conversation_tokens)} + 工具 ${formatNumber(context.tools_tokens)}）`
           : ""}
-        {hitRatio > 0 ? ` · 缓存 ${hitRatio}%` : ""}
+        {hitRatio !== null ? ` · 缓存 ${hitRatio}%` : ""}
         {context.epoch && context.epoch > 1 ? ` · Epoch ${context.epoch}` : ""}
         {showSource && context.usage_source
           ? " · " + (usageSources[context.usage_source] ?? context.usage_source)
@@ -795,7 +813,7 @@ function QuickSessionList({ sessions, turns }: { sessions: RetainedSession[]; tu
           const scope = parseScopeKey(session.scope_key);
           const title = scopeLabel(session.scope_key, groups);
           const to = sessionRoute(session.scope_key);
-          const state = turnState(session.state);
+          const state = turnState(session.state, "idle" in session ? session.idle : undefined);
           const busy =
             busySet.has(session.scope_key) ||
             ("active_subagents" in session && (session.active_subagents ?? 0) > 0);
@@ -839,73 +857,116 @@ function QuickSessionList({ sessions, turns }: { sessions: RetainedSession[]; tu
 
 function ProviderHealthCard({ health }: { health?: ProvidersHealth }) {
   const models = health?.models ?? [];
-  const endpoints = Object.entries(health?.endpoints ?? {});
-  if (!models.length && !endpoints.length) return null;
+  const activeEndpoints = Object.entries(health?.endpoints ?? {}).filter(
+    ([, ep]) => ep.active > 0 || ep.queued > 0 || ep.cooldown_remaining > 0,
+  );
+  if (!models.length && !activeEndpoints.length) return null;
   const openCount = models.filter((item) => item.state === "open").length;
+  const degradedCount = models.filter(
+    (item) => item.state === "half_open" || (item.state === "closed" && item.cooldown_remaining > 0),
+  ).length;
   return (
     <section className="card">
       <header className="card-header">
         <div className="grow">
           <h2>模型熔断与并发健康</h2>
           <p className="card-subtitle">
-            按（端点, 模型）独立追踪日配额耗尽、限流冷却与熔断探针；配额耗尽时自动快速切换回落链。
+            按路由独立追踪日配额耗尽、限流冷却与熔断探针；配额耗尽时自动快速切换回落链。
           </p>
         </div>
         {openCount > 0 ? (
           <Badge tone="danger">{openCount} 个模型熔断中</Badge>
+        ) : degradedCount > 0 ? (
+          <Badge tone="warning">{degradedCount} 个模型冷却/探测中</Badge>
         ) : (
           <Badge tone="success">全部健康</Badge>
         )}
       </header>
       <ul className="turns">
-        {models.map((item) => {
-          const badgeTone: Tone =
-            item.state === "open"
-              ? "danger"
-              : item.state === "half_open" || item.cooldown_remaining > 0
-                ? "warning"
-                : "success";
-          const badgeText =
-            item.state === "open"
-              ? "已熔断"
-              : item.state === "half_open"
-                ? "半开探测"
-                : item.cooldown_remaining > 0
-                  ? "短冷却"
-                  : "正常";
-          const ep = health?.endpoints[item.endpoint];
-          return (
-            <li className="turn" key={item.endpoint + "::" + item.model}>
-              <QQAvatar kind="icon" icon={Gauge} name={item.model || item.endpoint} size="md" tone={badgeTone} />
-              <div className="turn-main">
-                <div className="turn-title">
-                  <span className="mono">
-                    {item.provider ? item.provider + " / " : ""}
-                    {item.model || "*"}
+        {models.length > 0
+          ? models.map((item) => {
+              const badgeTone: Tone =
+                item.state === "open"
+                  ? "danger"
+                  : item.state === "half_open" || item.cooldown_remaining > 0
+                    ? "warning"
+                    : "success";
+              const badgeText =
+                item.state === "open"
+                  ? "已熔断"
+                  : item.state === "half_open"
+                    ? "半开探测"
+                    : item.cooldown_remaining > 0
+                      ? "短冷却"
+                      : "正常";
+              const ep = health?.endpoints[item.endpoint];
+              const reasonLabel = circuitReason(item.reason);
+              const cooldownLabel = item.state === "open" ? "距下次探测" : "短冷却剩余";
+              return (
+                <li
+                  className="health-row"
+                  key={[item.provider, item.endpoint, item.protocol ?? "", item.model].join("::")}
+                >
+                  <QQAvatar
+                    kind="icon"
+                    icon={Gauge}
+                    name={item.model || item.endpoint}
+                    size="md"
+                    tone={badgeTone}
+                  />
+                  <div className="turn-main">
+                    <div className="turn-title">
+                      <span className="mono">
+                        {item.provider ? item.provider + " / " : ""}
+                        {item.model || "*"}
+                      </span>
+                      <Badge tone={badgeTone}>{badgeText}</Badge>
+                      {reasonLabel && <span className="tiny muted">{reasonLabel}</span>}
+                    </div>
+                    <div className="turn-meta muted">
+                      <span className="mono">{item.endpoint}</span>
+                      {item.cooldown_remaining > 0
+                        ? ` · ${cooldownLabel} ${formatCooldown(item.cooldown_remaining)}`
+                        : ""}
+                      {item.reset_at && item.reset_at > Date.now() / 1000
+                        ? ` · 预计恢复 ${formatDateTimeShort(item.reset_at)}`
+                        : ""}
+                      {ep
+                        ? ` · 并发 ${ep.active}/${ep.limit > 0 ? ep.limit : "∞"}${ep.queued > 0 ? `（排队 ${ep.queued}）` : ""}`
+                        : ""}
+                    </div>
+                  </div>
+                  <span className="tiny muted num health-tail">
+                    {item.consecutive_failures > 0 ? `连续失败 ${item.consecutive_failures} 次` : ""}
                   </span>
-                  <Badge tone={badgeTone}>{badgeText}</Badge>
-                  {item.reason && <span className="tiny muted">{item.reason}</span>}
+                </li>
+              );
+            })
+          : activeEndpoints.map(([endpoint, ep]) => (
+              <li className="health-row" key={endpoint}>
+                <QQAvatar
+                  kind="icon"
+                  icon={Gauge}
+                  name={endpoint}
+                  size="md"
+                  tone={ep.cooldown_remaining > 0 ? "warning" : "accent"}
+                />
+                <div className="turn-main">
+                  <div className="turn-title">
+                    <span className="mono">{endpoint}</span>
+                    {ep.cooldown_remaining > 0 && <Badge tone="warning">冷却中</Badge>}
+                  </div>
+                  <div className="turn-meta muted">
+                    并发 {ep.active}/{ep.limit > 0 ? ep.limit : "∞"}
+                    {ep.queued > 0 ? `（排队 ${ep.queued}）` : ""}
+                    {ep.cooldown_remaining > 0
+                      ? ` · 剩余 ${formatCooldown(ep.cooldown_remaining)}`
+                      : ""}
+                  </div>
                 </div>
-                <div className="turn-meta muted">
-                  <span className="mono">{item.endpoint}</span>
-                  {item.cooldown_remaining > 0
-                    ? ` · 距下次探测 ${formatDuration(item.cooldown_remaining)}`
-                    : ""}
-                  {item.reset_at && item.reset_at > Date.now() / 1000
-                    ? ` · 预计恢复 ${formatClock(item.reset_at)}`
-                    : ""}
-                  {ep
-                    ? ` · 并发 ${ep.active}/${ep.limit > 0 ? ep.limit : "∞"}${ep.queued > 0 ? `（排队 ${ep.queued}）` : ""}`
-                    : ""}
-                </div>
-              </div>
-              <span />
-              <span className="tiny muted num">
-                {item.consecutive_failures > 0 ? `连续失败 ${item.consecutive_failures} 次` : ""}
-              </span>
-            </li>
-          );
-        })}
+                <span className="tiny muted num health-tail" />
+              </li>
+            ))}
       </ul>
     </section>
   );
