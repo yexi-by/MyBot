@@ -180,7 +180,7 @@ class ReadMedia(Model):
     user_id: str | None = Field(
         default=None, pattern=r"^[1-9][0-9]*$", description="读取此 QQ 号的公开头像"
     )
-    group_avatar: bool = Field(default=False, description="读取当前获准目标群的头像")
+    group_avatar: bool = Field(default=False, description="读取当前目标群的头像")
     media_url: str | None = Field(
         default=None,
         min_length=1,
@@ -357,7 +357,7 @@ class TextPart(Model):
     type: Literal["text"]
     text: str = Field(
         min_length=1,
-        description="纯文本内容（QQ 不支持渲染 Markdown 语法或 CQ 码）",
+        description="纯文本内容（不支持 Markdown 或 CQ 码）",
     )
 
 
@@ -447,5 +447,5 @@ SendPart = Annotated[
 class SendMessage(Model):
     parts: list[SendPart] = Field(
         min_length=1,
-        description="有序正文、引用、艾特、媒体、文件或合并转发。文件和转发可能分别产生回执",
+        description="按顺序排列的消息片段（文本、引用、@、表情、媒体、文件或合并转发）",
     )

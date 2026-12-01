@@ -390,7 +390,7 @@ async def scoped_message(
     kind = data.get("message_type")
     if scope.kind == "group":
         if kind != "group" or str(data.get("group_id", "")) != scope.peer_id:
-            raise ValueError("消息不属于当前获准操作的群")
+            raise ValueError("消息不属于当前目标群")
     else:
         if kind != "private":
             raise ValueError("消息不属于当前私聊")

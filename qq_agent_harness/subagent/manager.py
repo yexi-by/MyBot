@@ -242,7 +242,7 @@ class SubagentManager:
                             "可用技能目录": [
                                 {"名称": name, "说明": desc} for name, desc in skills
                             ],
-                            "说明": "遇到相关领域需求时，先调用 skill__load 读取完整规范再执行。",
+                            "说明": "处理对应任务前先调用 skill__load 读取规范。",
                         },
                         ensure_ascii=False,
                     ),
@@ -256,7 +256,7 @@ class SubagentManager:
                         "按需MCP工具目录": [
                             {"服务": server, "工具数": count} for server, count in deferred_mcp
                         ],
-                        "说明": "上述 MCP 服务工具处于按需懒加载状态，调用 qq__search_tools（传入关键词或 category='mcp.<服务名>'）即可按需加载。",
+                        "说明": "调用 qq__search_tools（传关键词或 category='mcp.<服务名>'）加载对应工具。",
                     },
                     ensure_ascii=False,
                 ),
@@ -650,9 +650,9 @@ class SubagentManager:
                 "state": record.state,
                 "queued_messages": len(record.inbox),
                 "notice": (
-                    "纠偏指令已加入队列，将在子代理当前工具调用完成后立即注入并暂停未开始调用。"
+                    "指令已入队，当前工具调用结束后立即注入。"
                     if record.executing
-                    else "指令已附加到等待队列，该子代理启动后会立即读取执行。"
+                    else "指令已入队，子代理启动后读取执行。"
                 ),
             }
 
@@ -768,9 +768,9 @@ class SubagentManager:
         )
         self._schedule()
         state_notice = (
-            "子代理已在原上下文中继续运行"
+            "已在原上下文中继续运行"
             if record.state == "running"
-            else "当前并发已满，子代理已加入续跑调度队列，有空闲槽位将自动恢复运行"
+            else "并发已满，已排队等待恢复运行"
         )
         return {
             "subagent_id": record.id,
@@ -781,9 +781,9 @@ class SubagentManager:
             "timeout_seconds": record.timeout_seconds,
             "revived_dependents": revived,
             "notice": (
-                f"{state_notice}，并自动恢复 {revived} 个下游等待节点，完成后会自动唤醒主会话。"
+                f"{state_notice}，已恢复 {revived} 个下游节点，完成后自动唤醒。"
                 if revived > 0
-                else f"{state_notice}，完成后会自动唤醒主会话。"
+                else f"{state_notice}，完成后自动唤醒。"
             ),
         }
 

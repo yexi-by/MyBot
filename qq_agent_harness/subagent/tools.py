@@ -37,14 +37,13 @@ def build_tools(manager: SubagentManager) -> list[ToolDefinition]:
                 "timeout_seconds": record.timeout_seconds,
                 "depends_on": [d for d in record.depends_on_ids],
                 "notice": (
-                    "子代理已登记并等待前置依赖完成后自动启动；"
+                    "等待前置依赖完成后启动；"
                     if record.state == "waiting"
-                    else "当前并发名额已满，子代理已进入公平排队队列，空出槽位后将自动启动；"
+                    else "并发已满，排队等待启动；"
                     if record.state == "queued"
-                    else "子代理已在后台异步启动；"
+                    else "后台运行中；"
                 )
-                + "如果当前还有其他事情（如先回复群友或继续派发子任务）可继续执行，没有其他事情可直接结束本轮挂起等待。"
-                "挂起期间群友 @ 你仍会正常响应，子代理完成后系统会自动唤醒你并带回结果。",
+                + "无其他事项可直接结束本轮，完成后自动唤醒。",
             }
         )
 
@@ -64,11 +63,7 @@ def build_tools(manager: SubagentManager) -> list[ToolDefinition]:
         return ToolResult.success(
             {
                 **wf.summary(manager.records),
-                "notice": (
-                    f"多子代理工作流「{wf.title}」（{wf.id}）已启动，共编排 {len(wf.node_keys)} 个节点。"
-                    "编排器会自动按依赖图并行推进并在节点间交接工件与共享黑板；"
-                    "你可先简短告知群友已受理，随后结束本轮挂起等待，系统将在全部收敛后单次聚合唤醒你。"
-                ),
+                "notice": f"工作流「{wf.title}」（{wf.id}，{len(wf.node_keys)} 个节点）已启动；无其他事项可直接结束本轮等待唤醒。",
             }
         )
 
@@ -171,9 +166,8 @@ def build_tools(manager: SubagentManager) -> list[ToolDefinition]:
         ToolDefinition(
             "subagent__spawn",
             (
-                "异步启动一个独立上下文的后台子智能体（支持专职角色 profile、前置依赖 depends_on、"
-                "独立思考等级与公平排队调度），立即返回 subagent_id 而不阻塞当前对话。"
-                "启动后可继续处理其他事项，无其他事项时直接结束本轮挂起，完成后系统会自动唤醒你。"
+                "在后台启动独立上下文的子代理（可指定角色 profile、前置依赖 depends_on 与思考等级），"
+                "立即返回 subagent_id，完成后自动唤醒当前会话。"
             ),
             "subagent",
             model_binding(SpawnSubagentInput, spawn_tool),
@@ -182,9 +176,8 @@ def build_tools(manager: SubagentManager) -> list[ToolDefinition]:
         ToolDefinition(
             "subagent__orchestrate",
             (
-                "一次性编排多子代理有向无环图（DAG）工作流：支持并行扇出、多阶段依赖汇合、"
-                "专职角色分工（researcher/engineer/writer/reviewer）、共享黑板与工件自动交接，"
-                "并在整个工作流收敛后单次聚合唤醒主会话，适合复杂长流程或多路并行调研。"
+                "编排多子代理工作流：按节点依赖并行或串行运行多个专职子代理（researcher/engineer/writer/reviewer），"
+                "通过共享黑板传递文件与结论，全部结束后统一唤醒主会话。"
             ),
             "subagent",
             model_binding(OrchestrateWorkflowInput, orchestrate_tool),
@@ -192,7 +185,7 @@ def build_tools(manager: SubagentManager) -> list[ToolDefinition]:
         ),
         ToolDefinition(
             "subagent__list",
-            "查看当前会话下活跃及近期结束的后台子代理、多子代理工作流进度、已登记工件与共享黑板摘要。",
+            "查看当前会话活跃及近期结束的子代理、工作流进度、已登记工件与共享黑板摘要。",
             "subagent",
             model_binding(ListSubagentsInput, list_tool),
             concurrency_safe=True,
@@ -200,7 +193,7 @@ def build_tools(manager: SubagentManager) -> list[ToolDefinition]:
         ),
         ToolDefinition(
             "subagent__inspect",
-            "只读查看指定子代理的会话轨迹、实时运行命令输出尾部、阶段检查点与分段报告，或查看指定工作流的完整节点图与共享黑板内容。",
+            "查看指定子代理的会话记录、实时命令输出尾部、检查点与报告，或查看工作流的节点状态与黑板内容。",
             "subagent",
             model_binding(InspectSubagentInput, inspect_tool),
             concurrency_safe=True,
@@ -208,14 +201,14 @@ def build_tools(manager: SubagentManager) -> list[ToolDefinition]:
         ),
         ToolDefinition(
             "subagent__send",
-            "向子代理或工作流发送指示：运行中实时注入纠偏指令；对已结束/超时子代理调用将在原上下文续跑并自动恢复被跳过的下游工作流节点。",
+            "向子代理或工作流发送指示：运行中实时注入纠偏说明；已结束或超时时在原上下文续跑，并自动恢复被跳过的下游节点。",
             "subagent",
             model_binding(SendSubagentInput, send_tool),
             title="纠偏或续跑子代理",
         ),
         ToolDefinition(
             "subagent__cancel",
-            "立即停止当前会话下指定运行/排队中的子代理，或整体停止一个多子代理工作流及其关联工作区命令。",
+            "停止指定的运行/排队中子代理，或整体停止一个工作流及其工作区命令。",
             "subagent",
             model_binding(CancelSubagentInput, cancel_tool),
             title="停止子代理或工作流",

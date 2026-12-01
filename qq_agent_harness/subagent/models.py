@@ -99,61 +99,60 @@ class SpawnSubagentInput(Model):
     task: str = Field(
         min_length=1,
         max_length=8000,
-        description="委派给子智能体的明确任务目标、输入材料路径/ID 与期望产出的报告要点",
+        description="委派给子代理的任务目标、输入路径/ID 与产出要求",
     )
     title: str = Field(
         default="",
         max_length=80,
-        description="可选：简短任务标题（便于主会话和控制台区分多个子代理）；留空自动从 task 截取",
+        description="简短任务标题；留空从 task 自动截取",
     )
     context_hint: str = Field(
         default="",
         max_length=4000,
-        description="可选：补充给子智能体的简短会话背景说明",
+        description="补充会话背景说明（可选）",
     )
     profile: SubagentProfile = Field(
         default="general",
         description=(
-            "可选：子代理专职角色，控制提示引导与工具面精简程度："
-            "general（默认全能）/ researcher（检索调研）/ engineer（工作区脚本与媒体处理）"
-            "/ writer（长文与排版成品）/ reviewer（只读核验）"
+            "子代理角色：general（默认全能）/ researcher（检索调研）/ engineer（工作区脚本与媒体处理）"
+            "/ writer（长文与排版）/ reviewer（只读核验）"
         ),
     )
     tool_categories: list[str] = Field(
         default_factory=list,
         max_length=12,
-        description="可选：在所选 profile 基础上额外开放的工具分类（如 mcp.firecrawl、workspace）",
+        description="在 profile 基础上额外开放的工具分类（如 mcp.firecrawl、workspace）",
     )
     depends_on: list[str] = Field(
         default_factory=list,
         max_length=8,
-        description="可选：前置依赖的同会话 subagent_id 列表；前置全部完成后自动携上游报告与工件启动",
+        description="前置依赖的同会话 subagent_id 列表；全部完成后携上游报告与工件启动",
     )
     reasoning_effort: ReasoningEffort | None = Field(
         default=None,
-        description="可选：覆盖该子代理的思考等级（如简单抽取用 low/medium，深度综合用 high/xhigh）",
+        description="覆盖该子代理的思考等级（如 low / medium / high / xhigh）",
     )
     wake_policy: Literal["on_complete", "silent"] = Field(
         default="on_complete",
-        description="可选：完成后是否唤醒主会话（默认 on_complete；若仅供后续子代理依赖可设 silent）",
+        description="完成后是否唤醒主会话（默认 on_complete；仅供后续节点依赖时可设 silent）",
     )
     max_steps: int | None = Field(
         default=None,
         ge=MIN_MAX_STEPS,
         le=MAX_MAX_STEPS,
-        description="可选：本次运行允许的最大模型步数（默认按会话配置，通常 30，范围 5–60）",
+        description="最大模型步数（5–60，默认按会话配置）",
     )
     timeout_seconds: float | None = Field(
         default=None,
         ge=MIN_TIMEOUT_SECONDS,
         le=MAX_TIMEOUT_SECONDS,
-        description="可选：本次运行总超时上限秒数（默认按会话配置，通常 900 秒，范围 30–3600 秒）",
+        description="总超时秒数（30–3600，默认按会话配置）",
     )
     check_in_seconds: float | None = Field(
         default=None,
         ge=MIN_CHECK_IN_SECONDS,
         le=MAX_CHECK_IN_SECONDS,
-        description="可选：定时巡检间隔秒数（30–1800 秒）；默认不启用盲目定时唤醒，仅在停滞或结束时通知",
+        description="定时汇报间隔秒数（30–1800）；默认不定时唤醒，仅在停滞或结束时通知",
     )
 
 
@@ -161,52 +160,52 @@ class WorkflowNodeInput(Model):
     key: str = Field(
         min_length=1,
         max_length=48,
-        description="工作流内唯一节点标识（字母数字开头，可含 _ -，如 download / asr / slides / write）",
+        description="工作流内唯一节点标识（字母数字开头，允许 _ -，如 download / asr / write）",
     )
     title: str = Field(
         default="",
         max_length=80,
-        description="可选：节点可读标题；留空从 task 截取",
+        description="节点标题；留空从 task 截取",
     )
     task: str = Field(
         min_length=1,
         max_length=8000,
-        description="该节点的具体任务说明与期望产出（可引用上游节点写入的工作区路径或黑板键）",
+        description="该节点的任务说明与期望产出（可引用上游节点的工作区路径或黑板键）",
     )
     profile: SubagentProfile = Field(
         default="general",
-        description="节点专职角色（general / researcher / engineer / writer / reviewer）",
+        description="节点角色（general / researcher / engineer / writer / reviewer）",
     )
     depends_on: list[str] = Field(
         default_factory=list,
         max_length=12,
-        description="依赖的上游节点 key 列表；留空表示工作流启动后立即可并行执行",
+        description="依赖的上游节点 key 列表；留空表示工作流启动后立即并行执行",
     )
     context_hint: str = Field(
         default="",
         max_length=2000,
-        description="可选：仅针对该节点的补充说明",
+        description="该节点的补充说明（可选）",
     )
     tool_categories: list[str] = Field(
         default_factory=list,
         max_length=12,
-        description="可选：在 profile 基础上额外开放的工具分类（如 mcp.firecrawl）",
+        description="在 profile 基础上额外开放的工具分类（如 mcp.firecrawl）",
     )
     reasoning_effort: ReasoningEffort | None = Field(
         default=None,
-        description="可选：覆盖该节点的思考等级",
+        description="覆盖该节点的思考等级",
     )
     max_steps: int | None = Field(
         default=None,
         ge=MIN_MAX_STEPS,
         le=MAX_MAX_STEPS,
-        description="可选：该节点最大模型步数（5–60）",
+        description="该节点最大模型步数（5–60）",
     )
     timeout_seconds: float | None = Field(
         default=None,
         ge=MIN_TIMEOUT_SECONDS,
         le=MAX_TIMEOUT_SECONDS,
-        description="可选：该节点超时上限秒数（30–3600）",
+        description="该节点超时秒数（30–3600）",
     )
 
     @model_validator(mode="after")
@@ -220,40 +219,38 @@ class OrchestrateWorkflowInput(Model):
     title: str = Field(
         min_length=1,
         max_length=80,
-        description="多子代理编排任务的总标题（如「B站讲座转写、PPT提取与讲义生成」）",
+        description="工作流标题（如「讲座转写、抽帧与讲义整理」）",
     )
     description: str = Field(
         default="",
         max_length=2000,
-        description="可选：全体节点共享的全局背景、约束或最终交付标准",
+        description="全体节点共享的背景、约束或交付要求（可选）",
     )
     nodes: list[WorkflowNodeInput] = Field(
         min_length=1,
         max_length=16,
-        description="构成有向无环图（DAG）的子任务节点列表（1–16 个），支持并行扇出与汇合依赖",
+        description="子任务节点列表（1–16 个，按 depends_on 无环依赖执行）",
     )
     max_parallel: int = Field(
         default=3,
         ge=1,
         le=8,
-        description="可选：本工作流内部同时执行的最大节点数（默认 3，受会话与全局并发上限约束）",
+        description="本工作流同时执行的最大节点数（默认 3）",
     )
     failure_policy: FailurePolicy = Field(
         default="fail_fast_dependents",
         description=(
-            "可选：节点失败时的传播策略："
-            "fail_fast_dependents（默认：跳过下游依赖节点，无关并行分支继续）/"
-            "abort_all（任一节点失败立即中止整个工作流）/"
-            "continue_partial（允许下游携带上游残缺状态继续汇总）"
+            "节点失败策略：fail_fast_dependents（默认，跳过下游依赖节点，无关分支继续）/"
+            "abort_all（任一失败即中止整个工作流）/"
+            "continue_partial（下游携带上游残缺状态继续执行）"
         ),
     )
     wake_policy: WakePolicy = Field(
         default="on_complete",
         description=(
-            "可选：主会话唤醒策略："
-            "on_complete（默认：整个工作流全部收敛后单次聚合唤醒，避免多节点反复打扰主会话）/"
-            "on_failure_or_complete（节点失败时立刻提醒纠偏，完成后聚合唤醒）/"
-            "each_node（每个节点完成都唤醒）/ silent（不自动唤醒）"
+            "唤醒主会话时机：on_complete（默认，全部节点结束后统一唤醒）/"
+            "on_failure_or_complete（节点失败或全部结束时唤醒）/"
+            "each_node（每个节点结束都唤醒）/ silent（不自动唤醒）"
         ),
     )
 

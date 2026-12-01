@@ -70,13 +70,13 @@ class LoopGuard:
             return None
         if self._count == self.reminder_thresholds[0]:
             return (
-                "循环提醒：你已连续多次以相同参数调用同一工具且返回结果没有变化。"
-                "请先仔细检查上一条工具结果，尝试更换参数、换用其他工具，或基于已有事实收尾。"
+                "循环提醒：你已连续多次用相同参数调用同一工具且结果未变。"
+                "请检查上一条结果，调整参数、换用其他工具或直接收尾。"
             )
         preview = canon_args if len(canon_args) <= 300 else canon_args[:300] + "…"
         return (
-            f"循环警告：工具 {call.name}（参数 {preview}）已连续无进展重复调用 {self._count} 次。"
-            "请勿再次发出完全相同的调用，立即更换方案或结束当前任务。"
+            f"循环警告：{call.name}（参数 {preview}）已连续重复调用 {self._count} 次无进展，"
+            "请立即更换方案或结束任务。"
         )
 
 

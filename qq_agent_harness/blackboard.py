@@ -51,16 +51,16 @@ class ArtifactInput(Model):
 class CheckpointInput(Model):
     stage: str = Field(min_length=1, max_length=80, description="当前阶段名称（如「语音转写」）")
     percent: int | None = Field(
-        default=None, ge=0, le=100, description="可选：整体完成百分比（0–100）"
+        default=None, ge=0, le=100, description="完成百分比（0–100，可选）"
     )
     summary: str = Field(
-        min_length=1, max_length=1000, description="本阶段已确认的进展摘要或关键结果"
+        min_length=1, max_length=1000, description="本阶段进展摘要或关键结果"
     )
-    next_step: str = Field(default="", max_length=300, description="可选：下一步计划动作")
+    next_step: str = Field(default="", max_length=300, description="下一步动作（可选）")
     artifacts: list[ArtifactInput] = Field(
         default_factory=list,
         max_length=16,
-        description="可选：本阶段新产出并希望登记供主会话/下游复用的关键工件",
+        description="本阶段产出的工作区文件或生成媒体（供主会话或下游节点复用）",
     )
 
 
@@ -70,16 +70,16 @@ class BoardWriteInput(Model):
         max_length=80,
         description="黑板键名（字母数字开头，允许 . _ : / -，如 asr.transcript_meta）",
     )
-    value: JsonValue = Field(description="要共享的结构化 JSON 数据或文本（单条不超过 64 KB）")
+    value: JsonValue = Field(description="要共享的 JSON 数据或文本（单条不超过 64 KB）")
     summary: str = Field(
         default="",
         max_length=300,
-        description="简短摘要（便于列出索引时快速识别该条目用途）",
+        description="条目简述（用于索引展示）",
     )
     tags: list[str] = Field(
         default_factory=list,
         max_length=8,
-        description="可选：标签列表，便于按主题检索",
+        description="标签列表（可选）",
     )
 
     @model_validator(mode="after")
@@ -292,25 +292,19 @@ def local_board_definitions() -> list[JsonObject]:
         {
             "name": "board__checkpoint",
             "description": (
-                "上报当前阶段进度、核心发现与已产出的工作区工件（路径/generated_id）。"
-                "完成耗时的中间步骤后应及时调用，确保进度实时可见且超时/中断后成果不丢失。"
+                "上报阶段进度、关键结果与产出的工作区文件或 generated_id。"
+                "完成耗时步骤后及时调用，避免超时或中断丢失已有成果。"
             ),
             "parameters": schema(CheckpointInput),
         },
         {
             "name": "board__write",
-            "description": (
-                "向当前工作流/会话的共享黑板写入轻量结构化数据（如索引、参数、文件路径表、核验结论），"
-                "供并行或下游子代理直接读取，无需经主会话中转。"
-            ),
+            "description": "向共享黑板写入结构化数据（如索引、参数、文件路径、结论），供并行或下游子代理读取。",
             "parameters": schema(BoardWriteInput),
         },
         {
             "name": "board__read",
-            "description": (
-                "读取当前工作流/会话共享黑板中的数据与已登记工件清单。"
-                "传入 key 读取单条完整值；留空列出全部键名、摘要与工件路径。"
-            ),
+            "description": "读取共享黑板数据与已登记工件。传 key 读取单条内容；留空列出全部键摘要与工件路径。",
             "parameters": schema(BoardReadInput),
         },
     ]

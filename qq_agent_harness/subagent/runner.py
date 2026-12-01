@@ -181,7 +181,7 @@ def drain_inbox(record: SubagentRecord, session: ModelSession) -> bool:
         json.dumps(
             {
                 "子代理插话": batch,
-                "说明": "主会话或管理员在运行期间发送了新指示，请立即结合当前进展优先响应或调整方向。",
+                "说明": "收到新指示，请结合当前进展优先处理。",
             },
             ensure_ascii=False,
         )
@@ -451,8 +451,8 @@ async def run_subagent(host: RunnerHost, record: SubagentRecord, generation: int
                 # 两阶段优雅超时：在步骤边界直接进入无工具收尾汇总，保留已有成果而不粗暴抛弃。
                 record.wrapping_up = True
                 session.add_notice(
-                    f"时间预算已接近上限（已耗时 {round(elapsed_now, 1)}/{int(record.timeout_seconds)} 秒），"
-                    "工具调用已暂停。请立即输出结构清晰的阶段交接报告（注明已完成内容、工作区文件路径、未完成项与续跑建议）。"
+                    f"时间接近上限（已耗时 {round(elapsed_now, 1)}/{int(record.timeout_seconds)} 秒），"
+                    "工具已停用。请输出阶段交接报告（已完成内容、工作区文件路径、未完成项与续跑建议）。"
                 )
                 update_action_state(wrap_up=True)
                 wrap_ok = False
@@ -484,8 +484,8 @@ async def run_subagent(host: RunnerHost, record: SubagentRecord, generation: int
                 record.time_warned = True
                 remaining_s = max(1, int(record.timeout_seconds - elapsed_now))
                 session.add_notice(
-                    f"时间提醒：距离本次运行超时上限仅剩约 {remaining_s} 秒。"
-                    "请尽快通过 `board__checkpoint` 登记已产出工件，停止发起新的长耗时命令并准备输出最终报告。"
+                    f"时间提醒：距超时还剩约 {remaining_s} 秒。"
+                    "请用 `board__checkpoint` 登记已产出工件，停止发起长耗时命令并准备输出报告。"
                 )
 
             record.steps += 1
@@ -495,8 +495,7 @@ async def run_subagent(host: RunnerHost, record: SubagentRecord, generation: int
 
             if record.max_steps >= 6 and record.max_steps - record.steps == 2:
                 session.add_notice(
-                    f"步数提醒：距离本次运行步数上限（{record.max_steps} 步）仅剩 2 步，"
-                    "请尽快收敛并整理已有事实输出最终报告。"
+                    f"步数提醒：距步数上限（{record.max_steps} 步）还剩 2 步，请尽快整理并输出报告。"
                 )
 
             update_action_state()
@@ -535,8 +534,8 @@ async def run_subagent(host: RunnerHost, record: SubagentRecord, generation: int
             drain_inbox(record, session)
             record.wrapping_up = True
             session.add_notice(
-                f"已达到本次运行步数上限（{record.max_steps} 步），工具调用已停止。"
-                "请立即基于目前掌握的全部事实，输出结构清晰的阶段性汇总报告（注明已完成部分、关键路径/数据与未完成项）。"
+                f"已达步数上限（{record.max_steps} 步），工具已停用。"
+                "请汇总已完成内容、关键路径/数据与未完成项。"
             )
             update_action_state(wrap_up=True)
             wrap_reply = await session.step([])

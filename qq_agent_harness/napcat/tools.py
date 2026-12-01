@@ -886,9 +886,7 @@ async def media_segments(context: ToolContext, request: a.ReadMedia) -> MediaSel
 class SaveMedia(a.ReadMedia):
     destination: str = Field(
         default="",
-        description=(
-            "共享工作区中的目标相对路径；留空（推荐用于一次性查看/处理）时自动存入 .scratch/ 临时目录并返回生成路径"
-        ),
+        description="工作区相对路径；留空时自动存入 .scratch/ 并返回路径",
     )
     overwrite: bool = Field(
         default=False,
@@ -1305,7 +1303,7 @@ def build_tools(settings: NapCatSettings | None = None) -> list[ToolDefinition]:
         (
             "qq__send_message",
             "发送消息",
-            "向 QQ 发送消息或文件的唯一入口。按 parts 顺序组合纯文本（不支持 Markdown 语法）、引用回复、@成员、表情、图片/语音/视频/文件、戳一戳、QQ AI 语音（type=ai_voice，QQ 自带角色声线，不是你的声音）或合并转发；语音（record）单独成条。",
+            "向 QQ 发送消息或文件的唯一入口。按 parts 顺序组合纯文本、引用回复、@成员、表情、图片/语音/视频/文件、戳一戳、QQ AI 语音（type=ai_voice，QQ 内置角色声线）或合并转发；普通语音（record）单独成条。",
             model_binding(a.SendMessage, send),
             "messages",
         ),
@@ -1326,8 +1324,8 @@ def build_tools(settings: NapCatSettings | None = None) -> list[ToolDefinition]:
         ToolDefinition(
             "qq__save_media_to_workspace",
             (
-                "将消息附件、QQ 头像、群头像或官方图床图片保存到共享工作区供脚本或工具处理"
-                "（与 read_media 共用四选一来源，每次保存单个资源；省略 destination 时自动存入 .scratch/ 临时目录）。"
+                "将消息附件、QQ/群头像或官方图床图片保存到工作区"
+                "（四选一来源，单次保存一个资源；省略 destination 时自动存入 .scratch/）。"
             ),
             "media",
             model_binding(SaveMedia, save_media),

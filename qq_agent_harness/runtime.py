@@ -671,14 +671,13 @@ class AgentRuntime:
 
         try:
             history, history_error = await self._load_history(scope, config)
-            conversation = json.dumps(
-                {
-                    "来源会话": scope.model_dump(),
-                    "历史限制": history_error,
-                    "当前唤醒消息": [m.model_dump(mode="json") for m in batch],
-                },
-                ensure_ascii=False,
-            )
+            wake_payload: JsonObject = {"来源会话": scope.model_dump()}
+            if history_error:
+                wake_payload["历史限制"] = history_error
+            wake_payload["当前唤醒消息"] = [
+                m.model_dump(mode="json", exclude={"scope"}) for m in batch
+            ]
+            conversation = json.dumps(wake_payload, ensure_ascii=False)
             persona = self.store.resolve_file(config.conversation(scope).persona_file).read_text(
                 encoding="utf-8"
             )
@@ -712,8 +711,11 @@ class AgentRuntime:
                             json.dumps(
                                 {
                                     "来源会话": scope.model_dump(),
-                                    "说明": "本轮处理期间收到的新消息，请结合当前进展一并回应或按最新要求调整行动。",
-                                    "当前唤醒消息": [m.model_dump(mode="json") for m in mid_batch],
+                                    "说明": "本轮处理期间收到的新消息，请结合当前进展一并处理。",
+                                    "当前唤醒消息": [
+                                        m.model_dump(mode="json", exclude={"scope"})
+                                        for m in mid_batch
+                                    ],
                                 },
                                 ensure_ascii=False,
                             )
@@ -948,7 +950,7 @@ class AgentRuntime:
                     json.dumps(
                         {
                             "可用技能目录": [{"名称": name, "说明": desc} for name, desc in skills],
-                            "说明": "遇到相关领域需求时，先调用 skill__load 读取完整规范再执行。",
+                            "说明": "处理对应任务前先调用 skill__load 读取规范。",
                         },
                         ensure_ascii=False,
                     ),
@@ -964,7 +966,7 @@ class AgentRuntime:
                         "按需MCP工具目录": [
                             {"服务": server, "工具数": count} for server, count in deferred_mcp
                         ],
-                        "说明": "上述 MCP 服务已连接且工具按需懒加载，调用 qq__search_tools（传入关键词或 category='mcp.<服务名>'）即可按需加载使用。",
+                        "说明": "调用 qq__search_tools（传关键词或 category='mcp.<服务名>'）加载对应工具。",
                     },
                     ensure_ascii=False,
                 ),

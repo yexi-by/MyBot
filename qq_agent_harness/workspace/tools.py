@@ -30,17 +30,14 @@ class ExecInput(Model):
     command: str = Field(
         min_length=1,
         max_length=65_536,
-        description=(
-            "在工作区执行的命令。单次命令临时中间文件请写入 $TMPDIR（执行完自动清理），"
-            "跨步骤临时素材放入 .scratch/，长期复用的脚本与成果按主题放入子目录。"
-        ),
+        description="要在工作区执行的命令",
     )
     cwd: str = Field(default="", description="工作区内的相对子目录；留空表示工作区根目录")
     timeout: float | None = Field(
         default=None,
         gt=0,
         le=86_400,
-        description="可选：本次命令超时秒数（不超过工作区配置的 command_timeout 上限）",
+        description="命令超时秒数（不超过工作区 command_timeout 上限）",
     )
 
     @field_validator("cwd")
@@ -253,9 +250,9 @@ def build_tools(service: WorkspaceService) -> list[ToolDefinition]:
         ToolDefinition(
             "workspace__exec",
             (
-                "在持久化共享工作区直接执行本地命令（内置 Python 3.14、uv、Node.js、git、rg、jq、ffmpeg、"
-                "中文字体及常用绘图与文档库；额外依赖可用 uv venv .venv 安装并跨轮保留）。"
-                "单次命令临时文件请写到 $TMPDIR，跨步骤临时素材放 .scratch/。"
+                "在共享工作区执行本地命令（预装 Python 3.14、uv、Node.js、git、rg、jq、ffmpeg、"
+                "中文字体及常用数据处理与绘图库；额外包可用 uv venv .venv 安装）。"
+                "单次命令临时文件写 $TMPDIR（结束自动清理），跨步骤临时素材放 .scratch/，长期保留的脚本与成果按主题放入子目录。"
             ),
             "workspace",
             model_binding(ExecInput, dispatch),

@@ -148,7 +148,7 @@ def build_tools(get_store: Callable[[], ConfigStore]) -> list[ToolDefinition]:
     return [
         ToolDefinition(
             SKILL_TOOL_NAME,
-            "按名称加载配置目录中的专项技能规范（SOP、脚本模板与领域约定）。仅在需要时读取，避免无关长文档常驻占用上下文。",
+            "按名称读取专项技能文档（操作步骤、脚本模板与约定）。",
             "skills",
             model_binding(LoadSkillInput, load_skill),
             concurrency_safe=True,

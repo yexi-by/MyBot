@@ -31,12 +31,12 @@ class ScheduleTimerInput(Model):
     delay_seconds: float = Field(
         ge=MIN_DELAY_SECONDS,
         le=MAX_DELAY_SECONDS,
-        description="多少秒后唤醒当前会话（5 秒至 86400 秒即 24 小时内）",
+        description="多少秒后唤醒当前会话（5–86400 秒，即 24 小时内）",
     )
     note: str = Field(
         min_length=1,
         max_length=500,
-        description="到期唤醒时提供给自己的提醒事项说明",
+        description="到期唤醒时的提醒内容",
     )
 
 
@@ -155,12 +155,7 @@ def build_tools(manager: TimerManager) -> list[ToolDefinition]:
         if denied := context.recheck():
             return denied
         entry = manager.schedule(context.scope, request.delay_seconds, request.note)
-        return ToolResult.success(
-            {
-                **entry.public(),
-                "notice": "定时器仅保存在运行内存中；若服务重启将自动清空。",
-            }
-        )
+        return ToolResult.success(entry.public())
 
     async def list_tool(context: ToolContext, _request: ListTimersInput) -> ToolResult:
         if context.cancelled():
@@ -183,14 +178,14 @@ def build_tools(manager: TimerManager) -> list[ToolDefinition]:
     return [
         ToolDefinition(
             "timer__schedule",
-            "为当前会话设定一个延时唤醒提醒（5 秒至 24 小时内，保存在内存中，重启清空）。到期后系统会自动唤醒你继续跟进或提醒群友。",
+            "设定延时唤醒提醒（5 秒至 24 小时内，仅存内存，重启清空），到期自动唤醒当前会话。",
             "timer",
             model_binding(ScheduleTimerInput, schedule_tool),
             title="创建定时提醒",
         ),
         ToolDefinition(
             "timer__list",
-            "查看当前会话尚未触发的内存定时提醒列表。",
+            "查看当前会话待触发的定时提醒。",
             "timer",
             model_binding(ListTimersInput, list_tool),
             concurrency_safe=True,
@@ -198,7 +193,7 @@ def build_tools(manager: TimerManager) -> list[ToolDefinition]:
         ),
         ToolDefinition(
             "timer__cancel",
-            "取消当前会话中指定的未到期定时提醒。",
+            "取消当前会话指定的未到期定时提醒。",
             "timer",
             model_binding(CancelTimerInput, cancel_tool),
             title="取消定时提醒",

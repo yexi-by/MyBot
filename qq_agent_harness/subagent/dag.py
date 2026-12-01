@@ -203,8 +203,7 @@ def format_wakeup(
                 tail_excerpt = out_tail[-400:] if len(out_tail) > 400 else out_tail
                 lines.append(f"实时输出尾部：\n{tail_excerpt}")
         lines.append(
-            "提示：如需排查是否偏离目标或卡死，可调用 `subagent__inspect` 查看其会话，"
-            "必要时用 `subagent__send` 纠偏或 `subagent__cancel` 终止；若一切正常且暂无需回复群友，可本轮不发言继续挂起。"
+            "提示：可用 `subagent__inspect` 查看详情，用 `subagent__send` 纠偏或 `subagent__cancel` 停止；无需回复时可直接结束本轮。"
         )
         return "\n".join(lines)
     if event_type in ("timeout", "failed", "skipped"):
@@ -216,8 +215,7 @@ def format_wakeup(
             report_heading = "超时前自动收尾汇报" if event_type == "timeout" else "中断前阶段汇报"
             lines.append(f"{report_heading}：\n{preview}")
         lines.append(
-            "提示：可调用 `subagent__inspect` 查看中断前已获取的线索，"
-            "必要时调用 `subagent__send` 在原上下文中续跑（若属工作流或存在依赖链将自动恢复后续节点），或直接向群友说明当前情况。"
+            "提示：可用 `subagent__inspect` 查看详情，或用 `subagent__send` 在原上下文续跑（自动恢复下游节点）。"
         )
         return "\n".join(lines)
 
@@ -233,9 +231,7 @@ def format_wakeup(
     else:
         lines.append(f"汇报内容：\n{report}")
     if event_type == "step_limit":
-        lines.append(
-            "提示：子代理已达到本轮步数上限并输出阶段性成果；如需继续深入，可调用 `subagent__send` 在原上下文续跑。"
-        )
+        lines.append("提示：如需继续，可调用 `subagent__send` 在原上下文续跑。")
     return "\n".join(lines)
 
 
@@ -308,7 +304,7 @@ def format_workflow_wakeup(
 
     if wf.state in ("partial", "failed"):
         lines.append(
-            "提示：可调用 `subagent__inspect(workflow_id=...)` 查看详情，或对失败/超时节点调用 "
-            "`subagent__send(subagent_id=...)` 原上下文续跑，系统将自动恢复后续被跳过的依赖节点。"
+            "提示：可用 `subagent__inspect(workflow_id=...)` 查看详情，或对失败/超时节点调用 "
+            "`subagent__send(subagent_id=...)` 续跑并自动恢复下游节点。"
         )
     return "\n".join(lines)

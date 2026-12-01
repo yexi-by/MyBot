@@ -398,7 +398,7 @@ class GenerateImageInput(Model):
     )
     inspect: bool = Field(
         default=False,
-        description="是否将生成的图片加入当前模型的多模态上下文供查看；默认 false 以节省上下文",
+        description="是否将生成的图片并入当前多模态上下文查看（默认 false）",
     )
 
 
@@ -1285,9 +1285,9 @@ def build_tools(
         ToolDefinition(
             "image__generate",
             (
-                "生成或编辑图片。不传 images 时按描述生成新图；传入 images 时结合参考图改图或图生图"
-                "（可引用当前会话消息图片、QQ 头像、群头像、官方图床链接、工作区图片或此前生成的 generated_id）。"
-                "返回的 generated_id 可直接传给 qq__send_message 或头像修改工具发送。"
+                "生成或编辑图片。不传 images 时文生图；传入 images 时结合参考图改图"
+                "（支持消息图片、QQ/群头像、官方图床 URL、工作区图片或 generated_id）。"
+                "返回的 generated_id 可直接用于 qq__send_message 或修改头像。"
             ),
             "image",
             model_binding(GenerateImageInput, generate),

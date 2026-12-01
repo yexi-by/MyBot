@@ -136,7 +136,7 @@ async def test_async_spawn_suspend_interrupt_by_at_and_auto_wake(tmp_path: Path)
         nonlocal main_steps, sub_steps
         body = json.loads(request.content)
         sys_text = str(body["messages"][0]["content"])
-        if "后台执行子智能体" in sys_text:
+        if "主会话派生的后台子代理" in sys_text:
             sub_steps += 1
             if sub_steps == 1:
                 return httpx.Response(200, json=_chat_tool_call("sub-c1", "work__analyze", {}))
@@ -293,7 +293,7 @@ async def test_subagent_completion_merges_mid_turn_when_main_is_busy(tmp_path: P
     def transport_fn(request: httpx.Request) -> httpx.Response:
         nonlocal main_step, sub_step
         body = json.loads(request.content)
-        if "后台执行子智能体" in str(body["messages"][0]["content"]):
+        if "主会话派生的后台子代理" in str(body["messages"][0]["content"]):
             sub_step += 1
             if sub_step == 1:
                 return httpx.Response(200, json=_chat_tool_call("sc1", "work__sub_slow", {}))
@@ -721,7 +721,7 @@ async def test_parallel_subagent_workspace_cancel_isolation_and_reset_cleanup(
 
     def transport_fn(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
-        if "后台执行子智能体" not in str(body["messages"][0]["content"]):
+        if "主会话派生的后台子代理" not in str(body["messages"][0]["content"]):
             return httpx.Response(200, json=answer("chat_completions", SILENT_RESPONSE))
         text = json.dumps(body, ensure_ascii=False)
         if len(body["messages"]) <= 3:
