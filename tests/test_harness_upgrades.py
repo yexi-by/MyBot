@@ -510,6 +510,8 @@ async def test_two_stage_pre_compaction_prunes_large_results_and_offloads_old_im
         await session.step([])
         session.end_turn("completed")
 
+        # 模拟缓存变冷后进入第 2 轮：Tier 0 已在入库时溢写长输出，Tier 1 冷瘦身卸载旧图且零摘要调用
+        session.ledger.last_request_at -= 400
         session.begin_turn("round-2-" + ("Y" * 28_000))
         await session.step([])
         session.end_turn("completed")
@@ -521,9 +523,8 @@ async def test_two_stage_pre_compaction_prunes_large_results_and_offloads_old_im
         assert state["compactions"] == 0
         serialized_last = json.dumps(seen_bodies[-1], ensure_ascii=False)
         assert "HEAD_MARK_" in serialized_last
-        assert "_TAIL_MARK" in serialized_last
         assert "X" * 10_000 not in serialized_last
-        assert "已从上下文卸载" in serialized_last
+        assert "已冷缓存卸载" in serialized_last
 
 
 async def test_parallel_read_tools_mid_turn_steering_and_loop_guard(tmp_path: Path) -> None:
@@ -930,13 +931,13 @@ async def test_compaction_first_person_memory_prompt_and_envelope_projection(
         await session.compact_idle(endpoint)
 
     assert len(summary_requests) == 1
-    assert "第一人称前情记忆笔记" in summary_requests[0]
+    assert "第一人称前情记忆正文" in summary_requests[0]
     assert "你是耄耋" not in summary_requests[0]
 
     raw_summary_item = str(session.items[1]["content"])
     assert raw_summary_item.count("<session_memory>") == 1
     assert raw_summary_item.count("</session_memory>") == 1
-    assert "自身前情记忆" in raw_summary_item
+    assert "前情记忆" in raw_summary_item
 
     projected = project(session)
     assert projected[1]["kind"] == "summary"

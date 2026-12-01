@@ -33,6 +33,7 @@ from ..providers import (
     ToolCall,
 )
 from ..registry import ToolRegistry
+from ..settings import ModelEndpoint
 from .models import (
     MAX_PARALLEL_READ_TOOLS,
     MAX_STALL_NOTICES_PER_RUN,
@@ -56,6 +57,7 @@ class RunnerHost(Protocol):
     workflows: OrderedDict[str, WorkflowRecord]
 
     def _policy_alive(self, record: SubagentRecord) -> str | None: ...
+    def _subagent_endpoints(self, record: SubagentRecord) -> list[ModelEndpoint]: ...
     def _child_context(self, record: SubagentRecord) -> ToolContext: ...
     def _board_for_record(self, record: SubagentRecord) -> SharedBlackboard: ...
     def _sync_media(
@@ -431,6 +433,18 @@ async def run_subagent(host: RunnerHost, record: SubagentRecord, generation: int
             state_obj["wrap_up"] = True
         session.action_state = state_obj
 
+    def on_fallback(prev_ep: ModelEndpoint, next_ep: ModelEndpoint, reason: str) -> None:
+        target_label = (
+            f"{next_ep.provider_name}/{next_ep.model}" if next_ep.provider_name else next_ep.model
+        )
+        host._emit_record(
+            record.scope.key,
+            f"子代理「{record.title}」模型 {prev_ep.model} 不可用（{reason}），已自动回落到 {target_label}",
+            status="warning",
+            subagent_id=record.id,
+            **({"workflow_id": record.workflow_id} if record.workflow_id else {}),
+        )
+
     try:
         finished_cleanly = False
         while record.steps < record.max_steps:
@@ -458,6 +472,8 @@ async def run_subagent(host: RunnerHost, record: SubagentRecord, generation: int
                 wrap_ok = False
                 try:
                     async with asyncio.timeout(max(5.0, soft_grace)):
+                        session.fallback_endpoints = host._subagent_endpoints(record)
+                        session.on_fallback = on_fallback
                         wrap_reply = await session.step([])
                     record.report = wrap_reply.text.strip()
                     record.consecutive_retries = 0
@@ -503,6 +519,8 @@ async def run_subagent(host: RunnerHost, record: SubagentRecord, generation: int
                 *host.registry.definitions(child_context, tool_filter=tool_filter),
                 *local_defs,
             ]
+            session.fallback_endpoints = host._subagent_endpoints(record)
+            session.on_fallback = on_fallback
             reply = await session.step(defs)
             record.consecutive_retries = 0
             record.last_activity_at = time.time()
@@ -538,6 +556,8 @@ async def run_subagent(host: RunnerHost, record: SubagentRecord, generation: int
                 "请汇总已完成内容、关键路径/数据与未完成项。"
             )
             update_action_state(wrap_up=True)
+            session.fallback_endpoints = host._subagent_endpoints(record)
+            session.on_fallback = on_fallback
             wrap_reply = await session.step([])
             record.report = wrap_reply.text.strip()
             record.consecutive_retries = 0

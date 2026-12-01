@@ -1,7 +1,7 @@
 """协议边界和共享工具契约。"""
 
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Iterable, Iterator
+from collections.abc import Awaitable, Callable
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
@@ -69,6 +69,20 @@ class NapCatConnection(Protocol):
     ) -> JsonValue: ...
 
 
+class SpillStore(Protocol):
+    """会话级超长工具输出溢写缓冲协议。"""
+
+    @property
+    def count(self) -> int: ...
+
+    @property
+    def total_bytes(self) -> int: ...
+
+    def read(
+        self, spill_id: str, *, offset: int = 0, limit: int = 4000
+    ) -> JsonObject | None: ...
+
+
 @dataclass(frozen=True)
 class GeneratedMedia:
     """工具在会话内生成的图片或音频；发送时按 MIME 类型检查用途。"""
@@ -92,41 +106,6 @@ def remember_generated(store: OrderedDict[str, GeneratedMedia], item: GeneratedM
         total -= len(oldest.content)
 
 
-class OrderedSet:
-    """按首次加入顺序保存的字符串集合，避免动态发现工具改变已有前缀顺序。"""
-
-    def __init__(self, items: Iterable[str] = ()) -> None:
-        self._items: dict[str, None] = dict.fromkeys(items)
-
-    def add(self, item: str) -> None:
-        self._items[item] = None
-
-    def discard(self, item: str) -> None:
-        self._items.pop(item, None)
-
-    def clear(self) -> None:
-        self._items.clear()
-
-    def __contains__(self, item: object) -> bool:
-        return item in self._items
-
-    def __iter__(self) -> Iterator[str]:
-        return iter(self._items)
-
-    def __len__(self) -> int:
-        return len(self._items)
-
-    def __bool__(self) -> bool:
-        return bool(self._items)
-
-    def __eq__(self, other: object) -> bool:
-        if isinstance(other, OrderedSet):
-            return list(self._items) == list(other._items)
-        if isinstance(other, set):
-            return set(self._items) == other
-        return NotImplemented
-
-
 @dataclass
 class ToolContext:
     scope: ConversationScope
@@ -139,7 +118,7 @@ class ToolContext:
     unknown_sends: list[tuple[str, JsonObject]] = field(default_factory=list)
     unknown_actions: list[tuple[str, JsonObject]] = field(default_factory=list)
     generated_media: OrderedDict[str, GeneratedMedia] = field(default_factory=OrderedDict)
-    discovered_tools: OrderedSet | set[str] = field(default_factory=OrderedSet)
+    spill_store: SpillStore | None = None
     read_workspace: Callable[[str], Awaitable[bytes]] | None = None
     write_workspace: Callable[..., Awaitable[None]] | None = None
     recheck: Callable[[], ToolResult | None] = lambda: None

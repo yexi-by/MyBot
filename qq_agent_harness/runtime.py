@@ -21,7 +21,6 @@ from .contracts import (
     JsonValue,
     Message,
     NapCatConnection,
-    OrderedSet,
     ToolContext,
     ToolResult,
     remember_generated,
@@ -41,8 +40,9 @@ from .providers import (
 )
 from .registry import ToolRegistry
 from .session_view import project, scrub
-from .settings import HarnessSettings
+from .settings import HarnessSettings, ModelEndpoint
 from .skills import SKILL_TOOL_NAME, discover_skills
+from .spill import OutputSpillStore
 
 logger = logging.getLogger(__name__)
 
@@ -68,16 +68,19 @@ class ConversationSession:
     session_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     message_ids: OrderedDict[str, None] = field(default_factory=OrderedDict)
     wake_ids: OrderedDict[str, None] = field(default_factory=OrderedDict)
-    discovered_tools: OrderedSet = field(default_factory=OrderedSet)
     generated_media: OrderedDict[str, GeneratedMedia] = field(default_factory=OrderedDict)
+    spill_store: OutputSpillStore = field(default_factory=OutputSpillStore)
     knowledge: list[tuple[str, str]] = field(default_factory=list)
     skills_catalog: list[tuple[str, str]] = field(default_factory=list)
     deferred_mcp_catalog: list[tuple[str, int]] = field(default_factory=list)
     updated_at: float = 0
     outcome: str = ""
     retained_bytes: int = 0
-    # 每段闲置只压缩一次，下一轮结束后重新计时；用量在轮次结束时估算一次。
-    idle_compacted: bool = False
+    # 闲置维护状态机：按轮次幂等记录冷瘦身与深度压缩，失败时走退避而非永久锁死。
+    idle_trimmed_turn: int = 0
+    idle_compacted_turn: int = 0
+    idle_failures: int = 0
+    idle_retry_after: float = 0.0
     idle_tokens: int = 0
 
     def remember(self, identifiers: list[str], *, wake: bool = False) -> None:
@@ -89,18 +92,22 @@ class ConversationSession:
                 values.popitem(last=False)
 
     def measure(self) -> int:
-        return len(
-            json.dumps(
-                {
-                    "items": self.model.items if self.model else [],
-                    "knowledge": self.knowledge,
-                    "skills": self.skills_catalog,
-                },
-                ensure_ascii=False,
-            ).encode("utf-8")
-        ) + sum(
-            len(item.content) + len(item.id) + len(item.mime_type)
-            for item in self.generated_media.values()
+        return (
+            len(
+                json.dumps(
+                    {
+                        "items": self.model.items if self.model else [],
+                        "knowledge": self.knowledge,
+                        "skills": self.skills_catalog,
+                    },
+                    ensure_ascii=False,
+                ).encode("utf-8")
+            )
+            + self.spill_store.total_bytes
+            + sum(
+                len(item.content) + len(item.id) + len(item.mime_type)
+                for item in self.generated_media.values()
+            )
         )
 
 
@@ -396,8 +403,6 @@ class AgentRuntime:
     def _interrupt_idle(self, key: str) -> None:
         self.idle_interrupts.discard(key)
         self.compacting.discard(key)
-        if retained := self.sessions.get(key):
-            retained.idle_compacted = False
         self.record(
             key,
             "compaction",
@@ -490,36 +495,69 @@ class AgentRuntime:
             self.compact_idle_sessions()
 
     def compact_idle_sessions(self, now: float | None = None) -> list[str]:
-        """为闲置够久且上下文够大的会话启动压缩；返回本次启动的会话键。"""
+        """两阶段闲置维护：先执行零模型开销的冷缓存瘦身，满足条件时再启动闲时深度摘要。"""
         if self.closing:
             return []
         now = time.time() if now is None else now
+        mono_now = time.monotonic()
         started: list[str] = []
         for key, retained in self.sessions.items():
-            if len(self.compacting) >= MAX_IDLE_COMPACTIONS:
-                break
             if (
                 key in self.workers
                 or retained.model is None
-                or retained.idle_compacted
                 or self._has_active_subagents(key)
+                or retained.outcome not in ("completed", "silent")
             ):
                 continue
-            settings = self.store.settings.conversation(retained.scope).idle_compaction
+
+            ctx_cfg = self.store.settings.conversation(retained.scope).context
+            idle_cfg = ctx_cfg.idle_compaction
+            idle_elapsed = now - retained.updated_at
+
+            # 阶段 1：冷缓存零开销无损瘦身（不发任何模型请求，保留全部人机对话原文）。
             if (
-                not settings.enabled
-                or now - retained.updated_at < settings.after_minutes * 60
-                or retained.idle_tokens <= 0
-                or retained.idle_tokens < settings.min_tokens
+                ctx_cfg.cache_cold_seconds > 0
+                and idle_elapsed >= ctx_cfg.cache_cold_seconds
+                and retained.idle_trimmed_turn < retained.model.turn
+            ):
+                changed, before, after = retained.model.cold_trim(idle=True)
+                retained.idle_trimmed_turn = retained.model.turn
+                retained.idle_tokens = retained.model.idle_compactable_tokens(
+                    keep_recent_turns=idle_cfg.keep_recent_turns
+                )
+                retained.retained_bytes = retained.measure()
+                if changed:
+                    self.record(
+                        key,
+                        "compaction",
+                        f"冷缓存无损瘦身完成：{before} → {after} token",
+                        status="completed",
+                    )
+
+            # 阶段 2：闲时深度摘要压缩（仅在瘦身后依然超出门槛且模型健康时启动）。
+            if len(self.compacting) >= MAX_IDLE_COMPACTIONS:
+                continue
+            if (
+                not idle_cfg.enabled
+                or idle_elapsed < idle_cfg.after_minutes * 60
+                or retained.idle_compacted_turn >= retained.model.turn
+                or mono_now < retained.idle_retry_after
             ):
                 continue
-            compaction_endpoint = self.store.settings.compaction_endpoint(retained.scope)
-            if compaction_endpoint is not None and self.provider_coordinator.is_cooling_down(
-                compaction_endpoint
-            ):
-                # 目标服务商处于 429 限流冷却窗口时延后闲时压缩，不置 idle_compacted 以便后续重试。
+
+            compactable = retained.model.idle_compactable_tokens(
+                keep_recent_turns=idle_cfg.keep_recent_turns
+            )
+            retained.idle_tokens = compactable
+            if compactable <= 0 or compactable < idle_cfg.min_tokens:
                 continue
-            retained.idle_compacted = True
+
+            compaction_endpoints = self.store.settings.compaction_endpoints(retained.scope)
+            if not compaction_endpoints or not any(
+                self.provider_coordinator.is_available(ep) for ep in compaction_endpoints
+            ):
+                continue
+
             self.compacting.add(key)
             self.turns[key] = {
                 "scope_key": key,
@@ -533,23 +571,24 @@ class AgentRuntime:
         return started
 
     async def _compact_idle(self, key: str) -> None:
-        """压缩失败、超时都保留原上下文，随后照常处理等待中的唤醒。"""
+        """闲时深度压缩：失败或超时保留原上下文并按指数退避延后重试，绝不永久锁死。"""
         retained = self.sessions.get(key)
         session: ModelSession | None = None
         try:
             if retained is None or (session := retained.model) is None:
                 return
             config = self.store.settings
-            endpoint = config.compaction_endpoint(retained.scope)
-            if endpoint is None:
+            idle_cfg = config.conversation(retained.scope).context.idle_compaction
+            endpoints = config.compaction_endpoints(retained.scope)
+            if not endpoints:
                 self.record(key, "compaction", "未配置有效模型，跳过闲时压缩", status="error")
                 return
-            if self.provider_coordinator.is_cooling_down(endpoint):
-                retained.idle_compacted = False
+            healthy = [ep for ep in endpoints if self.provider_coordinator.is_available(ep)]
+            if not healthy:
                 self.record(
                     key,
                     "compaction",
-                    "服务商处于限流冷却期，已延后本次闲时压缩",
+                    "压缩模型链均处于熔断或限流冷却期，已延后本次闲时压缩",
                     status="warning",
                 )
                 return
@@ -557,17 +596,24 @@ class AgentRuntime:
             self.record(
                 key,
                 "compaction",
-                f"会话已闲置，正在用 {endpoint.model} 压缩上下文",
+                f"会话已闲置，正在用 {healthy[0].model} 压缩上下文",
                 status="running",
             )
             session.on_request_event = lambda event: self._model_request_event(key, event)
             try:
-                before, after = await session.compact_idle(endpoint)
+                before, after, used_model = await session.compact_idle(
+                    healthy, keep_recent_turns=idle_cfg.keep_recent_turns
+                )
             except ProviderError as exc:
-                # 消息由协议层生成固定脱敏文本，不含上游响应正文。
+                retained.idle_failures += 1
+                backoff = min(3600.0, 300.0 * (3 ** (retained.idle_failures - 1)))
+                retained.idle_retry_after = time.monotonic() + backoff
                 self.record(key, "compaction", f"闲时压缩失败，原上下文保留：{exc}", status="error")
                 return
             except Exception as exc:
+                retained.idle_failures += 1
+                backoff = min(3600.0, 300.0 * (3 ** (retained.idle_failures - 1)))
+                retained.idle_retry_after = time.monotonic() + backoff
                 self.record(
                     key,
                     "compaction",
@@ -579,16 +625,20 @@ class AgentRuntime:
                 )
                 return
             if retained.knowledge and not session.contains("knowledge"):
-                # 知识库原文此前已在轮内压缩时并入摘要；下次唤醒重新补入当前原文。
                 retained.knowledge = []
             retained.skills_catalog = []
             retained.deferred_mcp_catalog = []
-            retained.idle_tokens = session.idle_compactable_tokens()
+            retained.idle_compacted_turn = session.turn
+            retained.idle_failures = 0
+            retained.idle_retry_after = 0.0
+            retained.idle_tokens = session.idle_compactable_tokens(
+                keep_recent_turns=idle_cfg.keep_recent_turns
+            )
             retained.retained_bytes = retained.measure()
             self.record(
                 key,
                 "compaction",
-                f"闲时压缩完成（{endpoint.model}）：{before} → {after} token",
+                f"闲时压缩完成（{used_model}）：{before} → {after} token",
                 status="completed",
             )
         finally:
@@ -601,10 +651,14 @@ class AgentRuntime:
         scope = current.scope
         key = scope.key
         config = self.store.settings
-        endpoint = config.session_endpoint(scope)
-        if endpoint is None:
+        endpoints = config.session_endpoints(scope)
+        if not endpoints:
             self.record(key, "error", "会话未选择有效模型，不启动推理")
             return
+        endpoint = next(
+            (ep for ep in endpoints if self.provider_coordinator.is_available(ep)),
+            endpoints[0],
+        )
         turn_id = uuid.uuid4().hex
         self.turns[key] = {
             "scope_key": key,
@@ -618,8 +672,8 @@ class AgentRuntime:
         session: ModelSession | None = None
         retained = self.sessions.get(key)
         if retained:
-            context.discovered_tools = retained.discovered_tools
             context.generated_media = retained.generated_media
+            context.spill_store = retained.spill_store
         executed: ExecutedCalls = {}
         outcome = "error"
         interrupted_call: str | None = None
@@ -688,10 +742,12 @@ class AgentRuntime:
                     self.sessions[key] = retained
                 else:
                     retained.model = session
-                context.discovered_tools = retained.discovered_tools
+                session.spill_store = retained.spill_store
                 context.generated_media = retained.generated_media
+                context.spill_store = retained.spill_store
             else:
                 session = retained.model
+                session.spill_store = retained.spill_store
                 await session.configure(endpoint, compose_prompt(persona))
                 session.begin_turn(conversation)
             self.sessions.move_to_end(key)
@@ -726,10 +782,27 @@ class AgentRuntime:
                             key, "wake", f"轮中实时并入 {len(mid_batch)} 条新消息", status="ok"
                         )
 
+                def on_fallback(
+                    prev_ep: ModelEndpoint, next_ep: ModelEndpoint, reason: str
+                ) -> None:
+                    target_label = (
+                        f"{next_ep.provider_name}/{next_ep.model}"
+                        if next_ep.provider_name
+                        else next_ep.model
+                    )
+                    self.record(
+                        key,
+                        "model",
+                        f"模型 {prev_ep.model} 不可用（{reason}），已自动回落到 {target_label}",
+                        status="warning",
+                    )
+
                 round_number += 1
                 definitions = self.registry.definitions(context)
                 self._update_actions(session, context, executed)
                 self.turns[key]["rounds"] = max(session.request_count, round_number)
+                session.fallback_endpoints = self.store.settings.session_endpoints(scope)
+                session.on_fallback = on_fallback
                 reply = await session.step(definitions)
                 self.turns[key]["context"] = session.context_state
                 self.turns[key]["rounds"] = session.request_count
@@ -789,8 +862,13 @@ class AgentRuntime:
                 retained.updated_at = time.time()
                 retained.outcome = outcome
                 retained.retained_bytes = retained.measure()
-                retained.idle_compacted = False
-                retained.idle_tokens = session.idle_compactable_tokens()
+                idle_cfg = self.store.settings.conversation(scope).context.idle_compaction
+                retained.idle_tokens = session.idle_compactable_tokens(
+                    keep_recent_turns=idle_cfg.keep_recent_turns
+                )
+                if outcome in ("completed", "silent"):
+                    retained.idle_failures = 0
+                    retained.idle_retry_after = 0.0
                 self.sessions.move_to_end(key)
 
     def _tool_context(self, scope: ConversationScope, turn_id: str) -> ToolContext:
@@ -966,7 +1044,7 @@ class AgentRuntime:
                         "按需MCP工具目录": [
                             {"服务": server, "工具数": count} for server, count in deferred_mcp
                         ],
-                        "说明": "调用 qq__search_tools（传关键词或 category='mcp.<服务名>'）加载对应工具。",
+                        "说明": "调用 qq__search_tools（传关键词或 category='mcp.<服务名>'）查看定义，再用 qq__call_tool 调用。",
                     },
                     ensure_ascii=False,
                 ),
@@ -1091,8 +1169,12 @@ class AgentRuntime:
         retained.knowledge = []
         retained.skills_catalog = []
         retained.deferred_mcp_catalog = []
-        retained.discovered_tools.clear()
         retained.generated_media.clear()
+        retained.spill_store.clear()
+        retained.idle_trimmed_turn = 0
+        retained.idle_compacted_turn = 0
+        retained.idle_failures = 0
+        retained.idle_retry_after = 0.0
         # 清空已读历史，下次唤醒像新会话一样补入近期 QQ 历史。
         retained.message_ids.clear()
         retained.outcome = "reset"
@@ -1171,6 +1253,7 @@ class AgentRuntime:
             "turns": list(self.turns.values()),
             "activity": list(self.activity),
             "sessions": [self._summary(key, retained) for key, retained in self.sessions.items()],
+            "providers_health": self.provider_coordinator.status(),
             "capacity": {
                 "sessions": len(self.sessions),
                 "max_sessions": self.store.settings.runtime.max_retained_sessions,

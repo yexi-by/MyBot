@@ -23,18 +23,18 @@ export const conversationCopyParts: ConversationCopyPart[] = [
   },
   {
     id: "model",
-    label: "会话模型",
-    description: "服务商、模型名称、思考等级、上下文预算、压缩目标与输入类型",
+    label: "会话模型与回落链",
+    description: "主模型、备用回落模型链、思考等级、上下文预算与输入类型",
   },
   {
-    id: "idle_compaction",
-    label: "闲时压缩与压缩模型",
-    description: "闲时压缩开关、触发条件与独立压缩模型",
+    id: "context",
+    label: "上下文与闲时压缩",
+    description: "压缩触发/目标比例、工具溢写上限、冷缓存瘦身与闲时深度压缩",
   },
   {
     id: "subagent",
     label: "子代理调度与模型",
-    description: "子代理并发上限、默认步数/超时、停滞阈值及独立子代理模型",
+    description: "子代理并发上限、默认步数/超时、停滞阈值及独立子代理模型链",
   },
   {
     id: "permissions",
@@ -88,10 +88,11 @@ export function conversationChanges(
 
   if (parts.includes("model")) {
     pushAll(["model"]);
+    pushAll(["fallback_models"]);
   }
 
-  if (parts.includes("idle_compaction")) {
-    pushAll(["idle_compaction"]);
+  if (parts.includes("context")) {
+    pushAll(["context"]);
   }
 
   if (parts.includes("subagent")) {
@@ -148,7 +149,11 @@ export interface ProviderUse extends ConversationRef {
   parts: string[];
 }
 
-/** 引用某个服务商的会话，以及引用它的是会话模型还是压缩模型。 */
+function listUsesProvider(raw: Json | undefined, provider: string): boolean {
+  return Array.isArray(raw) && raw.some((item) => object(item).provider === provider);
+}
+
+/** 引用某个服务商的会话，以及引用它的具体位置。 */
 export function providerUsage(
   config: ObjectValue,
   provider: string,
@@ -159,10 +164,18 @@ export function providerUsage(
     const conversation = getAt(config, ref.base);
     const parts = [
       ...(getAt(conversation, ["model", "provider"]) === provider ? ["会话模型"] : []),
-      ...(getAt(conversation, ["idle_compaction", "model", "provider"]) === provider
+      ...(listUsesProvider(getAt(conversation, ["fallback_models"]), provider)
+        ? ["回落模型"]
+        : []),
+      ...(getAt(conversation, ["context", "idle_compaction", "model", "provider"]) === provider ||
+      listUsesProvider(
+        getAt(conversation, ["context", "idle_compaction", "fallback_models"]),
+        provider,
+      )
         ? ["压缩模型"]
         : []),
-      ...(getAt(conversation, ["subagent", "model", "provider"]) === provider
+      ...(getAt(conversation, ["subagent", "model", "provider"]) === provider ||
+      listUsesProvider(getAt(conversation, ["subagent", "fallback_models"]), provider)
         ? ["子代理模型"]
         : []),
     ];

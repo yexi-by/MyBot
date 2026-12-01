@@ -17,7 +17,6 @@ from ..contracts import (
     JsonObject,
     JsonValue,
     NapCatConnection,
-    OrderedSet,
     ToolContext,
     ToolDefinition,
     remember_generated,
@@ -25,6 +24,7 @@ from ..contracts import (
 from ..providers import ModelSession, ProviderCoordinator
 from ..registry import ToolRegistry
 from ..session_view import project, scrub
+from ..settings import ModelEndpoint
 from ..skills import SKILL_TOOL_NAME, discover_skills
 from .dag import (
     _topological_order,
@@ -256,7 +256,7 @@ class SubagentManager:
                         "按需MCP工具目录": [
                             {"服务": server, "工具数": count} for server, count in deferred_mcp
                         ],
-                        "说明": "调用 qq__search_tools（传关键词或 category='mcp.<服务名>'）加载对应工具。",
+                        "说明": "调用 qq__search_tools（传关键词或 category='mcp.<服务名>'）查看定义，再用 qq__call_tool 调用。",
                     },
                     ensure_ascii=False,
                 ),
@@ -287,10 +287,10 @@ class SubagentManager:
             )
             return True
         store = self.get_store()
-        endpoint = store.settings.subagent_endpoint(
+        endpoints = store.settings.subagent_endpoints(
             record.scope, reasoning_effort=record.reasoning_effort
         )
-        if endpoint is None:
+        if not endpoints:
             record.state = "failed"
             record.error = "当前会话未配置有效模型"
             record.finished_at = time.time()
@@ -304,6 +304,10 @@ class SubagentManager:
                 **({"workflow_id": record.workflow_id} if record.workflow_id else {}),
             )
             return False
+        endpoint = next(
+            (ep for ep in endpoints if self.provider_coordinator.is_available(ep)),
+            endpoints[0],
+        )
 
         tool_filter = _build_profile_filter(record.profile, record.tool_categories)
         prompt_payload: JsonObject = {
@@ -333,6 +337,7 @@ class SubagentManager:
         )
         session.default_request_kind = "subagent"
         session.coordinator = self.provider_coordinator
+        session.spill_store = record.spill_store
         session.media_limit = store.settings.napcat.media_max_bytes
         self._inject_background(session, record.scope, tool_filter)
 
@@ -503,7 +508,6 @@ class SubagentManager:
             reasoning_effort=request.reasoning_effort,
             depends_on_ids=tuple(dep_ids),
             wake_policy=request.wake_policy,
-            discovered_tools=OrderedSet(context.discovered_tools),
             read_workspace=context.read_workspace,
             write_workspace=context.write_workspace,
             fallback_napcat=context.napcat,
@@ -598,7 +602,6 @@ class SubagentManager:
                 depends_on_ids=dep_ids,
                 depends_on_keys=dep_keys,
                 wake_policy="silent",
-                discovered_tools=OrderedSet(context.discovered_tools),
                 read_workspace=context.read_workspace,
                 write_workspace=context.write_workspace,
                 fallback_napcat=context.napcat,
@@ -957,6 +960,11 @@ class SubagentManager:
             return "当前会话已关闭子代理权限"
         return None
 
+    def _subagent_endpoints(self, record: SubagentRecord) -> list[ModelEndpoint]:
+        return self.get_store().settings.subagent_endpoints(
+            record.scope, reasoning_effort=record.reasoning_effort
+        )
+
     def _child_context(self, record: SubagentRecord) -> ToolContext:
         assert record.fallback_napcat is not None
         live_napcat = _LiveNapCat(self.get_napcat, record.scope.bot_id, record.fallback_napcat)
@@ -965,7 +973,7 @@ class SubagentManager:
             turn_id=record.id,
             napcat=live_napcat,
             cancelled=lambda: record.cancel_requested or self.closed,
-            discovered_tools=record.discovered_tools,
+            spill_store=record.spill_store,
             read_workspace=record.read_workspace,
             write_workspace=record.write_workspace,
             is_subagent=True,

@@ -278,7 +278,7 @@ async def test_empty_summary_retries_atomically_with_its_selected_protocol(
         session.add_background("历史资料" * 300)
         session.on_request_event = events.append
         if idle:
-            before, after = await session.compact_idle(
+            before, after, _model = await session.compact_idle(
                 ModelEndpoint(
                     protocol=protocol, model="summary", max_context_tokens=4096, max_retries=1
                 ),

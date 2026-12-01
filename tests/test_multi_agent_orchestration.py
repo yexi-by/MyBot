@@ -1271,17 +1271,24 @@ async def test_mcp_auto_defer_threshold_eager_tools_and_runtime_background_hint(
     names = {str(d["name"]) for d in defs}
     assert "mcp__firecrawl__tool_0" in names
     assert "qq__search_tools" in names
+    assert "qq__call_tool" in names
     assert "mcp__firecrawl__tool_1" not in names
     assert registry.deferred_mcp_summary(scope) == [("firecrawl", 14)]
 
-    # 通过 qq__search_tools 按分类检索，自动加载到 discovered_tools
+    # 通过 qq__search_tools 按分类检索，返回参数 Schema 且绝不改写顶层工具定义前缀（静态工具表保缓存）
     search_res = await registry.execute(
         ctx, "qq__search_tools", {"category": "mcp.firecrawl", "query": "tool_7"}
     )
     assert search_res.status == "ok"
-    assert "mcp__firecrawl__tool_7" in ctx.discovered_tools
+    assert isinstance(search_res.data, dict)
+    tools_found = search_res.data.get("matched")
+    assert isinstance(tools_found, list) and any(
+        isinstance(item, dict) and item.get("name") == "mcp__firecrawl__tool_7"
+        for item in tools_found
+    )
     defs_after = registry.definitions(ctx)
-    assert "mcp__firecrawl__tool_7" in {str(d["name"]) for d in defs_after}
+    assert defs_after == defs
+    assert "mcp__firecrawl__tool_7" not in {str(d["name"]) for d in defs_after}
 
     # 主会话 AgentRuntime 在唤醒时自动将「按需MCP工具目录」注入背景
     seen_bodies: list[str] = []

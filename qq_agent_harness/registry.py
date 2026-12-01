@@ -1,4 +1,4 @@
-"""按群授权的完整工具定义与执行共用同一目录。"""
+"""按群授权的完整工具定义与执行共用同一目录；扩展工具采用静态代理调用以保持顶层工具前缀不可变。"""
 
 import asyncio
 import copy
@@ -21,19 +21,25 @@ from .contracts import (
 from .settings import HarnessSettings, Policy
 
 _SEARCH_TOOL_NAME = "qq__search_tools"
+_CALL_TOOL_NAME = "qq__call_tool"
+_READ_SPILL_TOOL_NAME = "qq__read_spill"
+META_TOOL_NAMES = frozenset({_SEARCH_TOOL_NAME, _CALL_TOOL_NAME, _READ_SPILL_TOOL_NAME})
+_MAX_FULL_SCHEMAS_PER_SEARCH = 8
+_MAX_INLINE_SCHEMAS_EMPTY_QUERY = 8
+
 _SEARCH_TOOL_DEFINITION: JsonObject = {
     "name": _SEARCH_TOOL_NAME,
     "description": (
-        "搜索并加载未默认展示的扩展工具（如群管禁言/踢人/设管理员、发群公告、群待办、"
-        "群相册、群文件管理、加群审批、收藏表情、修改头像或资料，以及按需加载的 MCP 工具）。"
-        "传入关键词或分类查找并解锁工具；留空列出当前会话全部可用扩展工具。"
+        "搜索未在顶层直接展示的扩展工具（如群管禁言/踢人/设管理员、发群公告、群待办、"
+        "群相册、群文件管理、加群审批、账号资料，以及按需延迟加载的 MCP 工具）。"
+        "返回匹配工具的参数定义，随后通过 qq__call_tool 调用；留空列出扩展工具索引。"
     ),
     "parameters": {
         "type": "object",
         "properties": {
             "query": {
                 "type": "string",
-                "description": "搜索关键词（如“禁言”“公告”“scrape”）；留空列出全部扩展工具",
+                "description": "搜索关键词（如“禁言”“公告”“scrape”）；留空返回可用扩展工具目录",
             },
             "category": {
                 "type": "string",
@@ -43,6 +49,63 @@ _SEARCH_TOOL_DEFINITION: JsonObject = {
         "additionalProperties": False,
     },
 }
+
+_CALL_TOOL_DEFINITION: JsonObject = {
+    "name": _CALL_TOOL_NAME,
+    "description": (
+        "调用通过 qq__search_tools 查找到的扩展工具或延迟 MCP 工具。"
+        "不会改动顶层工具列表，支持只读并发与完整权限校验。"
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "name": {
+                "type": "string",
+                "minLength": 1,
+                "description": "目标工具完整名称（如 qq__set_group_ban 或 mcp__firecrawl__firecrawl_search）",
+            },
+            "arguments": {
+                "type": "object",
+                "description": "传给目标工具的 JSON 参数对象；无参数时可传 {} 或省略",
+            },
+        },
+        "required": ["name"],
+        "additionalProperties": False,
+    },
+}
+
+_READ_SPILL_TOOL_DEFINITION: JsonObject = {
+    "name": _READ_SPILL_TOOL_NAME,
+    "description": "按字符偏移分段读取此前超长被截断转存的完整工具输出（传入回执中的 spill_id）。",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "spill_id": {
+                "type": "string",
+                "minLength": 1,
+                "description": "截断回执中返回的 spill_id",
+            },
+            "offset": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "起始字符偏移，默认 0",
+            },
+            "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 16000,
+                "description": "本次读取的最大字符数（1–16000，默认 4000）",
+            },
+        },
+        "required": ["spill_id"],
+        "additionalProperties": False,
+    },
+}
+
+
+def _short_desc(text: str, limit: int = 140) -> str:
+    cleaned = " ".join(text.split())
+    return cleaned if len(cleaned) <= limit else cleaned[:limit] + "…"
 
 
 def _match_score(haystack: str, raw_query: str, terms: list[str]) -> int:
@@ -143,6 +206,7 @@ class ToolRegistry:
         *,
         tool_filter: Callable[[ToolDefinition], bool] | None = None,
     ) -> list[JsonObject]:
+        """返回会话期间严格静态不变的顶层工具定义，保护上游 KV 前缀缓存。"""
         result: list[JsonObject] = []
         has_deferred = False
         for name in sorted(self.tools):
@@ -155,23 +219,56 @@ class ToolRegistry:
                 has_deferred = True
                 continue
             result.append(self.definition(tool, context.scope))
-        if has_deferred and _SEARCH_TOOL_NAME not in self.tools:
-            result.append(copy.deepcopy(_SEARCH_TOOL_DEFINITION))
-        # 按需解锁的工具保持首次解锁顺序追加在常驻列表末尾，避免打断提示缓存前缀。
-        seen_discovered: set[str] = set()
-        for name in context.discovered_tools:
-            if name in seen_discovered:
-                continue
-            seen_discovered.add(name)
-            tool = self.tools.get(name)
-            if (
-                tool is not None
-                and tool.deferred
-                and (tool_filter is None or tool_filter(tool))
-                and self.permitted(context.scope, tool)[0]
-            ):
-                result.append(self.definition(tool, context.scope))
+        if has_deferred:
+            if _SEARCH_TOOL_NAME not in self.tools:
+                result.append(copy.deepcopy(_SEARCH_TOOL_DEFINITION))
+            if _CALL_TOOL_NAME not in self.tools:
+                result.append(copy.deepcopy(_CALL_TOOL_DEFINITION))
+        if context.spill_store is not None and _READ_SPILL_TOOL_NAME not in self.tools:
+            result.append(copy.deepcopy(_READ_SPILL_TOOL_DEFINITION))
         return result
+
+    def is_concurrency_safe(
+        self,
+        name: str,
+        arguments: JsonObject,
+        *,
+        tool_filter: Callable[[ToolDefinition], bool] | None = None,
+    ) -> bool:
+        if name in (_SEARCH_TOOL_NAME, _READ_SPILL_TOOL_NAME) and name not in self.tools:
+            return True
+        if name == _CALL_TOOL_NAME and name not in self.tools:
+            target_name = arguments.get("name")
+            if not isinstance(target_name, str) or not target_name.strip():
+                return False
+            tool = self.tools.get(target_name.strip())
+            if tool is None or not tool.concurrency_safe:
+                return False
+            return tool_filter is None or tool_filter(tool)
+        tool = self.tools.get(name)
+        if tool is None or not tool.concurrency_safe:
+            return False
+        return tool_filter is None or tool_filter(tool)
+
+    def is_disallowed_by_filter(
+        self,
+        name: str,
+        arguments: JsonObject,
+        *,
+        tool_filter: Callable[[ToolDefinition], bool] | None = None,
+    ) -> bool:
+        if tool_filter is None:
+            return False
+        if name in (_SEARCH_TOOL_NAME, _READ_SPILL_TOOL_NAME) and name not in self.tools:
+            return False
+        if name == _CALL_TOOL_NAME and name not in self.tools:
+            target_name = arguments.get("name")
+            if not isinstance(target_name, str) or not target_name.strip():
+                return False
+            target = self.tools.get(target_name.strip())
+            return target is not None and not tool_filter(target)
+        tool = self.tools.get(name)
+        return tool is None or not tool_filter(tool)
 
     def _search_tools(
         self,
@@ -211,9 +308,7 @@ class ToolRegistry:
         ]
         deferred_tools = [tool for tool in permitted_tools if tool.deferred]
         if not query and not category:
-            if len(deferred_tools) <= 15:
-                for tool in deferred_tools:
-                    context.discovered_tools.add(tool.name)
+            if len(deferred_tools) <= _MAX_INLINE_SCHEMAS_EMPTY_QUERY:
                 return ToolResult.success(
                     {
                         "matched": [
@@ -225,6 +320,7 @@ class ToolRegistry:
                             for tool in deferred_tools
                         ],
                         "total_matched": len(deferred_tools),
+                        "usage": "使用 qq__call_tool(name=..., arguments={...}) 调用以上扩展工具。",
                     }
                 )
             return ToolResult.success(
@@ -234,11 +330,12 @@ class ToolRegistry:
                             "name": tool.name,
                             "title": tool.title or tool.name,
                             "category": tool.category,
-                            "description": tool.description,
+                            "description": _short_desc(tool.description),
                         }
                         for tool in deferred_tools
                     ],
                     "total_available": len(deferred_tools),
+                    "usage": "请传入更具体的 query 关键词查看对应工具完整参数，再用 qq__call_tool 调用。",
                 }
             )
         scored: list[tuple[int, ToolDefinition]] = []
@@ -257,20 +354,35 @@ class ToolRegistry:
                 scored.append((score, tool))
         scored.sort(key=lambda item: (-item[0], not item[1].deferred, item[1].name))
         matched = [tool for _, tool in scored]
-        for tool in matched:
-            if tool.deferred:
-                context.discovered_tools.add(tool.name)
+        full_slice = matched[:_MAX_FULL_SCHEMAS_PER_SEARCH]
+        overflow = matched[_MAX_FULL_SCHEMAS_PER_SEARCH:]
         payload: JsonObject = {
             "matched": [
                 {
                     **self.definition(tool, context.scope),
                     "title": tool.title or tool.name,
                     "category": tool.category,
+                    "deferred": tool.deferred,
                 }
-                for tool in matched
+                for tool in full_slice
             ],
-            "total_matched": len(scored),
+            "total_matched": len(matched),
+            "usage": "扩展工具请通过 qq__call_tool(name=..., arguments={...}) 调用。",
         }
+        if overflow:
+            payload["more_tools"] = [
+                {
+                    "name": tool.name,
+                    "title": tool.title or tool.name,
+                    "category": tool.category,
+                    "description": _short_desc(tool.description),
+                }
+                for tool in overflow
+            ]
+            payload["hint"] = (
+                f"共匹配 {len(matched)} 项，已展开前 {len(full_slice)} 项完整参数；"
+                "如需其余工具的完整参数，请用更精确的 query 关键词检索。"
+            )
         if not matched:
             payload["available_tools"] = [
                 {
@@ -281,6 +393,72 @@ class ToolRegistry:
                 for tool in deferred_tools
             ]
         return ToolResult.success(payload)
+
+    async def _call_tool(
+        self,
+        context: ToolContext,
+        arguments: JsonObject,
+        *,
+        tool_filter: Callable[[ToolDefinition], bool] | None = None,
+    ) -> ToolResult:
+        if context.cancelled():
+            return ToolResult(status="cancelled", message="本轮已停止")
+        unknown_keys = set(arguments) - {"name", "arguments"}
+        raw_name = arguments.get("name")
+        raw_args = arguments.get("arguments", {})
+        if (
+            unknown_keys
+            or not isinstance(raw_name, str)
+            or not raw_name.strip()
+            or (raw_args is not None and not isinstance(raw_args, dict))
+        ):
+            return ToolResult(
+                status="error",
+                error_type="InvalidArguments",
+                message="参数格式无效：需要非空字符串 name 和可选 JSON 对象 arguments",
+                data={"tool": _CALL_TOOL_NAME, "schema": _CALL_TOOL_DEFINITION["parameters"]},
+            )
+        target_name = raw_name.strip()
+        if target_name in META_TOOL_NAMES and target_name not in self.tools:
+            return ToolResult.failure("不能通过 qq__call_tool 递归调用元工具", "InvalidArguments")
+        target_args: JsonObject = dict(raw_args) if isinstance(raw_args, dict) else {}
+        return await self.execute(context, target_name, target_args, tool_filter=tool_filter)
+
+    @staticmethod
+    def _read_spill(context: ToolContext, arguments: JsonObject) -> ToolResult:
+        if context.cancelled():
+            return ToolResult(status="cancelled", message="本轮已停止")
+        if context.spill_store is None:
+            return ToolResult.failure("当前会话未启用工具输出溢写缓冲", "ToolUnavailable")
+        unknown_keys = set(arguments) - {"spill_id", "offset", "limit"}
+        spill_id = arguments.get("spill_id")
+        raw_offset = arguments.get("offset", 0)
+        raw_limit = arguments.get("limit", 4000)
+        if (
+            unknown_keys
+            or not isinstance(spill_id, str)
+            or not spill_id.strip()
+            or not isinstance(raw_offset, int)
+            or isinstance(raw_offset, bool)
+            or raw_offset < 0
+            or not isinstance(raw_limit, int)
+            or isinstance(raw_limit, bool)
+            or raw_limit < 1
+            or raw_limit > 16000
+        ):
+            return ToolResult(
+                status="error",
+                error_type="InvalidArguments",
+                message="参数格式无效：需要 spill_id（非空字符串）、offset（>=0）与 limit（1–16000）",
+                data={"tool": _READ_SPILL_TOOL_NAME, "schema": _READ_SPILL_TOOL_DEFINITION["parameters"]},
+            )
+        chunk = context.spill_store.read(spill_id.strip(), offset=raw_offset, limit=raw_limit)
+        if chunk is None:
+            return ToolResult.failure(
+                f"未找到溢写输出 {spill_id.strip()}（可能不存在或已因容量回收）",
+                "NotFound",
+            )
+        return ToolResult.success(chunk)
 
     def definition(self, tool: ToolDefinition, scope: ConversationScope) -> JsonObject:
         parameters = compact_schema(tool.parameters)
@@ -380,6 +558,10 @@ class ToolRegistry:
     ) -> ToolResult:
         if name == _SEARCH_TOOL_NAME and name not in self.tools:
             return self._search_tools(context, arguments, tool_filter=tool_filter)
+        if name == _CALL_TOOL_NAME and name not in self.tools:
+            return await self._call_tool(context, arguments, tool_filter=tool_filter)
+        if name == _READ_SPILL_TOOL_NAME and name not in self.tools:
+            return self._read_spill(context, arguments)
         tool = self.tools.get(name)
         if not tool:
             return ToolResult.failure("工具不存在，请使用当前提供的工具", "ToolNotFound")
@@ -393,8 +575,6 @@ class ToolRegistry:
             return ToolResult.failure(reason, "PermissionDenied")
         if context.cancelled():
             return ToolResult(status="cancelled", message="本轮已停止")
-        if tool.deferred:
-            context.discovered_tools.add(name)
         policy = self.policy(context.scope)
         args = copy.deepcopy(arguments)
         target = context.scope
@@ -518,7 +698,7 @@ class ToolRegistry:
         *,
         tool_filter: Callable[[ToolDefinition], bool] | None = None,
     ) -> list[tuple[str, int]]:
-        """汇总当前会话中处于按需懒加载状态的 MCP 服务名及其工具数量。"""
+        """汇总当前会话中处于静态延迟代理状态的 MCP 服务名及其工具数量。"""
         counts: dict[str, int] = {}
         for tool in self.tools.values():
             if not tool.deferred or not tool.category.startswith("mcp."):

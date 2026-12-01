@@ -72,6 +72,7 @@ import {
 import { getAt, object } from "../lib/types";
 import type {
   Activity,
+  ProvidersHealth,
   RetainedSession,
   SubagentSummary,
   TimerItem,
@@ -251,7 +252,11 @@ function ContextMeter({ context, showSource = false }: { context: TurnContext; s
       />
       <span className="tiny muted num">
         上下文 {formatNumber(used)} / {formatNumber(max)} token
+        {context.conversation_tokens !== undefined && context.tools_tokens !== undefined
+          ? `（对话 ${formatNumber(context.conversation_tokens)} + 工具 ${formatNumber(context.tools_tokens)}）`
+          : ""}
         {hitRatio > 0 ? ` · 缓存 ${hitRatio}%` : ""}
+        {context.epoch && context.epoch > 1 ? ` · Epoch ${context.epoch}` : ""}
         {showSource && context.usage_source
           ? " · " + (usageSources[context.usage_source] ?? context.usage_source)
           : ""}
@@ -832,6 +837,80 @@ function QuickSessionList({ sessions, turns }: { sessions: RetainedSession[]; tu
   );
 }
 
+function ProviderHealthCard({ health }: { health?: ProvidersHealth }) {
+  const models = health?.models ?? [];
+  const endpoints = Object.entries(health?.endpoints ?? {});
+  if (!models.length && !endpoints.length) return null;
+  const openCount = models.filter((item) => item.state === "open").length;
+  return (
+    <section className="card">
+      <header className="card-header">
+        <div className="grow">
+          <h2>模型熔断与并发健康</h2>
+          <p className="card-subtitle">
+            按（端点, 模型）独立追踪日配额耗尽、限流冷却与熔断探针；配额耗尽时自动快速切换回落链。
+          </p>
+        </div>
+        {openCount > 0 ? (
+          <Badge tone="danger">{openCount} 个模型熔断中</Badge>
+        ) : (
+          <Badge tone="success">全部健康</Badge>
+        )}
+      </header>
+      <ul className="turns">
+        {models.map((item) => {
+          const badgeTone: Tone =
+            item.state === "open"
+              ? "danger"
+              : item.state === "half_open" || item.cooldown_remaining > 0
+                ? "warning"
+                : "success";
+          const badgeText =
+            item.state === "open"
+              ? "已熔断"
+              : item.state === "half_open"
+                ? "半开探测"
+                : item.cooldown_remaining > 0
+                  ? "短冷却"
+                  : "正常";
+          const ep = health?.endpoints[item.endpoint];
+          return (
+            <li className="turn" key={item.endpoint + "::" + item.model}>
+              <QQAvatar kind="icon" icon={Gauge} name={item.model || item.endpoint} size="md" tone={badgeTone} />
+              <div className="turn-main">
+                <div className="turn-title">
+                  <span className="mono">
+                    {item.provider ? item.provider + " / " : ""}
+                    {item.model || "*"}
+                  </span>
+                  <Badge tone={badgeTone}>{badgeText}</Badge>
+                  {item.reason && <span className="tiny muted">{item.reason}</span>}
+                </div>
+                <div className="turn-meta muted">
+                  <span className="mono">{item.endpoint}</span>
+                  {item.cooldown_remaining > 0
+                    ? ` · 距下次探测 ${formatDuration(item.cooldown_remaining)}`
+                    : ""}
+                  {item.reset_at && item.reset_at > Date.now() / 1000
+                    ? ` · 预计恢复 ${formatClock(item.reset_at)}`
+                    : ""}
+                  {ep
+                    ? ` · 并发 ${ep.active}/${ep.limit > 0 ? ep.limit : "∞"}${ep.queued > 0 ? `（排队 ${ep.queued}）` : ""}`
+                    : ""}
+                </div>
+              </div>
+              <span />
+              <span className="tiny muted num">
+                {item.consecutive_failures > 0 ? `连续失败 ${item.consecutive_failures} 次` : ""}
+              </span>
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
+
 export function OverviewPage() {
   const runtime = useResource(runtimeResource, 3000);
   const data = runtime.data;
@@ -887,6 +966,7 @@ export function OverviewPage() {
               <p className="card-empty">当前没有进行中的对话。被唤醒的会话会在这里显示进度和上下文用量。</p>
             )}
           </section>
+          <ProviderHealthCard health={data?.providers_health} />
           <ActiveWorkflows workflows={data?.workflows ?? []} />
           <ActiveSubagents subagents={data?.subagents ?? []} />
           <ActiveTimers timers={data?.timers ?? []} />

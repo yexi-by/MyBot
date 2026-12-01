@@ -22,7 +22,7 @@ from qq_agent_harness.image import CATEGORY_LABELS as IMAGE_CATEGORIES
 from qq_agent_harness.image import build_tools as build_image_tools
 from qq_agent_harness.napcat import MediaReader
 from qq_agent_harness.napcat import build_tools as build_qq_tools
-from qq_agent_harness.providers import ModelSession, ResponseGroup, ToolCall
+from qq_agent_harness.providers import ModelSession, ToolCall
 from qq_agent_harness.registry import ToolRegistry
 from qq_agent_harness.runtime import ConversationSession
 from qq_agent_harness.settings import (
@@ -179,7 +179,7 @@ async def test_text_to_image_forwards_parameters_attaches_multimodal_and_sends_t
         "wake",
     )
     call = ToolCall(id="call-1", name="image__generate", arguments={"prompt": "画一只太空橘猫"})
-    session._groups.append(ResponseGroup(items=[], expected={"call-1"}, calls=[call]))
+    session.ledger.register_group([call])
     session.result(call, result)
     session.flush_media()
     assert any(

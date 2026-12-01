@@ -41,8 +41,10 @@ import { confirm, toast } from "../lib/ui";
 import type { Route } from "../routes";
 import {
   compactionModelSection,
+  contextSection,
   conversationEntries,
   defaultConversation,
+  defaultModelChoice,
   idleCompactionSection,
   limitsSection,
   promptsSection,
@@ -56,6 +58,165 @@ type ConversationRoute = Extract<Route, { page: "conversations" }>;
 const groupIdPattern = /^\d{5,15}$/;
 const allCopyParts = () => conversationCopyParts.map((part) => part.id);
 const refKey = (ref: ConversationRef) => ref.base.join(":");
+
+/** 模型回落链编辑器：主模型配额耗尽或熔断时按顺序自动切换。 */
+function FallbackModelsCard({
+  base,
+  title = "备用回落模型链",
+  description = "主模型触发日配额耗尽、熔断或重试耗尽时，按从上到下顺序自动无缝切换，不丢弃当前唤醒。",
+}: {
+  base: Path;
+  title?: string;
+  description?: string;
+}) {
+  const { draft } = useConfig();
+  const raw = getAt(draft, base);
+  const items = Array.isArray(raw) ? raw.map((item) => object(item)) : [];
+  const providerNames = Object.keys(object(draft.providers));
+  const providerOptions = providerNames.map((name) => ({ value: name, label: name }));
+  const reasoningOptions = [
+    { value: "", label: "不发送（使用接口默认）" },
+    ...["none", "minimal", "low", "medium", "high", "xhigh", "max"].map((v) => ({
+      value: v,
+      label: v,
+    })),
+  ];
+
+  const updateList = (next: ObjectValue[]) => change(base, next);
+  const addItem = () => {
+    const firstProvider = providerNames[0] ?? "";
+    updateList([...items, { ...defaultModelChoice(), provider: firstProvider }]);
+  };
+  const removeItem = (idx: number) => updateList(items.filter((_, i) => i !== idx));
+  const moveItem = (idx: number, delta: number) => {
+    const target = idx + delta;
+    if (target < 0 || target >= items.length) return;
+    const copy = [...items];
+    const [picked] = copy.splice(idx, 1);
+    copy.splice(target, 0, picked);
+    updateList(copy);
+  };
+  const patchItem = (idx: number, key: string, value: string | number | null) => {
+    const copy = items.map((item, i) => (i === idx ? { ...item, [key]: value } : item));
+    updateList(copy);
+  };
+
+  return (
+    <section className="card" id="section-fallback-models">
+      <header className="card-header">
+        <div className="grow">
+          <h2>{title}</h2>
+          <p className="card-subtitle">{description}</p>
+        </div>
+        <Button size="sm" icon={Plus} disabled={!providerNames.length} onClick={addItem}>
+          添加备用模型
+        </Button>
+      </header>
+      {items.length ? (
+        <div className="stack" style={{ padding: "12px 16px 16px" }}>
+          {items.map((item, idx) => {
+            const prov = typeof item.provider === "string" ? item.provider : "";
+            const name = typeof item.name === "string" ? item.name : "";
+            const effort = typeof item.reasoning_effort === "string" ? item.reasoning_effort : "";
+            const maxCtx =
+              typeof item.max_context_tokens === "number" ? item.max_context_tokens : 128000;
+            return (
+              <div
+                key={idx}
+                className="stack"
+                style={{
+                  padding: "12px",
+                  borderRadius: "var(--radius-md)",
+                  border: "1px solid var(--border)",
+                }}
+              >
+                <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
+                  <span className="small muted">第 {idx + 1} 顺位回落模型</span>
+                  <div className="row">
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={idx === 0}
+                      onClick={() => moveItem(idx, -1)}
+                    >
+                      上移
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={idx === items.length - 1}
+                      onClick={() => moveItem(idx, 1)}
+                    >
+                      下移
+                    </Button>
+                    <IconButton
+                      icon={Trash2}
+                      label="删除备用模型"
+                      onClick={() => removeItem(idx)}
+                    />
+                  </div>
+                </div>
+                <div
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))",
+                    gap: "10px",
+                  }}
+                >
+                  <label className="field-stacked">
+                    <span className="field-label">服务商</span>
+                    <Combobox
+                      label="备用服务商"
+                      value={prov}
+                      onChange={(val) => patchItem(idx, "provider", val)}
+                      options={providerOptions}
+                      placeholder="选择服务商"
+                    />
+                  </label>
+                  <label className="field-stacked">
+                    <span className="field-label">模型名称</span>
+                    <input
+                      className="input mono"
+                      value={name}
+                      placeholder="例如 gemini-2.5-flash"
+                      onChange={(event) => patchItem(idx, "name", event.target.value)}
+                    />
+                  </label>
+                  <label className="field-stacked">
+                    <span className="field-label">思考等级</span>
+                    <Combobox
+                      label="思考等级"
+                      value={effort}
+                      onChange={(val) => patchItem(idx, "reasoning_effort", val || null)}
+                      options={reasoningOptions}
+                    />
+                  </label>
+                  <label className="field-stacked">
+                    <span className="field-label">上下文预算 (token)</span>
+                    <input
+                      className="input mono"
+                      type="number"
+                      min={4096}
+                      value={maxCtx}
+                      onChange={(event) => {
+                        const parsed = Number(event.target.value);
+                        if (Number.isFinite(parsed)) patchItem(idx, "max_context_tokens", Math.trunc(parsed));
+                      }}
+                    />
+                  </label>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      ) : (
+        <p className="card-empty">
+          尚未配置备用模型。添加后主模型触发配额耗尽或熔断时会自动无缝切换。
+        </p>
+      )}
+    </section>
+  );
+}
 
 /** 会话当前选择的模型名称，用于列表和选择器中的说明。 */
 function modelName(config: ObjectValue, base: Path) {
@@ -628,14 +789,15 @@ function ConversationDetail({ route }: { route: ConversationRoute }) {
   const title = kind === "private" ? "私聊" : groupTitle(route.id, groups);
   const label = kind === "private" ? "私聊" : "群 " + route.id;
   const model = object(conversation.model);
-  const idle = object(conversation.idle_compaction);
+  const ctxCfg = object(conversation.context);
+  const idle = object(ctxCfg.idle_compaction);
   const compactor = object(idle.model);
   const subagentCfg = object(conversation.subagent);
   const subagentModel = object(subagentCfg.model);
   const hasProviders = Object.keys(object(state.draft.providers)).length > 0;
   const budget = typeof model.max_context_tokens === "number" ? model.max_context_tokens : 0;
-  const target =
-    typeof model.compaction_target_percent === "number" ? model.compaction_target_percent : 0;
+  const triggerPct = typeof ctxCfg.trigger_percent === "number" ? ctxCfg.trigger_percent : 80;
+  const targetPct = typeof ctxCfg.target_percent === "number" ? ctxCfg.target_percent : 40;
   const personaFile =
     typeof conversation.persona_file === "string" && conversation.persona_file.trim()
       ? conversation.persona_file.trim()
@@ -676,8 +838,8 @@ function ConversationDetail({ route }: { route: ConversationRoute }) {
     ...(kind === "group" ? [{ id: "section-wake", label: "唤醒" }] : []),
     { id: "section-limits", label: "限制" },
     { id: "section-prompts", label: "提示词" },
-    { id: "section-session-model", label: "模型" },
-    { id: "section-idle-compaction", label: "闲时压缩" },
+    { id: "section-session-model", label: "模型与回落" },
+    { id: "section-context", label: "上下文与压缩" },
     { id: "section-subagent", label: "子代理" },
     { id: "section-permissions", label: "能力权限" },
   ];
@@ -869,20 +1031,40 @@ function ConversationDetail({ route }: { route: ConversationRoute }) {
           base={[...base, "model"]}
           helpFor={{
             max_context_tokens: budget
-              ? "达到 " +
-                formatNumber(Math.floor((budget * 80) / 100)) +
-                " token（80%）时压缩旧资料。不要超过模型的总上下文长度；设得更小会更早压缩，每次唤醒发送的内容也更少。"
+              ? "按当前上下文策略，达到 " +
+                formatNumber(Math.floor((budget * triggerPct) / 100)) +
+                " token（" +
+                triggerPct +
+                "%）时触发压缩，目标压至 " +
+                formatNumber(Math.floor((budget * targetPct) / 100)) +
+                " token（" +
+                targetPct +
+                "%）。"
               : undefined,
-            compaction_target_percent:
-              budget && target
-                ? "达到预算的 80% 时，用会话模型把旧资料压缩到约 " +
-                  formatNumber(Math.floor((budget * target) / 100)) +
-                  " token。"
+          }}
+        />
+        <FallbackModelsCard base={[...base, "fallback_models"]} />
+        <ConfigSection
+          def={contextSection}
+          base={[...base, "context"]}
+          helpFor={{
+            trigger_percent:
+              budget && triggerPct
+                ? "达到约 " + formatNumber(Math.floor((budget * triggerPct) / 100)) + " token 时触发轮内压缩。"
+                : undefined,
+            target_percent:
+              budget && targetPct
+                ? "压缩后将上下文降至约 " +
+                  formatNumber(Math.floor((budget * targetPct) / 100)) +
+                  " token（须低于触发阈值）。"
                 : undefined,
           }}
         />
-        <ConfigSection def={idleCompactionSection} base={[...base, "idle_compaction"]} />
-        <ConfigSection def={compactionModelSection} base={[...base, "idle_compaction", "model"]} />
+        <ConfigSection def={idleCompactionSection} base={[...base, "context", "idle_compaction"]} />
+        <ConfigSection
+          def={compactionModelSection}
+          base={[...base, "context", "idle_compaction", "model"]}
+        />
         <ConfigSection def={subagentSection} base={[...base, "subagent"]} />
         <ConfigSection def={subagentModelSection} base={[...base, "subagent", "model"]} />
 

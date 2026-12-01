@@ -71,7 +71,14 @@ class ActionSpec:
 
 # 只有明确列在目录中的业务动作可被调用；不能从模型输入选择原始 action。
 ACTION_SPECS = (
-    ActionSpec("get_login_info", "查询机器人账号的 QQ 号与昵称", a.Empty, "account", "account"),
+    ActionSpec(
+        "get_login_info",
+        "查询机器人账号的 QQ 号与昵称",
+        a.Empty,
+        "account",
+        "account",
+        deferred=True,
+    ),
     ActionSpec("get_status", "查询 QQ 在线状态", a.Empty, "account", "account", deferred=True),
     ActionSpec(
         "get_robot_uin_range",
@@ -103,7 +110,7 @@ ACTION_SPECS = (
     ActionSpec(
         "can_send_record", "检查当前是否支持发送语音", a.Empty, "account", "account", deferred=True
     ),
-    ActionSpec("get_friend_list", "获取好友列表", a.Fresh, "contacts", "account"),
+    ActionSpec("get_friend_list", "获取好友列表", a.Fresh, "contacts", "account", deferred=True),
     ActionSpec(
         "get_friends_with_category",
         "获取按分组整理的好友列表",
@@ -128,7 +135,9 @@ ACTION_SPECS = (
         "account",
         deferred=True,
     ),
-    ActionSpec("get_group_list", "获取机器人加入的群列表", a.Fresh, "account", "account"),
+    ActionSpec(
+        "get_group_list", "获取机器人加入的群列表", a.Fresh, "account", "account", deferred=True
+    ),
     ActionSpec(
         "get_group_info",
         "查询群名称、人数、容量和群主 QQ 号",
@@ -147,6 +156,7 @@ ACTION_SPECS = (
         "查询群主 QQ 号、群介绍、加群问题和群规模",
         a.Empty,
         "groups",
+        deferred=True,
     ),
     ActionSpec("get_group_share_link", "获取当前群的分享链接", a.Empty, "groups", deferred=True),
     ActionSpec(
@@ -167,10 +177,26 @@ ACTION_SPECS = (
         a.UserFresh,
         "members",
         "account",
+        deferred=True,
     ),
-    ActionSpec("nc_get_user_status", "查询指定 QQ 号的在线状态", a.User, "members", "account"),
-    ActionSpec("get_group_honor_info", "查看群荣誉榜单（龙王、群聊之火等）", a.Honor, "groups"),
-    ActionSpec("get_essence_msg_list", "查看群精华消息列表", a.Empty, "messages"),
+    ActionSpec(
+        "nc_get_user_status",
+        "查询指定 QQ 号的在线状态",
+        a.User,
+        "members",
+        "account",
+        deferred=True,
+    ),
+    ActionSpec(
+        "get_group_honor_info",
+        "查看群荣誉榜单（龙王、群聊之火等）",
+        a.Honor,
+        "groups",
+        deferred=True,
+    ),
+    ActionSpec(
+        "get_essence_msg_list", "查看群精华消息列表", a.Empty, "messages", deferred=True
+    ),
     ActionSpec(
         "get_group_at_all_remain",
         "查看今日剩余 @全体成员 次数",
@@ -182,7 +208,7 @@ ACTION_SPECS = (
     ActionSpec(
         "get_group_signed_list", "查看当前群今日已打卡成员", a.Empty, "groups", deferred=True
     ),
-    ActionSpec("_get_group_notice", "查看群公告列表", a.Empty, "notices"),
+    ActionSpec("_get_group_notice", "查看群公告列表", a.Empty, "notices", deferred=True),
     ActionSpec(
         "get_group_system_msg",
         "查看当前群的加群申请与邀请通知",
@@ -223,12 +249,13 @@ ACTION_SPECS = (
         "groups",
         deferred=True,
     ),
-    ActionSpec("set_group_card", "修改群成员的群名片", a.MemberCard, "groups"),
+    ActionSpec("set_group_card", "修改群成员的群名片", a.MemberCard, "groups", deferred=True),
     ActionSpec(
         "set_group_special_title",
         "修改群成员的专属头衔",
         a.MemberTitle,
         "groups",
+        deferred=True,
     ),
     ActionSpec("set_group_name", "修改当前群名称", a.GroupName, "groups", deferred=True),
     ActionSpec(
@@ -239,7 +266,7 @@ ACTION_SPECS = (
         deferred=True,
     ),
     ActionSpec("set_group_leave", "退出或解散当前群", a.GroupLeave, "groups", deferred=True),
-    ActionSpec("set_group_sign", "在当前群签到打卡", a.Empty, "groups"),
+    ActionSpec("set_group_sign", "在当前群签到打卡", a.Empty, "groups", deferred=True),
     ActionSpec("_send_group_notice", "发布群公告", a.GroupNotice, "notices", deferred=True),
     ActionSpec("_del_group_notice", "删除指定群公告", a.NoticeId, "notices", deferred=True),
     ActionSpec(
@@ -247,6 +274,7 @@ ACTION_SPECS = (
         "将群消息设为精华消息",
         a.MessageId,
         "messages",
+        deferred=True,
         message_bound=True,
         inject_peer=False,
     ),
@@ -255,6 +283,7 @@ ACTION_SPECS = (
         "取消群消息的精华标记",
         a.MessageId,
         "messages",
+        deferred=True,
         message_bound=True,
         inject_peer=False,
     ),
@@ -264,7 +293,7 @@ ACTION_SPECS = (
         a.MessageId,
         "messages",
         "both",
-        False,
+        True,
         True,
         False,
     ),
@@ -274,7 +303,7 @@ ACTION_SPECS = (
         a.Reaction,
         "messages",
         "both",
-        False,
+        True,
         True,
         False,
     ),
@@ -295,9 +324,17 @@ ACTION_SPECS = (
         "files",
         deferred=True,
     ),
-    ActionSpec("get_group_root_files", "查看群文件根目录下的文件与文件夹", a.Empty, "files"),
-    ActionSpec("get_group_files_by_folder", "查看指定群文件夹内的文件列表", a.Folder, "files"),
-    ActionSpec("get_group_file_url", "获取群文件的下载链接", a.FileId, "files"),
+    ActionSpec(
+        "get_group_root_files", "查看群文件根目录下的文件与文件夹", a.Empty, "files", deferred=True
+    ),
+    ActionSpec(
+        "get_group_files_by_folder",
+        "查看指定群文件夹内的文件列表",
+        a.Folder,
+        "files",
+        deferred=True,
+    ),
+    ActionSpec("get_group_file_url", "获取群文件的下载链接", a.FileId, "files", deferred=True),
     ActionSpec(
         "create_group_file_folder",
         "在群文件中新建文件夹",
@@ -309,7 +346,7 @@ ACTION_SPECS = (
     ActionSpec("delete_group_folder", "删除指定的群文件夹", a.Folder, "files", deferred=True),
     ActionSpec("move_group_file", "移动群文件到指定目录", a.MoveFile, "files", deferred=True),
     ActionSpec("rename_group_file", "重命名群文件", a.RenameFile, "files", deferred=True),
-    ActionSpec("send_like", "给指定 QQ 号的资料卡点赞", a.Like, "contacts", "account"),
+    ActionSpec("send_like", "给指定 QQ 号的资料卡点赞", a.Like, "contacts", "account", deferred=True),
     ActionSpec(
         "set_friend_remark",
         "修改好友备注",
@@ -404,6 +441,7 @@ ACTION_SPECS = (
         "查询 QQ 群 AI 语音的角色声线 ID，拿到 character 后可在 send_message 中发 ai_voice",
         a.AICharacters,
         "media",
+        deferred=True,
     ),
     ActionSpec(
         "get_ai_record",

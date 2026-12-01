@@ -25,7 +25,7 @@ max_retained_sessions = 100
 max_retained_bytes = 268435456
 config_text_max_bytes = 2000000
 
-# 服务商只负责连接；模型在各会话的 model 和 idle_compaction.model 中选择。
+# 服务商只负责连接；模型、回落链与压缩策略在各会话内配置。
 [providers.default]
 protocol = "responses"
 base_url = "https://api.openai.com/v1"
@@ -33,7 +33,7 @@ api_key = ""
 timeout = 600.0
 idle_timeout = 120.0
 max_retries = 10
-max_concurrent_requests = 0
+max_concurrent_requests = 2
 stream = true
 store_supported = true
 
@@ -46,6 +46,8 @@ enabled = false
 keywords = []
 persona_file = "persona.md"
 knowledge_files = ["knowledge.md"]
+# 可选：主模型配额耗尽或熔断时按顺序自动回落的备用模型链。
+fallback_models = []
 
 # 会话模型；未填写模型名称时该会话不回复。
 [private.model]
@@ -53,30 +55,37 @@ provider = "default"
 name = ""
 # 思考等级未配置时不发送；按接口实际支持可选 none/minimal/low/medium/high/xhigh/max。
 # reasoning_effort = "high"
-# 上下文预算：达到 80% 时用会话模型把旧资料压缩到预算的 compaction_target_percent。
 max_context_tokens = 128000
-compaction_target_percent = 50
 modalities = ["text", "image"]
 
-# 闲时压缩：闲置 after_minutes 分钟且上下文不少于 min_tokens 时，
-# 把人格和知识库以外的全部内容压缩成一份摘要，不保留原文。
-[private.idle_compaction]
-enabled = false
-after_minutes = 10
-min_tokens = 16000
+# 上下文预算、工具入库溢写与冷缓存无损瘦身策略。
+[private.context]
+trigger_percent = 80
+target_percent = 40
+tool_output_max_chars = 6000
+cache_cold_seconds = 300
 
-# 压缩模型；provider 留空时使用会话模型。
-[private.idle_compaction.model]
+# 闲时深度压缩：先执行零开销冷缓存瘦身，闲置超过 after_minutes 且剩余对话仍 >= min_tokens 时压缩。
+[private.context.idle_compaction]
+enabled = false
+after_minutes = 60
+min_tokens = 80000
+keep_recent_turns = 2
+fallback_models = []
+
+# 压缩模型；provider 留空时沿用会话模型链并自动关闭思考等级。
+[private.context.idle_compaction.model]
 provider = ""
 name = ""
 max_context_tokens = 128000
 
-# 后台子代理与多节点编排默认参数；model 留空时继承当前会话模型。
+# 后台子代理与多节点编排默认参数；model 留空时继承当前会话模型链。
 [private.subagent]
 max_active = 4
 default_max_steps = 30
 default_timeout_seconds = 900.0
 stall_notice_seconds = 180.0
+fallback_models = []
 
 [private.subagent.model]
 provider = ""
@@ -120,4 +129,3 @@ timeout = 120.0
 max_retries = 3
 
 [image.headers]
-

@@ -1470,8 +1470,12 @@ function SessionSummary({
           />
           <span className="tiny muted num">
             上下文 {formatNumber(used)} / {formatNumber(max)} token
+            {context.conversation_tokens !== undefined && context.tools_tokens !== undefined
+              ? `（对话 ${formatNumber(context.conversation_tokens)} + 工具 ${formatNumber(context.tools_tokens)}）`
+              : ""}
             {context.cached_tokens ? ` · 本次命中缓存 ${formatNumber(context.cached_tokens)}` : ""}
             {context.reasoning_tokens ? ` · 推理 ${formatNumber(context.reasoning_tokens)}` : ""}
+            {context.epoch && context.epoch > 1 ? ` · Epoch ${context.epoch}` : ""}
             {context.usage_source ? " · " + (usageSources[context.usage_source] ?? context.usage_source) : ""}
           </span>
         </div>
@@ -1493,11 +1497,13 @@ function SessionSummary({
           </dd>
         </div>
         <div>
-          <dt>上下文减压 / 压缩</dt>
+          <dt>上下文瘦身 / 压缩</dt>
           <dd className="num">
             {context.compactions ?? 0} 次摘要
-            {(context.prunes ?? 0) > 0 && (
-              <span className="stat-note">预裁剪 {context.prunes} 次</span>
+            {((context.prunes ?? 0) > 0 || (context.spill_count ?? 0) > 0) && (
+              <span className="stat-note">
+                冷瘦身 {context.prunes ?? 0} · 溢写 {context.spill_count ?? 0}
+              </span>
             )}
           </dd>
         </div>
@@ -1809,8 +1815,12 @@ function SubagentSummaryCard({ detail }: { detail: SubagentDetail }) {
           />
           <span className="tiny muted num">
             上下文 {formatNumber(used)} / {formatNumber(max)} token
+            {context.conversation_tokens !== undefined && context.tools_tokens !== undefined
+              ? `（对话 ${formatNumber(context.conversation_tokens)} + 工具 ${formatNumber(context.tools_tokens)}）`
+              : ""}
             {context.cached_tokens ? ` · 本次命中缓存 ${formatNumber(context.cached_tokens)}` : ""}
             {context.reasoning_tokens ? ` · 推理 ${formatNumber(context.reasoning_tokens)}` : ""}
+            {context.epoch && context.epoch > 1 ? ` · Epoch ${context.epoch}` : ""}
             {context.usage_source ? " · " + (usageSources[context.usage_source] ?? context.usage_source) : ""}
           </span>
         </div>

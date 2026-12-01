@@ -393,7 +393,7 @@ async def test_all_authorized_tools_are_stable_across_rounds_and_wakes_until_rev
             assert [
                 (tool if protocol == "responses" else tool["function"])["name"]
                 for tool in definitions
-            ] == names
+            ] == [*names, "qq__read_spill"]
             store.settings.private.policy.tools[names[3]] = False
             detail = runtime.inspect(message("first").scope.key, since=None, session_id="")
             assert detail is not None and detail["available_tools"] == [
@@ -404,7 +404,7 @@ async def test_all_authorized_tools_are_stable_across_rounds_and_wakes_until_rev
                 (tool if protocol == "responses" else tool["function"])["name"]
                 for tool in bodies[4]["tools"]
             }
-            assert resumed == set(names) - {names[3]}
+            assert resumed == (set(names) - {names[3]}) | {"qq__read_spill"}
             assert len(dispatched) == 2
             assert all(item["last_outcome"] == "silent" for item in sessions(runtime))
         finally:
@@ -565,14 +565,14 @@ async def test_previous_turn_input_is_compactable_and_summary_survives_next_wake
     def respond(request):
         body = json.loads(request.content)
         bodies.append(body)
-        text = "SUMMARY_OF_FIRST_TURN" if "tools" not in body else "VISIBLE_FACT_" * 230
+        text = "SUMMARY_OF_FIRST_TURN" if "tools" not in body else "VISIBLE_FACT_" * 400
         return httpx.Response(200, json=answer(protocol, text))
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         session = ModelSession(
             ModelEndpoint(protocol=protocol, model="test", max_context_tokens=4096),
             "SYSTEM",
-            "FIRST_INPUT_" * 300,
+            "FIRST_INPUT_" * 500,
             client=client,
         )
         await session.step([])

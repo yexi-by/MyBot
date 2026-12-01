@@ -13,6 +13,17 @@ from .registry import ToolRegistry
 type ExecutedCalls = dict[str, tuple[str, JsonObject, ToolResult]]
 
 
+def resolve_call_target(call: ToolCall) -> tuple[str, JsonObject]:
+    """解析静态延迟代理 qq__call_tool 的实际目标工具与参数，供循环防卫与并发判定复用。"""
+    if call.name == "qq__call_tool":
+        target = call.arguments.get("name")
+        if isinstance(target, str) and target.strip():
+            raw_args = call.arguments.get("arguments")
+            inner_args: JsonObject = raw_args if isinstance(raw_args, dict) else {}
+            return target.strip(), inner_args
+    return call.name, call.arguments
+
+
 class LoopGuard:
     """基于「工具名 + 规范化参数 + 结果指纹」的无进展重复调用检测器。"""
 
@@ -42,25 +53,27 @@ class LoopGuard:
         self._count = 0
 
     def is_blocked(self, call: ToolCall) -> bool:
-        if call.name in self.ignored_tools or self._signature is None:
+        eff_name, eff_args = resolve_call_target(call)
+        if eff_name in self.ignored_tools or self._signature is None:
             return False
         if self._count < self.block_threshold - 1:
             return False
         if self.block_errors_only and not self._signature[2].startswith("err:"):
             return False
-        canon_args = json.dumps(call.arguments, sort_keys=True, ensure_ascii=False)
-        return self._signature[0] == call.name and self._signature[1] == canon_args
+        canon_args = json.dumps(eff_args, sort_keys=True, ensure_ascii=False)
+        return self._signature[0] == eff_name and self._signature[1] == canon_args
 
     def observe(self, call: ToolCall, result: ToolResult) -> str | None:
-        if call.name in self.ignored_tools:
+        eff_name, eff_args = resolve_call_target(call)
+        if eff_name in self.ignored_tools:
             return None
-        canon_args = json.dumps(call.arguments, sort_keys=True, ensure_ascii=False)
+        canon_args = json.dumps(eff_args, sort_keys=True, ensure_ascii=False)
         outcome_fp = (
             f"err:{result.error_type}:{result.message}"
             if result.status != "ok"
             else "ok:" + json.dumps(result.data, sort_keys=True, ensure_ascii=False)[:1024]
         )
-        sig = (call.name, canon_args, outcome_fp)
+        sig = (eff_name, canon_args, outcome_fp)
         if sig == self._signature:
             self._count += 1
         else:
@@ -75,7 +88,7 @@ class LoopGuard:
             )
         preview = canon_args if len(canon_args) <= 300 else canon_args[:300] + "…"
         return (
-            f"循环警告：{call.name}（参数 {preview}）已连续重复调用 {self._count} 次无进展，"
+            f"循环警告：{eff_name}（参数 {preview}）已连续重复调用 {self._count} 次无进展，"
             "请立即更换方案或结束任务。"
         )
 
@@ -150,20 +163,16 @@ async def execute_tool_calls(
                 hooks.local_concurrency_safe is not None
                 and hooks.local_concurrency_safe(call.name)
             )
-        tool_def = registry.tools.get(call.name)
-        if tool_def is None or not tool_def.concurrency_safe:
-            return False
-        if hooks.tool_filter is not None and not hooks.tool_filter(tool_def):
-            return False
-        return True
+        return registry.is_concurrency_safe(
+            call.name, call.arguments, tool_filter=hooks.tool_filter
+        )
 
     def is_disallowed_registry_call(call: ToolCall) -> bool:
-        if hooks.tool_filter is None or call.name == "qq__search_tools":
-            return False
         if is_local(call.name):
             return False
-        tool_def = registry.tools.get(call.name)
-        return tool_def is None or not hooks.tool_filter(tool_def)
+        return registry.is_disallowed_by_filter(
+            call.name, call.arguments, tool_filter=hooks.tool_filter
+        )
 
     while idx < len(calls):
         cancelled = hooks.is_cancelled()

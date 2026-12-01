@@ -54,24 +54,41 @@ class ModelChoice(Model):
 
 
 class SessionModelSettings(ModelChoice):
-    # 上下文达到预算 80% 时压缩到预算的这一比例，须低于触发点。
-    compaction_target_percent: int = Field(default=50, ge=10, le=79)
     modalities: list[Modality] = Field(default_factory=lambda: ["text", "image"])
 
 
 class IdleCompactionSettings(Model):
-    """会话闲置后把对话并入一份摘要；未选压缩模型时使用会话模型。"""
+    """会话闲置后的深度摘要压缩；先执行零模型开销的冷缓存瘦身，仍超阈值时再调用摘要模型。"""
 
     enabled: bool = False
-    after_minutes: int = Field(default=10, ge=1, le=10_080)
-    min_tokens: int = Field(default=16_000, ge=0)
+    after_minutes: int = Field(default=60, ge=1, le=10_080)
+    min_tokens: int = Field(default=80_000, ge=0)
+    keep_recent_turns: int = Field(default=2, ge=0, le=20)
     model: ModelChoice = Field(default_factory=ModelChoice)
+    fallback_models: list[ModelChoice] = Field(default_factory=list)
+
+
+class ContextSettings(Model):
+    """上下文预算、工具入库溢写、冷缓存无损瘦身与闲时深度压缩策略。"""
+
+    trigger_percent: int = Field(default=80, ge=20, le=95)
+    target_percent: int = Field(default=40, ge=10, le=79)
+    tool_output_max_chars: int = Field(default=6_000, ge=1000, le=200_000)
+    cache_cold_seconds: int = Field(default=300, ge=0, le=86_400)
+    idle_compaction: IdleCompactionSettings = Field(default_factory=IdleCompactionSettings)
+
+    @model_validator(mode="after")
+    def ordered_percentages(self) -> ContextSettings:
+        if self.target_percent >= self.trigger_percent:
+            raise ValueError("压缩目标比例必须低于触发比例")
+        return self
 
 
 class SubagentSettings(Model):
-    """子代理专属模型与并发调度参数；model 留空时继承当前会话模型。"""
+    """子代理专属模型、回落链与并发调度参数；model 留空时继承当前会话模型。"""
 
     model: ModelChoice = Field(default_factory=ModelChoice)
+    fallback_models: list[ModelChoice] = Field(default_factory=list)
     max_active: int = Field(default=4, ge=1, le=16)
     default_max_steps: int = Field(default=30, ge=5, le=60)
     default_timeout_seconds: float = Field(default=900.0, ge=30.0, le=3600.0)
@@ -84,7 +101,8 @@ class ConversationSettings(Model):
     persona_file: str = "persona.md"
     knowledge_files: list[str] = Field(default_factory=list)
     model: SessionModelSettings = Field(default_factory=SessionModelSettings)
-    idle_compaction: IdleCompactionSettings = Field(default_factory=IdleCompactionSettings)
+    fallback_models: list[ModelChoice] = Field(default_factory=list)
+    context: ContextSettings = Field(default_factory=ContextSettings)
     subagent: SubagentSettings = Field(default_factory=SubagentSettings)
     policy: Policy = Field(default_factory=Policy)
 
@@ -133,13 +151,20 @@ class ProviderSettings(Model):
 
 
 class ModelEndpoint(ProviderSettings):
-    """运行时为会话解析出的请求设置：服务商连接加所选模型，不写入配置。"""
+    """运行时为会话解析出的请求设置：服务商连接加所选模型与上下文策略，不写入配置。"""
 
     model: str = ""
+    provider_name: str = ""
     reasoning_effort: ReasoningEffort | None = None
     max_context_tokens: int = Field(default=128_000, ge=4096)
-    compaction_target_percent: int = Field(default=50, ge=10, le=79)
+    compaction_trigger_percent: int = Field(default=80, ge=20, le=95)
+    compaction_target_percent: int = Field(default=40, ge=10, le=79)
+    tool_output_max_chars: int = Field(default=6_000, ge=1000, le=200_000)
+    cache_cold_seconds: int = Field(default=300, ge=0, le=86_400)
     modalities: list[Modality] = Field(default_factory=lambda: ["text", "image"])
+
+    def route_key(self) -> tuple[str, str, str]:
+        return (self.endpoint_base(), self.protocol, self.model)
 
 
 class NapCatSettings(Model):
@@ -173,9 +198,9 @@ class MCPSettings(Model):
     env: dict[str, str] = Field(default_factory=dict)
     headers: dict[str, str] = Field(default_factory=dict)
     timeout: float = Field(default=300, gt=0)
-    # 单个 MCP 服务暴露的工具超过该数量时自动按需懒加载，避免数十个 schema 撑爆上下文；0 表示关闭。
+    # 单个 MCP 服务暴露的工具超过该数量时自动走静态延迟代理，避免数十个 schema 撑爆上下文；0 表示关闭。
     defer_threshold: int = Field(default=12, ge=0, le=200)
-    # 即使触发自动懒加载，仍保持常驻可见的高频工具名称（原始名或 mcp__<srv>__<name>）。
+    # 即使触发自动延迟代理，仍保持常驻顶层工具列表的高频工具名称（原始名或 mcp__<srv>__<name>）。
     eager_tools: list[str] = Field(default_factory=list)
 
 
@@ -263,30 +288,126 @@ class HarnessSettings(Model):
 
     def missing_providers(self) -> list[list[str]]:
         """引用了不存在服务商的字段路径。"""
-        return [
-            [*base, *section, "provider"]
-            for base, conversation in self.conversations()
-            for section, choice in (
+        missing: list[list[str]] = []
+        for base, conversation in self.conversations():
+            singles: list[tuple[list[str], ModelChoice]] = [
                 (["model"], conversation.model),
-                (["idle_compaction", "model"], conversation.idle_compaction.model),
+                (["context", "idle_compaction", "model"], conversation.context.idle_compaction.model),
                 (["subagent", "model"], conversation.subagent.model),
-            )
-            if choice.provider and choice.provider not in self.providers
-        ]
+            ]
+            for section, choice in singles:
+                if choice.provider and choice.provider not in self.providers:
+                    missing.append([*base, *section, "provider"])
+            lists: list[tuple[list[str], list[ModelChoice]]] = [
+                (["fallback_models"], conversation.fallback_models),
+                (
+                    ["context", "idle_compaction", "fallback_models"],
+                    conversation.context.idle_compaction.fallback_models,
+                ),
+                (["subagent", "fallback_models"], conversation.subagent.fallback_models),
+            ]
+            for section, choices in lists:
+                for index, choice in enumerate(choices):
+                    if choice.provider and choice.provider not in self.providers:
+                        missing.append([*base, *section, str(index), "provider"])
+        return missing
 
-    def session_endpoint(self, scope: ConversationScope) -> ModelEndpoint | None:
-        choice = self.conversation(scope).model
+    def _endpoint_from_choice(
+        self,
+        choice: ModelChoice,
+        *,
+        context: ContextSettings,
+        modalities: list[Modality],
+        reasoning_override: ReasoningEffort | None = None,
+        clear_reasoning: bool = False,
+    ) -> ModelEndpoint | None:
         provider = self.providers.get(choice.provider)
-        if provider is None or not choice.name:
+        name = choice.name.strip()
+        if provider is None or not name:
             return None
+        effort = (
+            None
+            if clear_reasoning
+            else reasoning_override
+            if reasoning_override is not None
+            else choice.reasoning_effort
+        )
         return ModelEndpoint(
             **provider.model_dump(),
-            model=choice.name,
-            reasoning_effort=choice.reasoning_effort,
+            provider_name=choice.provider,
+            model=name,
+            reasoning_effort=effort,
             max_context_tokens=choice.max_context_tokens,
-            compaction_target_percent=choice.compaction_target_percent,
-            modalities=list(choice.modalities),
+            compaction_trigger_percent=context.trigger_percent,
+            compaction_target_percent=context.target_percent,
+            tool_output_max_chars=context.tool_output_max_chars,
+            cache_cold_seconds=context.cache_cold_seconds,
+            modalities=list(modalities),
         )
+
+    @staticmethod
+    def _dedupe_endpoints(endpoints: list[ModelEndpoint]) -> list[ModelEndpoint]:
+        seen: set[tuple[str, str, str]] = set()
+        result: list[ModelEndpoint] = []
+        for endpoint in endpoints:
+            key = endpoint.route_key()
+            if key in seen:
+                continue
+            seen.add(key)
+            result.append(endpoint)
+        return result
+
+    def session_endpoints(self, scope: ConversationScope) -> list[ModelEndpoint]:
+        """主会话可用模型链：首选会话模型在前，随后是 fallback_models（按路由去重）。"""
+        conversation = self.conversation(scope)
+        ctx = conversation.context
+        modalities = list(conversation.model.modalities)
+        resolved: list[ModelEndpoint] = []
+        for choice in (conversation.model, *conversation.fallback_models):
+            endpoint = self._endpoint_from_choice(choice, context=ctx, modalities=modalities)
+            if endpoint is not None:
+                resolved.append(endpoint)
+        return self._dedupe_endpoints(resolved)
+
+    def session_endpoint(self, scope: ConversationScope) -> ModelEndpoint | None:
+        endpoints = self.session_endpoints(scope)
+        return endpoints[0] if endpoints else None
+
+    def subagent_endpoints(
+        self,
+        scope: ConversationScope,
+        *,
+        reasoning_effort: ReasoningEffort | None = None,
+    ) -> list[ModelEndpoint]:
+        """子代理模型链：优先独立子代理模型及其回落链，留空时继承会话模型链。"""
+        conversation = self.conversation(scope)
+        ctx = conversation.context
+        modalities = list(conversation.model.modalities)
+        sub = conversation.subagent
+        resolved: list[ModelEndpoint] = []
+        primary = self._endpoint_from_choice(
+            sub.model,
+            context=ctx,
+            modalities=modalities,
+            reasoning_override=reasoning_effort,
+        )
+        if primary is not None:
+            resolved.append(primary)
+            for fb in sub.fallback_models:
+                endpoint = self._endpoint_from_choice(fb, context=ctx, modalities=modalities)
+                if endpoint is not None:
+                    resolved.append(endpoint)
+            for fb in conversation.fallback_models:
+                endpoint = self._endpoint_from_choice(fb, context=ctx, modalities=modalities)
+                if endpoint is not None:
+                    resolved.append(endpoint)
+            return self._dedupe_endpoints(resolved)
+        inherited = self.session_endpoints(scope)
+        if not inherited:
+            return []
+        if reasoning_effort is not None and reasoning_effort != inherited[0].reasoning_effort:
+            inherited[0] = inherited[0].model_copy(update={"reasoning_effort": reasoning_effort})
+        return inherited
 
     def subagent_endpoint(
         self,
@@ -294,38 +415,38 @@ class HarnessSettings(Model):
         *,
         reasoning_effort: ReasoningEffort | None = None,
     ) -> ModelEndpoint | None:
-        """子代理模型；优先使用会话配置的独立子代理模型，否则继承主会话模型并可按需覆盖思考等级。"""
+        endpoints = self.subagent_endpoints(scope, reasoning_effort=reasoning_effort)
+        return endpoints[0] if endpoints else None
+
+    def compaction_endpoints(self, scope: ConversationScope) -> list[ModelEndpoint]:
+        """闲时深度压缩模型链。
+
+        若显式配置了独立的闲时压缩模型，仅使用该模型及其专属 fallback_models，避免后台闲时任务
+        失败时静默回退去消耗主会话高配额模型；未单独指定时继承会话模型链并清空思考等级。
+        """
         conversation = self.conversation(scope)
-        choice = conversation.subagent.model
-        provider = self.providers.get(choice.provider)
-        if provider is not None and choice.name:
-            return ModelEndpoint(
-                **provider.model_dump(),
-                model=choice.name,
-                reasoning_effort=(
-                    reasoning_effort if reasoning_effort is not None else choice.reasoning_effort
-                ),
-                max_context_tokens=choice.max_context_tokens,
-                compaction_target_percent=conversation.model.compaction_target_percent,
-                modalities=list(conversation.model.modalities),
-            )
-        session = self.session_endpoint(scope)
-        if session is None:
-            return None
-        if reasoning_effort is not None and reasoning_effort != session.reasoning_effort:
-            return session.model_copy(update={"reasoning_effort": reasoning_effort})
-        return session
+        ctx = conversation.context
+        idle = ctx.idle_compaction
+        modalities = list(conversation.model.modalities)
+        resolved: list[ModelEndpoint] = []
+        primary = self._endpoint_from_choice(idle.model, context=ctx, modalities=modalities)
+        if primary is not None:
+            resolved.append(primary)
+            for fb in idle.fallback_models:
+                endpoint = self._endpoint_from_choice(fb, context=ctx, modalities=modalities)
+                if endpoint is not None:
+                    resolved.append(endpoint)
+            return self._dedupe_endpoints(resolved)
+        for ep in self.session_endpoints(scope):
+            resolved.append(ep.model_copy(update={"reasoning_effort": None}))
+        return self._dedupe_endpoints(resolved)
 
     def compaction_endpoint(self, scope: ConversationScope) -> ModelEndpoint | None:
-        """闲时压缩模型；没有完整选择时沿用会话模型，与轮内压缩一样不发送思考等级。"""
-        choice = self.conversation(scope).idle_compaction.model
-        provider = self.providers.get(choice.provider)
-        if provider is not None and choice.name:
-            return ModelEndpoint(
-                **provider.model_dump(),
-                model=choice.name,
-                reasoning_effort=choice.reasoning_effort,
-                max_context_tokens=choice.max_context_tokens,
-            )
-        session = self.session_endpoint(scope)
-        return session.model_copy(update={"reasoning_effort": None}) if session else None
+        endpoints = self.compaction_endpoints(scope)
+        return endpoints[0] if endpoints else None
+
+    def turn_compaction_endpoints(self, scope: ConversationScope) -> list[ModelEndpoint]:
+        """轮内摘要压缩模型链：沿用会话模型链并始终不发送思考等级。"""
+        return [
+            ep.model_copy(update={"reasoning_effort": None}) for ep in self.session_endpoints(scope)
+        ]

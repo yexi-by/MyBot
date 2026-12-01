@@ -319,7 +319,7 @@ const reasoningField: FieldDef = {
 export const sessionModelSection: SectionDef = {
   id: "session-model",
   title: "会话模型",
-  description: "这个会话回复时使用的模型。",
+  description: "这个会话回复时首选使用的模型；下方可额外配置配额耗尽或熔断时自动切换的回落模型链。",
   fields: [
     { key: "provider", label: "服务商", type: "provider", placeholder: "选择服务商" },
     {
@@ -336,17 +336,7 @@ export const sessionModelSection: SectionDef = {
       min: 4096,
       integer: true,
       unit: "token",
-      help: "不要超过模型的总上下文长度。设得更小会让会话更早压缩，每次唤醒发送的内容也更少。",
-    },
-    {
-      key: "compaction_target_percent",
-      label: "压缩目标",
-      type: "number",
-      min: 10,
-      max: 79,
-      integer: true,
-      unit: "%",
-      help: "上下文达到预算的 80% 时，用会话模型把旧资料压缩到预算的这个比例。",
+      help: "不要超过模型的总上下文长度；上下文策略中的触发与目标比例均按该预算计算。",
     },
     {
       key: "modalities",
@@ -363,19 +353,68 @@ export const sessionModelSection: SectionDef = {
   ],
 };
 
+export const contextSection: SectionDef = {
+  id: "context",
+  title: "上下文与缓存策略",
+  description:
+    "热缓存期严格保持前缀不变以维持高命中率；大工具输出在入库前控长溢写，缓存变冷后再零开销瘦身。",
+  fields: [
+    {
+      key: "trigger_percent",
+      label: "压缩触发阈值",
+      type: "number",
+      min: 20,
+      max: 95,
+      integer: true,
+      unit: "%",
+      help: "上下文达到预算的这一比例时触发轮内压缩，默认 80%。",
+    },
+    {
+      key: "target_percent",
+      label: "压缩目标比例",
+      type: "number",
+      min: 10,
+      max: 79,
+      integer: true,
+      unit: "%",
+      help: "轮内压缩把旧资料压回预算的这一比例（须低于触发阈值），默认 40%。",
+    },
+    {
+      key: "tool_output_max_chars",
+      label: "工具输出入库上限",
+      type: "number",
+      min: 1000,
+      max: 200000,
+      integer: true,
+      unit: "字符",
+      help: "单次工具结果超过该字符数时在写入上下文前保留首尾预览并转存溢写区（模型可按需分段回读），避免事后改写破坏前缀缓存。",
+    },
+    {
+      key: "cache_cold_seconds",
+      label: "冷缓存瘦身阈值",
+      type: "number",
+      min: 0,
+      max: 86400,
+      integer: true,
+      unit: "秒",
+      help: "距上次请求超过该秒数视为前缀缓存已冷，自动零模型开销清理旧轮次工具载荷、内联媒体与旧推理文本；填 0 关闭。",
+    },
+  ],
+};
+
 const idleOff = (config: ObjectValue, base: Path) => getAt(config, [...base, "enabled"]) !== true;
 
 export const idleCompactionSection: SectionDef = {
   id: "idle-compaction",
-  title: "闲时压缩",
+  title: "闲时深度压缩",
   description:
-    "会话闲置后，把人格和知识库以外的全部内容压缩成一份摘要，不保留原文。服务商的缓存过期后，再次唤醒只需按摘要计费。",
+    "会话正常结束并闲置够久时，先完成零开销冷缓存瘦身；若可压缩对话仍超门槛再生成摘要，并保留近期完整对话原文。",
   fields: [
     {
       key: "enabled",
-      label: "启用闲时压缩",
+      label: "启用闲时深度压缩",
       type: "toggle",
-      help: "压缩进行中收到新消息时，会立即中断压缩并保留原上下文直接回复。",
+      help: "仅在上一轮正常结束（非报错/取消）且模型熔断器健康时运行；压缩期间有新消息到达会立即中断并保留原上下文。",
     },
     {
       key: "after_minutes",
@@ -385,17 +424,28 @@ export const idleCompactionSection: SectionDef = {
       max: 10080,
       integer: true,
       unit: "分钟",
-      help: "从一轮结束时开始计时，每段闲置只压缩一次。建议略长于服务商的缓存保留时间。",
+      help: "默认 60 分钟；建议明显长于上游前缀缓存保留窗口，避免频繁打断热缓存。",
       hidden: idleOff,
     },
     {
       key: "min_tokens",
-      label: "最少上下文",
+      label: "最少可压缩对话量",
       type: "number",
       min: 0,
       integer: true,
       unit: "token",
-      help: "可压缩的对话内容（不含系统提示、知识库和工具定义）低于这个量时不压缩，避免为很短的对话付压缩费用。",
+      help: "扣除系统提示、知识库、工具定义与保留的近期轮次后，剩余对话仍达到该阈值时才调用模型压缩（默认 80000）。",
+      hidden: idleOff,
+    },
+    {
+      key: "keep_recent_turns",
+      label: "保留近期完整轮次",
+      type: "number",
+      min: 0,
+      max: 20,
+      integer: true,
+      unit: "轮",
+      help: "闲时压缩时原样保留最近 N 轮完整对话，只摘要更早的历史（默认 2 轮；填 0 表示全部并入摘要）。",
       hidden: idleOff,
     },
   ],
@@ -408,14 +458,14 @@ const ownCompactorOff = (config: ObjectValue, base: Path) =>
 export const compactionModelSection: SectionDef = {
   id: "compaction-model",
   title: "压缩模型",
-  description: "生成闲时压缩摘要的模型，可以选用比会话模型便宜的模型。",
+  description: "生成闲时压缩摘要的模型；留空时沿用会话模型链并自动关闭思考等级，建议选用独立配额或轻量模型且不要开启高思考等级。",
   fields: [
     {
       key: "provider",
       label: "服务商",
       type: "provider",
-      emptyLabel: "使用会话模型",
-      help: "选择“使用会话模型”时，摘要请求不发送思考等级。",
+      emptyLabel: "沿用会话模型链（无思考）",
+      help: "选择“沿用会话模型链”时自动剥离 reasoning_effort。",
       hidden: compactorOff,
     },
     { key: "name", label: "模型名称", type: "model", hidden: ownCompactorOff },
@@ -427,7 +477,7 @@ export const compactionModelSection: SectionDef = {
       min: 4096,
       integer: true,
       unit: "token",
-      help: "压缩模型的总上下文长度；会话内容超过时分段摘要。",
+      help: "压缩模型的总上下文长度；待摘要内容超出时按完整消息条目分片。",
       hidden: ownCompactorOff,
     },
   ],
@@ -851,16 +901,34 @@ export function defaultSessionModel(): ObjectValue {
     name: "",
     reasoning_effort: null,
     max_context_tokens: 128000,
-    compaction_target_percent: 50,
     modalities: ["text", "image"],
+  };
+}
+export function defaultModelChoice(): ObjectValue {
+  return {
+    provider: "",
+    name: "",
+    reasoning_effort: null,
+    max_context_tokens: 128000,
   };
 }
 export function defaultIdleCompaction(): ObjectValue {
   return {
     enabled: false,
-    after_minutes: 10,
-    min_tokens: 16000,
-    model: { provider: "", name: "", reasoning_effort: null, max_context_tokens: 128000 },
+    after_minutes: 60,
+    min_tokens: 80000,
+    keep_recent_turns: 2,
+    model: defaultModelChoice(),
+    fallback_models: [],
+  };
+}
+export function defaultContext(): ObjectValue {
+  return {
+    trigger_percent: 80,
+    target_percent: 40,
+    tool_output_max_chars: 6000,
+    cache_cold_seconds: 300,
+    idle_compaction: defaultIdleCompaction(),
   };
 }
 export function defaultSubagent(): ObjectValue {
@@ -869,7 +937,8 @@ export function defaultSubagent(): ObjectValue {
     default_max_steps: 30,
     default_timeout_seconds: 900,
     stall_notice_seconds: 180,
-    model: { provider: "", name: "", reasoning_effort: null, max_context_tokens: 128000 },
+    model: defaultModelChoice(),
+    fallback_models: [],
   };
 }
 export function defaultConversation(): ObjectValue {
@@ -879,7 +948,8 @@ export function defaultConversation(): ObjectValue {
     persona_file: "persona.md",
     knowledge_files: [],
     model: defaultSessionModel(),
-    idle_compaction: defaultIdleCompaction(),
+    fallback_models: [],
+    context: defaultContext(),
     subagent: defaultSubagent(),
     policy: defaultPolicy(),
   };
@@ -966,8 +1036,9 @@ export function fieldInstances(config: ObjectValue): FieldInstance[] {
     add(limitsSection, [...base, "policy"], route);
     add(promptsSection, base, route);
     add(sessionModelSection, [...base, "model"], route);
-    add(idleCompactionSection, [...base, "idle_compaction"], route);
-    add(compactionModelSection, [...base, "idle_compaction", "model"], route);
+    add(contextSection, [...base, "context"], route);
+    add(idleCompactionSection, [...base, "context", "idle_compaction"], route);
+    add(compactionModelSection, [...base, "context", "idle_compaction", "model"], route);
     add(subagentSection, [...base, "subagent"], route);
     add(subagentModelSection, [...base, "subagent", "model"], route);
   }
@@ -1001,7 +1072,9 @@ const conversationParts: Record<string, string> = {
   tools: "工具权限",
   parameters: "参数限制",
   model: "会话模型",
-  idle_compaction: "闲时压缩",
+  fallback_models: "回落模型链",
+  context: "上下文与压缩",
+  idle_compaction: "闲时深度压缩",
   subagent: "子代理",
   headers: "自定义请求头",
   env: "环境变量",
@@ -1011,13 +1084,19 @@ function scoped(prefix: string, rest: Path, name: string | undefined) {
   const part =
     rest[0] === "model"
       ? "会话模型"
-      : rest[0] === "idle_compaction" && rest[1] === "model"
-        ? "压缩模型"
-        : rest[0] === "subagent" && rest[1] === "model"
-          ? "子代理模型"
-          : rest[0] === "subagent"
-            ? "子代理"
-            : "";
+      : rest[0] === "fallback_models"
+        ? "回落模型"
+        : rest[0] === "context" && rest[1] === "idle_compaction" && rest[2] === "model"
+          ? "压缩模型"
+          : rest[0] === "context" && rest[1] === "idle_compaction"
+            ? "闲时压缩"
+            : rest[0] === "context"
+              ? "上下文策略"
+              : rest[0] === "subagent" && rest[1] === "model"
+                ? "子代理模型"
+                : rest[0] === "subagent"
+                  ? "子代理"
+                  : "";
   if (name) return prefix + (part ? " · " + part : "") + " · " + name;
   const key = String(rest[0] === "policy" ? (rest[1] ?? "") : (rest[0] ?? ""));
   return conversationParts[key] ? prefix + " · " + conversationParts[key] : prefix;
@@ -1090,10 +1169,43 @@ export function validateClient(config: ObjectValue): { path: Path; message: stri
       }
   const providers = object(config.providers);
   for (const [base, conversation] of conversationEntries(config)) {
-    for (const part of [["model"], ["idle_compaction", "model"], ["subagent", "model"]]) {
+    const ctx = object(conversation.context);
+    if (
+      typeof ctx.trigger_percent === "number" &&
+      typeof ctx.target_percent === "number" &&
+      ctx.target_percent >= ctx.trigger_percent
+    ) {
+      errors.push({
+        path: [...base, "context", "target_percent"],
+        message: "压缩目标比例必须低于触发阈值",
+      });
+    }
+    for (const part of [
+      ["model"],
+      ["context", "idle_compaction", "model"],
+      ["subagent", "model"],
+    ]) {
       const provider = getAt(conversation, [...part, "provider"]);
       if (typeof provider === "string" && provider && !Object.hasOwn(providers, provider))
         errors.push({ path: [...base, ...part, "provider"], message: "所选服务商不存在，请重新选择" });
+    }
+    for (const listPart of [
+      ["fallback_models"],
+      ["context", "idle_compaction", "fallback_models"],
+      ["subagent", "fallback_models"],
+    ]) {
+      const rawList = getAt(conversation, listPart);
+      if (Array.isArray(rawList)) {
+        rawList.forEach((item, index) => {
+          const provider = object(item).provider;
+          if (typeof provider === "string" && provider && !Object.hasOwn(providers, provider)) {
+            errors.push({
+              path: [...base, ...listPart, index, "provider"],
+              message: "所选服务商不存在，请重新选择",
+            });
+          }
+        });
+      }
     }
     const persona = conversation.persona_file;
     if (typeof persona !== "string" || !persona.trim())

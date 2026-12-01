@@ -72,7 +72,24 @@ async def test_large_tool_result_keeps_tail_and_pagination_within_context(protoc
         for item in items
         if item.get("role") == "tool" or item.get("type") == "function_call_output"
     )
-    assert json.loads(output.get("content", output.get("output"))) == result.model_dump(mode="json")
+    payload = json.loads(output.get("content", output.get("output")))
+    assert payload["status"] == "ok"
+    data = payload["data"]
+    assert "COMPLETE_TAIL" in data["preview"]
+    assert '"next_offset": 40' in data["preview"]
+    spill_id = data["spill_id"]
+    assert isinstance(spill_id, str) and spill_id
+    spilled = session.spill_store.read(spill_id, offset=0, limit=100_000)
+    assert (
+        spilled is not None
+        and spilled["total_chars"] == data["total_chars"]
+        and isinstance(content := spilled["content"], str)
+        and "资料" in content
+    )
+    tail_chunk = session.spill_store.read(
+        spill_id, offset=max(0, int(data["total_chars"]) - 500), limit=1000
+    )
+    assert tail_chunk is not None and "COMPLETE_TAIL" in str(tail_chunk["content"])
 
 
 @pytest.mark.parametrize("compressible", [False, True])
@@ -91,16 +108,16 @@ async def test_soft_budget_or_summary_failure_does_not_stop_fitting_request(comp
         session = ModelSession(
             ModelEndpoint(model="test", max_context_tokens=10_000, max_retries=0),
             "system",
-            "wake" if compressible else "x" * 16_500,
+            "wake" if compressible else "x" * 30_000,
             client=client,
         )
         if compressible:
-            session.add_background("x" * 16_500)
+            session.add_background("x" * 30_000)
         await session.step([])
         assert session.model_request_count == 1
         assert session.compaction_request_count == int(compressible)
     assert len(normal) == 1 and len(summaries) == int(compressible)
-    assert "x" * 16_500 in json.dumps(normal[0])
+    assert "x" * 30_000 in json.dumps(normal[0])
 
 
 async def test_preflight_send_failure_preserves_budget_and_other_messages_can_follow_unknown():

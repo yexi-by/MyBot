@@ -201,14 +201,14 @@ async def test_view_follows_turns_without_reasoning_or_raw_media(tmp_path, proto
 async def test_compacted_context_shows_summary_in_place_of_original_text(protocol):
     def respond(request):
         body = json.loads(request.content)
-        text = "SUMMARY_OF_FIRST_TURN" if "tools" not in body else "VISIBLE_FACT_" * 230
+        text = "SUMMARY_OF_FIRST_TURN" if "tools" not in body else "VISIBLE_FACT_" * 400
         return httpx.Response(200, json=answer(protocol, text))
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         session = ModelSession(
             ModelEndpoint(protocol=protocol, model="test", max_context_tokens=4096),
             "SYSTEM",
-            "FIRST_INPUT_" * 300,
+            "FIRST_INPUT_" * 500,
             client=client,
         )
         await session.step([])
