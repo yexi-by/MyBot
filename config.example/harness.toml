@@ -59,18 +59,16 @@ name = ""
 max_context_tokens = 128000
 modalities = ["text", "image"]
 
-# 上下文预算、工具入库溢写与冷缓存无损瘦身策略。
+# 上下文工具入库溢写与冷缓存无损瘦身策略（轮内压缩内置 80% 触发并压至约 20%）。
 [private.context]
-trigger_percent = 80
-target_percent = 40
 tool_output_max_chars = 6000
 cache_cold_seconds = 300
 
-# 闲时深度压缩：先执行零开销冷缓存瘦身，闲置超过 after_minutes 且剩余对话仍 >= min_tokens 时压缩。
+# 闲时深度压缩：连续无活跃达到 after_minutes 且可压缩对话 >= min_tokens 时自动触发。
 [private.context.idle_compaction]
 enabled = false
-after_minutes = 60
-min_tokens = 80000
+after_minutes = 50
+min_tokens = 20000
 keep_recent_turns = 2
 fallback_models = []
 

@@ -57,31 +57,38 @@ class SessionModelSettings(ModelChoice):
     modalities: list[Modality] = Field(default_factory=lambda: ["text", "image"])
 
 
+COMPACTION_TRIGGER_PERCENT = 80
+COMPACTION_TARGET_PERCENT = 20
+
+
 class IdleCompactionSettings(Model):
     """会话闲置后的深度摘要压缩；先执行零模型开销的冷缓存瘦身，仍超阈值时再调用摘要模型。"""
 
     enabled: bool = False
-    after_minutes: int = Field(default=60, ge=1, le=10_080)
-    min_tokens: int = Field(default=80_000, ge=0)
+    after_minutes: int = Field(default=50, ge=1, le=10_080)
+    min_tokens: int = Field(default=20_000, ge=0)
     keep_recent_turns: int = Field(default=2, ge=0, le=20)
     model: ModelChoice = Field(default_factory=ModelChoice)
     fallback_models: list[ModelChoice] = Field(default_factory=list)
 
 
 class ContextSettings(Model):
-    """上下文预算、工具入库溢写、冷缓存无损瘦身与闲时深度压缩策略。"""
+    """上下文工具入库溢写、冷缓存无损瘦身与闲时深度压缩策略。"""
 
-    trigger_percent: int = Field(default=80, ge=20, le=95)
-    target_percent: int = Field(default=40, ge=10, le=79)
     tool_output_max_chars: int = Field(default=6_000, ge=1000, le=200_000)
     cache_cold_seconds: int = Field(default=300, ge=0, le=86_400)
     idle_compaction: IdleCompactionSettings = Field(default_factory=IdleCompactionSettings)
 
-    @model_validator(mode="after")
-    def ordered_percentages(self) -> ContextSettings:
-        if self.target_percent >= self.trigger_percent:
-            raise ValueError("压缩目标比例必须低于触发比例")
-        return self
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_legacy_ratio_fields(cls, value: object) -> object:
+        # 兼容旧配置文件中曾暴露过的压缩比例参数，加载时静默忽略，统一使用内置触发与目标比例。
+        if isinstance(value, dict):
+            cleaned = dict(value)
+            cleaned.pop("trigger_percent", None)
+            cleaned.pop("target_percent", None)
+            return cleaned
+        return value
 
 
 class SubagentSettings(Model):
@@ -171,8 +178,8 @@ class ModelEndpoint(ProviderSettings):
     provider_name: str = ""
     reasoning_effort: ReasoningEffort | None = None
     max_context_tokens: int = Field(default=128_000, ge=4096)
-    compaction_trigger_percent: int = Field(default=80, ge=20, le=95)
-    compaction_target_percent: int = Field(default=40, ge=10, le=79)
+    compaction_trigger_percent: int = Field(default=COMPACTION_TRIGGER_PERCENT, ge=20, le=95)
+    compaction_target_percent: int = Field(default=COMPACTION_TARGET_PERCENT, ge=10, le=79)
     tool_output_max_chars: int = Field(default=6_000, ge=1000, le=200_000)
     cache_cold_seconds: int = Field(default=300, ge=0, le=86_400)
     modalities: list[Modality] = Field(default_factory=lambda: ["text", "image"])
@@ -352,8 +359,8 @@ class HarnessSettings(Model):
             model=name,
             reasoning_effort=effort,
             max_context_tokens=choice.max_context_tokens,
-            compaction_trigger_percent=context.trigger_percent,
-            compaction_target_percent=context.target_percent,
+            compaction_trigger_percent=COMPACTION_TRIGGER_PERCENT,
+            compaction_target_percent=COMPACTION_TARGET_PERCENT,
             tool_output_max_chars=context.tool_output_max_chars,
             cache_cold_seconds=context.cache_cold_seconds,
             modalities=list(modalities),

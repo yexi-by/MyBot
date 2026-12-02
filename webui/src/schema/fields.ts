@@ -336,7 +336,7 @@ export const sessionModelSection: SectionDef = {
       min: 4096,
       integer: true,
       unit: "token",
-      help: "不要超过模型的总上下文长度；上下文策略中的触发与目标比例均按该预算计算。",
+      help: "不要超过模型的总上下文长度；接近上限（约 80%）时自动触发轮内压缩，压回约 20%。",
     },
     {
       key: "modalities",
@@ -357,28 +357,8 @@ export const contextSection: SectionDef = {
   id: "context",
   title: "上下文与缓存策略",
   description:
-    "热缓存期严格保持前缀不变以维持高命中率；大工具输出在入库前控长溢写，缓存变冷后再零开销瘦身。",
+    "轮内压缩内置在约 80% 自动触发并压回约 20%；大工具输出在入库前控长溢写，缓存变冷后可零开销瘦身。",
   fields: [
-    {
-      key: "trigger_percent",
-      label: "压缩触发阈值",
-      type: "number",
-      min: 20,
-      max: 95,
-      integer: true,
-      unit: "%",
-      help: "上下文达到预算的这一比例时触发轮内压缩，默认 80%。",
-    },
-    {
-      key: "target_percent",
-      label: "压缩目标比例",
-      type: "number",
-      min: 10,
-      max: 79,
-      integer: true,
-      unit: "%",
-      help: "轮内压缩把旧资料压回预算的这一比例（须低于触发阈值），默认 40%。",
-    },
     {
       key: "tool_output_max_chars",
       label: "工具输出入库上限",
@@ -397,7 +377,7 @@ export const contextSection: SectionDef = {
       max: 86400,
       integer: true,
       unit: "秒",
-      help: "距上次请求超过该秒数视为前缀缓存已冷，自动零模型开销清理旧轮次工具载荷、内联媒体与旧推理文本；填 0 关闭。",
+      help: "距上次请求超过该秒数视为前缀缓存已冷，自动零模型开销清理旧工具载荷与内联媒体；若模型缓存有效期较长（如 1 小时），建议调为对应秒数或填 0 关闭。",
     },
   ],
 };
@@ -408,13 +388,13 @@ export const idleCompactionSection: SectionDef = {
   id: "idle-compaction",
   title: "闲时深度压缩",
   description:
-    "会话正常结束并闲置够久时，先完成零开销冷缓存瘦身；若可压缩对话仍超门槛再生成摘要，并保留近期完整对话原文。",
+    "会话无新消息达到设定的闲置时间后自动摘要压缩并保留近期原文；压缩期间有新消息到达会立即中断并保留原上下文。",
   fields: [
     {
       key: "enabled",
       label: "启用闲时深度压缩",
       type: "toggle",
-      help: "仅在上一轮正常结束（非报错/取消）且模型熔断器健康时运行；压缩期间有新消息到达会立即中断并保留原上下文。",
+      help: "启用后按下方闲置时长自动压缩历史对话，不依赖上一轮是否出错（工具调用闭合即可）。",
     },
     {
       key: "after_minutes",
@@ -424,7 +404,7 @@ export const idleCompactionSection: SectionDef = {
       max: 10080,
       integer: true,
       unit: "分钟",
-      help: "默认 60 分钟；建议明显长于上游前缀缓存保留窗口，避免频繁打断热缓存。",
+      help: "自由调配闲置触发时长（默认 50 分钟）；例如模型前缀缓存有效期为 1 小时，可设为 50 分钟在缓存过期前触发压缩。",
       hidden: idleOff,
     },
     {
@@ -434,7 +414,7 @@ export const idleCompactionSection: SectionDef = {
       min: 0,
       integer: true,
       unit: "token",
-      help: "扣除系统提示、知识库、工具定义与保留的近期轮次后，剩余对话仍达到该阈值时才调用模型压缩（默认 80000）。",
+      help: "扣除系统提示、知识库、工具定义与保留的近期轮次后，可压缩对话达到该阈值时触发（默认 20000；填 0 表示只要有历史就压缩）。",
       hidden: idleOff,
     },
     {
@@ -915,8 +895,8 @@ export function defaultModelChoice(): ObjectValue {
 export function defaultIdleCompaction(): ObjectValue {
   return {
     enabled: false,
-    after_minutes: 60,
-    min_tokens: 80000,
+    after_minutes: 50,
+    min_tokens: 20000,
     keep_recent_turns: 2,
     model: defaultModelChoice(),
     fallback_models: [],
@@ -924,8 +904,6 @@ export function defaultIdleCompaction(): ObjectValue {
 }
 export function defaultContext(): ObjectValue {
   return {
-    trigger_percent: 80,
-    target_percent: 40,
     tool_output_max_chars: 6000,
     cache_cold_seconds: 300,
     idle_compaction: defaultIdleCompaction(),
@@ -1193,17 +1171,6 @@ export function validateClient(config: ObjectValue): { path: Path; message: stri
       }
   const providers = object(config.providers);
   for (const [base, conversation] of conversationEntries(config)) {
-    const ctx = object(conversation.context);
-    if (
-      typeof ctx.trigger_percent === "number" &&
-      typeof ctx.target_percent === "number" &&
-      ctx.target_percent >= ctx.trigger_percent
-    ) {
-      errors.push({
-        path: [...base, "context", "target_percent"],
-        message: "压缩目标比例必须低于触发阈值",
-      });
-    }
     for (const part of [
       ["model"],
       ["context", "idle_compaction", "model"],

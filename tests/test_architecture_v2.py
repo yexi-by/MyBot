@@ -712,18 +712,21 @@ def test_config_store_toml_roundtrip_and_context_validation(tmp_path: Path) -> N
     group_a = reloaded.settings.groups["a"]
     assert group_a.fallback_models[0].provider == "cpa"
     assert group_a.subagent.fallback_models[0].name == "gpt-5-mini"
-    assert group_a.context.trigger_percent == 75
-    assert group_a.context.target_percent == 35
+    # 旧配置里的压缩比例参数被静默兼容忽略，内部统一固定为 80% 触发 / 20% 目标。
     assert group_a.context.tool_output_max_chars == 8000
     assert group_a.context.cache_cold_seconds == 600
+    assert group_a.context.idle_compaction.after_minutes == 45
     assert group_a.context.idle_compaction.keep_recent_turns == 3
     assert group_a.context.idle_compaction.model.name == "gpt-5-mini"
-
-    # target_percent >= trigger_percent 必须被配置校验拒绝
-    bad_data = reloaded.settings.model_dump(mode="json")
-    bad_data["groups"]["a"]["context"]["target_percent"] = 80
-    with pytest.raises(ConfigError):
-        reloaded.save(bad_data, reloaded.last_sha)
+    scope_a = ConversationScope(bot_id="bot", kind="group", peer_id="a")
+    ep_a = reloaded.settings.session_endpoint(scope_a)
+    assert ep_a is not None
+    assert ep_a.compaction_trigger_percent == 80
+    assert ep_a.compaction_target_percent == 20
+    # 保存后旧比例字段不再写回 TOML
+    saved_toml = reloaded.path.read_text(encoding="utf-8")
+    assert "target_percent" not in saved_toml
+    assert "trigger_percent" not in saved_toml
 
     # fallback_models 引用不存在的服务商必须被拒绝
     bad_fb = reloaded.settings.model_dump(mode="json")
@@ -1195,4 +1198,226 @@ def test_invalid_config_fail_closed_auth_and_toml_comment_preservation(tmp_path:
     d2["groups"]["a"]["fallback_models"] = []
     rt_store.save(d2, rt_store.last_sha)
     assert "# KEEP_MODEL_COMMENT" in rt_store.path.read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# 13. 回归：单模型半开探测重试自愈、瞬时故障衰减、手动清除异常与多轮报错后闲时压缩
+# ---------------------------------------------------------------------------
+
+
+async def test_single_model_half_open_transient_retries_and_decay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from qq_agent_harness.resilience import TRANSIENT_FAILURE_DECAY_SECONDS
+
+    monkeypatch.setattr("qq_agent_harness.providers.retry_delay", lambda *_: 0)
+    coord = ProviderCoordinator()
+    ep = ModelEndpoint(
+        provider_name="cpa",
+        protocol="chat_completions",
+        base_url="https://cpa.example/v1",
+        model="gemini-4",
+        max_retries=3,
+        stream=False,
+    )
+    # 模拟此前已连续 5 次 503 熔断，冷却 30s 过后进入半开探测
+    for _ in range(5):
+        coord.record_transient_failure(ep, reason="http_error")
+    circuit = coord._circuits[coord.model_key(ep)]  # pyright: ignore[reportPrivateUsage]
+    circuit.probe_at = time.monotonic() - 1.0
+    circuit.cooldown_until = circuit.probe_at
+    assert coord.status()["models"][0]["state"] == "half_open"  # type: ignore[index]
+
+    # 单模型无回落时，半开探测遇偶发 503 必须允许继续重试并在第 3 次成功自愈闭合熔断器
+    attempts = 0
+
+    def flaky_then_ok(_request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            return httpx.Response(503, json={"error": {"type": "server_error", "message": "busy"}})
+        return httpx.Response(200, json=answer("chat_completions", "RECOVERED"))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(flaky_then_ok)) as client:
+        session = ModelSession(ep, "sys", "hello", client=client, coordinator=coord)
+        reply = await session.step([])
+    assert attempts == 3
+    assert reply.text == "RECOVERED"
+    assert circuit.state == "closed"
+    assert circuit.consecutive_failures == 0
+
+    # 有健康回落模型时，主模型半开探测遇 1 次 503 仍快速切到健康回落，不耗尽主模型重试
+    backup = ModelEndpoint(
+        provider_name="backup",
+        protocol="chat_completions",
+        base_url="https://backup.example/v1",
+        model="backup-m",
+        max_retries=3,
+        stream=False,
+    )
+    for _ in range(5):
+        coord.record_transient_failure(ep, reason="http_error")
+    circuit = coord._circuits[coord.model_key(ep)]  # pyright: ignore[reportPrivateUsage]
+    circuit.probe_at = time.monotonic() - 1.0
+    circuit.cooldown_until = circuit.probe_at
+    seen_urls: list[str] = []
+
+    def primary_503_backup_ok(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        if "cpa.example" in str(request.url):
+            return httpx.Response(503, json={"error": {"type": "server_error"}})
+        return httpx.Response(200, json=answer("chat_completions", "FROM_BACKUP"))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(primary_503_backup_ok)) as client:
+        session = ModelSession(ep, "sys", "hi", client=client, coordinator=coord)
+        session.fallback_endpoints = [ep, backup]
+        reply = await session.step([])
+    assert reply.text == "FROM_BACKUP"
+    assert len([u for u in seen_urls if "cpa.example" in u]) == 1
+
+    # 非配额瞬时失败超过静默衰减期后自动清零恢复健康
+    circuit.probe_at = time.monotonic() - TRANSIENT_FAILURE_DECAY_SECONDS - 10.0
+    circuit.cooldown_until = circuit.probe_at
+    circuit.cooldown_set_at = circuit.probe_at
+    circuit.last_failure_at = circuit.probe_at
+    assert coord.is_available(ep) is True
+    assert circuit.state == "closed"
+    assert circuit.consecutive_failures == 0
+
+
+def test_provider_health_manual_reset_api_and_probe_isolation(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    from qq_agent_harness.web import create_app
+
+    store = make_store(tmp_path)
+    app = create_app(store.path, connect_mcp=False)
+    ep1 = ModelEndpoint(
+        provider_name="cpa",
+        protocol="responses",
+        base_url="http://192.168.31.158:8317/v1",
+        model="gemini-4",
+    )
+    ep2 = ModelEndpoint(
+        provider_name="other",
+        protocol="chat_completions",
+        base_url="https://other.example/v1",
+        model="gpt-5",
+    )
+    with TestClient(app) as client:
+        coord: ProviderCoordinator = app.state.runtime.provider_coordinator
+        for _ in range(5):
+            coord.record_transient_failure(ep1, reason="http_error")
+        coord.record_quota_exhausted(ep2, reset_seconds=3600.0)
+        old_circuit = coord._circuits[coord.model_key(ep1)]  # pyright: ignore[reportPrivateUsage]
+        old_token = old_circuit.probe_token
+
+        # 未指定任何过滤条件且 all=false 返回 400
+        assert client.post("/api/providers/health/reset", json={}).status_code == 400
+
+        # 精准清除 ep1，不影响 ep2
+        res1 = client.post(
+            "/api/providers/health/reset",
+            json={
+                "provider": "cpa",
+                "endpoint": "http://192.168.31.158:8317/v1",
+                "protocol": "responses",
+                "model": "gemini-4",
+            },
+        )
+        assert res1.status_code == 200
+        body1 = res1.json()
+        assert body1["cleared"] == 1
+        assert len(body1["providers_health"]["models"]) == 1
+        assert body1["providers_health"]["models"][0]["model"] == "gpt-5"
+        # 原探针 token 已失效，旧在途回调无法污染新状态
+        assert old_circuit.probe_token != old_token
+        assert coord.is_available(ep1) is True
+
+        # 一键清除全部剩余异常状态
+        res2 = client.post("/api/providers/health/reset", json={"all": True})
+        assert res2.status_code == 200
+        body2 = res2.json()
+        assert body2["cleared"] == 1
+        assert body2["providers_health"]["models"] == []
+
+
+async def test_multi_turn_error_session_idle_compaction_and_manual_compact_api(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from qq_agent_harness.web import create_app
+
+    store = make_store(tmp_path)
+    store.settings.providers["test"].max_retries = 0
+    store.settings.providers["cheap"] = ProviderSettings(
+        protocol="chat_completions", base_url="https://cheap.example/v1", max_retries=0
+    )
+    store.settings.groups["a"].context.idle_compaction = IdleCompactionSettings(
+        enabled=True,
+        after_minutes=50,
+        min_tokens=1,
+        keep_recent_turns=1,
+        model=ModelChoice(provider="cheap", name="small"),
+    )
+    monkeypatch.setattr("qq_agent_harness.providers.retry_delay", lambda *_: 0)
+
+    fail_main = False
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if "tools" not in body:
+            return httpx.Response(200, json=answer("chat_completions", "IDLE_SUMMARY"))
+        if fail_main:
+            return httpx.Response(503, json={"error": {"type": "server_error"}})
+        return httpx.Response(200, json=answer("responses", "TURN_OK"))
+
+    key = "bot:group:a"
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        runtime = AgentRuntime(
+            store,
+            ToolRegistry(lambda: store.settings),
+            FakeHub(),
+            session_factory=lambda *args: ModelSession(*args, client=client),
+        )
+        try:
+            # 积累 2 轮正常对话，再让第 3 轮报错（outcome == "error"）
+            await wake(runtime, message("第一轮长内容" * 40, "a", "group", "member"))
+            await wake(runtime, message("第二轮长内容" * 40, "a", "group", "member"))
+            fail_main = True
+            await wake(runtime, message("第三轮触发503", "a", "group", "member"))
+            retained = runtime.sessions[key]
+            assert retained.outcome == "error"
+            assert retained.model is not None and retained.model.turn == 3
+
+            # 闲置 49 分钟不触发；闲置 50 分钟后即便末轮报错也可靠触发闲时压缩
+            ended = retained.updated_at
+            assert runtime.compact_idle_sessions(now=ended + 49 * 60) == []
+            assert runtime.compact_idle_sessions(now=ended + 50 * 60) == [key]
+            await asyncio.gather(*list(runtime.workers.values()))
+            assert retained.idle_compacted_turn == 3
+            assert any(e["kind"] == "summary" for e in (runtime.inspect(key, since=None, session_id="") or {}).get("entries") or [])  # type: ignore[union-attr]
+
+            # 再新增两轮后验证手动立即压缩（跳过 50 分钟等待）与摘要状态字段
+            fail_main = False
+            await wake(runtime, message("第四轮长内容" * 40, "a", "group", "member"))
+            await wake(runtime, message("第五轮长内容" * 40, "a", "group", "member"))
+            snap_sessions = runtime.snapshot()["sessions"]
+            assert isinstance(snap_sessions, list) and isinstance(snap_sessions[0], dict)
+            idle_info = snap_sessions[0]["idle_compaction"]
+            assert isinstance(idle_info, dict)
+            assert idle_info["status"] == "waiting"
+            assert idle_info["after_minutes"] == 50
+            assert runtime.compact_now(key) is True
+            await asyncio.gather(*list(runtime.workers.values()))
+            assert retained.idle_compacted_turn == 5
+        finally:
+            await runtime.close()
+
+    # 验证 /api/sessions/compact 对不存在会话返回 404
+    app = create_app(store.path, connect_mcp=False)
+    with TestClient(app) as tc:
+        assert tc.post("/api/sessions/compact", json={"scope_key": "bot:group:missing"}).status_code == 404
+
 

@@ -510,7 +510,12 @@ class AgentRuntime:
     async def _idle_loop(self) -> None:
         while True:
             await asyncio.sleep(IDLE_SCAN_SECONDS)
-            self.compact_idle_sessions()
+            try:
+                self.compact_idle_sessions()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.error("idle_loop_scan_failed", exc_info=True)
 
     def compact_idle_sessions(self, now: float | None = None) -> list[str]:
         """两阶段闲置维护：先执行零模型开销的冷缓存瘦身，满足条件时再启动闲时深度摘要。"""
@@ -524,7 +529,8 @@ class AgentRuntime:
                 key in self.workers
                 or retained.model is None
                 or self._has_active_subagents(key)
-                or retained.outcome not in ("completed", "silent")
+                or retained.model.ledger.has_incomplete_groups()
+                or (retained.model.turn <= 1 and retained.outcome not in ("completed", "silent"))
             ):
                 continue
 
@@ -552,7 +558,7 @@ class AgentRuntime:
                         status="completed",
                     )
 
-            # 阶段 2：闲时深度摘要压缩（仅在瘦身后依然超出门槛且模型健康时启动）。
+            # 阶段 2：闲时深度摘要压缩（闲置满 after_minutes 且可压缩对话达门槛时启动）。
             if len(self.compacting) >= MAX_IDLE_COMPACTIONS:
                 continue
             if (
@@ -587,6 +593,80 @@ class AgentRuntime:
             self.workers[key] = asyncio.create_task(self._worker(key, idle=True))
             started.append(key)
         return started
+
+    def reset_provider_health(
+        self,
+        *,
+        provider: str = "",
+        endpoint: str = "",
+        protocol: str = "",
+        model: str = "",
+    ) -> int:
+        """手动清除匹配或全部模型的熔断与失败计数，并解除受阻会话的闲时压缩退避。"""
+        cleared = self.provider_coordinator.reset_circuit(
+            provider=provider,
+            endpoint=endpoint,
+            protocol=protocol,
+            model=model,
+        )
+        if cleared > 0:
+            for retained in self.sessions.values():
+                retained.idle_failures = 0
+                retained.idle_retry_after = 0.0
+            target_parts = [part for part in (provider.strip(), model.strip()) if part]
+            target_label = " / ".join(target_parts) or endpoint.strip() or "全部模型"
+            self.record(
+                "",
+                "model",
+                f"已手动清除模型异常状态（{target_label}，共 {cleared} 条路由）",
+                status="completed",
+            )
+            self.compact_idle_sessions()
+        return cleared
+
+    def on_config_updated(self) -> None:
+        """配置热重载后刷新闲时压缩退避并立即复检一次，使新的闲置时长或门槛即时生效。"""
+        for retained in self.sessions.values():
+            retained.idle_retry_after = 0.0
+        self.compact_idle_sessions()
+
+    def compact_now(self, key: str) -> bool:
+        """手动立即触发指定空闲会话的深度摘要压缩，跳过闲置等待与 token 门槛。"""
+        if self.closing:
+            raise SessionBusy("服务正在关闭，不能发起压缩")
+        retained = self.sessions.get(key)
+        if retained is None or retained.model is None:
+            raise KeyError(key)
+        if key in self.workers:
+            raise SessionBusy("会话正在处理或压缩中，请稍后再试")
+        if self._has_active_subagents(key):
+            raise SessionBusy("会话仍有后台子代理运行，请等待结束后再压缩")
+        if retained.model.ledger.has_incomplete_groups():
+            raise SessionBusy("会话存在未闭合工具调用，暂不能压缩")
+        idle_cfg = self.store.settings.conversation(retained.scope).context.idle_compaction
+        compactable = retained.model.idle_compactable_tokens(
+            keep_recent_turns=idle_cfg.keep_recent_turns
+        )
+        retained.idle_tokens = compactable
+        if compactable <= 0:
+            raise ValueError("当前没有可压缩的历史对话（可调小“保留近期完整轮次”后再试）")
+        endpoints = self.store.settings.compaction_endpoints(retained.scope)
+        if not endpoints:
+            raise ValueError("当前会话未配置有效的压缩模型")
+        if not any(self.provider_coordinator.is_available(ep) for ep in endpoints):
+            raise SessionBusy("压缩模型当前处于熔断或限流冷却期，请先清除异常状态后再试")
+        retained.idle_failures = 0
+        retained.idle_retry_after = 0.0
+        self.compacting.add(key)
+        self.turns[key] = {
+            "scope_key": key,
+            "state": "compacting",
+            "started_at": time.time(),
+            "idle": True,
+            "context": retained.model.context_state,
+        }
+        self.workers[key] = asyncio.create_task(self._worker(key, idle=True))
+        return True
 
     async def _compact_idle(self, key: str) -> None:
         """闲时深度压缩：失败或超时保留原上下文并按指数退避延后重试，绝不永久锁死。"""
@@ -624,13 +704,13 @@ class AgentRuntime:
                 )
             except ProviderError as exc:
                 retained.idle_failures += 1
-                backoff = min(3600.0, 300.0 * (3 ** (retained.idle_failures - 1)))
+                backoff = min(600.0, 30.0 * (2 ** (retained.idle_failures - 1)))
                 retained.idle_retry_after = time.monotonic() + backoff
                 self.record(key, "compaction", f"闲时压缩失败，原上下文保留：{exc}", status="error")
                 return
             except Exception as exc:
                 retained.idle_failures += 1
-                backoff = min(3600.0, 300.0 * (3 ** (retained.idle_failures - 1)))
+                backoff = min(600.0, 30.0 * (2 ** (retained.idle_failures - 1)))
                 retained.idle_retry_after = time.monotonic() + backoff
                 self.record(
                     key,
@@ -1242,6 +1322,60 @@ class AgentRuntime:
             return str(turn.get("state", "queued"))
         return "queued" if key in self.workers else "idle"
 
+    def _idle_compaction_status(self, key: str, retained: ConversationSession) -> JsonObject:
+        idle_cfg = self.store.settings.conversation(retained.scope).context.idle_compaction
+        model = retained.model
+        compactable = (
+            model.idle_compactable_tokens(keep_recent_turns=idle_cfg.keep_recent_turns)
+            if model is not None
+            else 0
+        )
+        retained.idle_tokens = compactable
+        now = time.time()
+        mono_now = time.monotonic()
+        idle_elapsed = max(0.0, now - retained.updated_at) if retained.updated_at > 0 else 0.0
+        target_seconds = idle_cfg.after_minutes * 60
+        due_in = max(0, int(round(target_seconds - idle_elapsed)))
+        retry_in = max(0, int(round(retained.idle_retry_after - mono_now)))
+
+        if key in self.compacting:
+            status = "compacting"
+        elif not idle_cfg.enabled:
+            status = "disabled"
+        elif model is None:
+            status = "disabled"
+        elif key in self.workers or self._has_active_subagents(key):
+            status = "busy"
+        elif model.turn <= 1 and retained.outcome not in ("completed", "silent"):
+            status = "unsettled"
+        elif retained.idle_compacted_turn >= model.turn:
+            status = "already_compacted"
+        elif compactable <= 0 or compactable < idle_cfg.min_tokens:
+            status = "below_threshold"
+        elif retry_in > 0:
+            status = "backoff"
+        elif due_in > 0:
+            status = "waiting"
+        else:
+            endpoints = self.store.settings.compaction_endpoints(retained.scope)
+            if not endpoints or not any(
+                self.provider_coordinator.is_available(ep) for ep in endpoints
+            ):
+                status = "model_unavailable"
+            else:
+                status = "ready"
+
+        return {
+            "enabled": idle_cfg.enabled,
+            "after_minutes": idle_cfg.after_minutes,
+            "min_tokens": idle_cfg.min_tokens,
+            "keep_recent_turns": idle_cfg.keep_recent_turns,
+            "compactable_tokens": compactable,
+            "status": status,
+            "due_in_seconds": due_in if status == "waiting" else 0,
+            "retry_in_seconds": retry_in if status == "backoff" else 0,
+        }
+
     def _summary(self, key: str, retained: ConversationSession) -> JsonObject:
         model = retained.model
         return {
@@ -1255,6 +1389,7 @@ class AgentRuntime:
             "active_subagents": self.subagents.active_count(key) if self.subagents else 0,
             "last_outcome": retained.outcome,
             "context": model.context_state if model else {},
+            "idle_compaction": self._idle_compaction_status(key, retained),
             "retained_bytes": retained.retained_bytes,
             "cleared": model is None,
             "model": model.settings.model if model else "",

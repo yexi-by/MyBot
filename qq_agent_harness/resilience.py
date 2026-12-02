@@ -30,7 +30,7 @@ CircuitState = Literal["closed", "open", "half_open"]
 CircuitKey = tuple[str, str, str, str]  # (provider_scope, sanitized_base, protocol, model)
 
 COMPACTION_MAX_RETRIES = 2
-IDLE_COMPACTION_MAX_RETRIES = 1
+IDLE_COMPACTION_MAX_RETRIES = 2
 
 SHORT_RATE_LIMIT_MAX_SECONDS = 120.0
 RATE_LIMIT_COOLDOWN_CAP_SECONDS = 60.0
@@ -38,6 +38,7 @@ QUOTA_PROBE_MAX_SECONDS = 900.0
 QUOTA_DEFAULT_OPEN_SECONDS = 600.0
 TRANSIENT_BREAKER_THRESHOLD = 5
 TRANSIENT_BREAKER_SECONDS = 30.0
+TRANSIENT_FAILURE_DECAY_SECONDS = 300.0
 
 REQUEST_PRIORITY: dict[RequestKind, int] = {
     "model": 0,
@@ -534,6 +535,7 @@ class _ModelCircuit:
     probe_at: float = 0.0
     reset_at_wall: float | None = None
     consecutive_failures: int = 0
+    last_failure_at: float = 0.0
     probe_in_flight: bool = False
     probe_token: int = 0
     provider_name: str = ""
@@ -580,22 +582,28 @@ class AcquireLease:
             probe_token=self._probe_token,
         )
 
-    def record_rate_limit(self, delay_seconds: float) -> float:
+    def record_rate_limit(
+        self, delay_seconds: float, *, trip_breaker: bool = True
+    ) -> float:
         self.settled = True
         return self._coordinator.record_rate_limit(
             self._config,
             delay_seconds,
             probe_circuit=self._probe_circuit,
             probe_token=self._probe_token,
+            trip_breaker=trip_breaker,
         )
 
-    def record_transient_failure(self, *, reason: str = "upstream_errors") -> bool:
+    def record_transient_failure(
+        self, *, reason: str = "upstream_errors", trip_breaker: bool = True
+    ) -> bool:
         self.settled = True
         return self._coordinator.record_transient_failure(
             self._config,
             reason=reason,
             probe_circuit=self._probe_circuit,
             probe_token=self._probe_token,
+            trip_breaker=trip_breaker,
         )
 
 
@@ -692,12 +700,40 @@ class ProviderCoordinator:
                 result.append(circuit)
         return result
 
+    @staticmethod
+    def _decay_stale_transient(circuit: _ModelCircuit, now: float) -> bool:
+        """非配额类的瞬时异常超过静默恢复期且无在途探针时，自动清除陈旧故障状态。"""
+        if circuit.probe_in_flight or circuit.reason == "quota_exhausted":
+            return False
+        if (
+            circuit.state == "closed"
+            and circuit.consecutive_failures == 0
+            and circuit.cooldown_until <= now
+        ):
+            return False
+        if circuit.state == "open" and now < circuit.probe_at:
+            return False
+        if circuit.cooldown_until > now:
+            return False
+        ref = max(circuit.last_failure_at, circuit.cooldown_set_at, circuit.probe_at)
+        if ref > 0.0 and (now - ref) >= TRANSIENT_FAILURE_DECAY_SECONDS:
+            circuit.state = "closed"
+            circuit.reason = ""
+            circuit.cooldown_until = 0.0
+            circuit.probe_at = 0.0
+            circuit.reset_at_wall = None
+            circuit.consecutive_failures = 0
+            circuit.last_failure_at = 0.0
+            return True
+        return False
+
     def cooldown_remaining(
         self, endpoint: ProviderSettings | ModelEndpoint | str, model: str = ""
     ) -> float:
         now = time.monotonic()
         remaining = 0.0
         for circuit in self._matching_circuits(endpoint, model):
+            self._decay_stale_transient(circuit, now)
             if circuit.state == "open":
                 remaining = max(remaining, circuit.probe_at - now)
             remaining = max(remaining, circuit.cooldown_until - now)
@@ -713,6 +749,7 @@ class ProviderCoordinator:
     ) -> bool:
         now = time.monotonic()
         for circuit in self._matching_circuits(endpoint, model):
+            self._decay_stale_transient(circuit, now)
             if circuit.state == "open" and now < circuit.probe_at:
                 return True
             if circuit.state == "half_open" and circuit.probe_in_flight:
@@ -725,6 +762,7 @@ class ProviderCoordinator:
         """当前路由是否可立即尝试（未熔断，或熔断到达探针窗口且无在途探针）。"""
         now = time.monotonic()
         for circuit in self._matching_circuits(endpoint, model):
+            self._decay_stale_transient(circuit, now)
             if circuit.state == "open":
                 if now < circuit.probe_at or circuit.probe_in_flight:
                     return False
@@ -742,6 +780,7 @@ class ProviderCoordinator:
         model: str = "",
         probe_circuit: _ModelCircuit | None = None,
         probe_token: int = 0,
+        trip_breaker: bool = True,
     ) -> float:
         if delay_seconds <= 0.0 or not math.isfinite(delay_seconds):
             return 0.0
@@ -749,12 +788,13 @@ class ProviderCoordinator:
         capped = min(RATE_LIMIT_COOLDOWN_CAP_SECONDS, delay_seconds)
         circuit = probe_circuit if probe_circuit is not None else self._circuit(endpoint, model)
         circuit.cooldown_set_at = now
+        circuit.last_failure_at = now
         circuit.cooldown_until = max(circuit.cooldown_until, now + capped)
         if probe_circuit is not None and circuit.probe_token == probe_token:
             circuit.probe_in_flight = False
         elif probe_circuit is None:
             circuit.probe_in_flight = False
-        if circuit.state == "half_open":
+        if circuit.state == "half_open" and (circuit.reason == "quota_exhausted" or trip_breaker):
             circuit.state = "open"
             delay = (
                 _probe_reopen_delay(circuit)
@@ -789,6 +829,7 @@ class ProviderCoordinator:
         circuit.state = "open"
         circuit.reason = reason
         circuit.cooldown_set_at = now
+        circuit.last_failure_at = now
         circuit.probe_at = now + probe_delay
         circuit.cooldown_until = circuit.probe_at
         circuit.reset_at_wall = wall_now + effective_reset
@@ -805,20 +846,26 @@ class ProviderCoordinator:
         reason: str = "upstream_errors",
         probe_circuit: _ModelCircuit | None = None,
         probe_token: int = 0,
+        trip_breaker: bool = True,
     ) -> bool:
         now = time.monotonic()
         circuit = probe_circuit if probe_circuit is not None else self._circuit(endpoint, model)
+        self._decay_stale_transient(circuit, now)
         circuit.consecutive_failures += 1
+        circuit.last_failure_at = now
+        if probe_circuit is None or circuit.probe_token == probe_token:
+            circuit.probe_in_flight = False
         if circuit.state == "half_open":
-            circuit.state = "open"
-            if probe_circuit is None or circuit.probe_token == probe_token:
-                circuit.probe_in_flight = False
-            circuit.cooldown_set_at = now
-            delay = _probe_reopen_delay(circuit)
-            circuit.probe_at = now + delay
-            circuit.cooldown_until = circuit.probe_at
-            return True
-        if circuit.consecutive_failures >= TRANSIENT_BREAKER_THRESHOLD:
+            # 配额耗尽探针失败始终立即重开长熔断；瞬时异常在单模型仍有重试额度时不提前锁死。
+            if circuit.reason == "quota_exhausted" or trip_breaker:
+                circuit.state = "open"
+                circuit.cooldown_set_at = now
+                delay = _probe_reopen_delay(circuit)
+                circuit.probe_at = now + delay
+                circuit.cooldown_until = circuit.probe_at
+                return True
+            return False
+        if trip_breaker and circuit.consecutive_failures >= TRANSIENT_BREAKER_THRESHOLD:
             circuit.state = "open"
             if circuit.reason != "quota_exhausted":
                 circuit.reason = reason
@@ -849,6 +896,7 @@ class ProviderCoordinator:
             probe_circuit.probe_at = 0.0
             probe_circuit.reset_at_wall = None
             probe_circuit.consecutive_failures = 0
+            probe_circuit.last_failure_at = 0.0
             probe_circuit.probe_in_flight = False
             return
         key = self.model_key(endpoint, model)
@@ -860,7 +908,58 @@ class ProviderCoordinator:
             circuit.probe_at = 0.0
             circuit.reset_at_wall = None
             circuit.consecutive_failures = 0
+            circuit.last_failure_at = 0.0
             circuit.probe_in_flight = False
+
+    def reset_circuit(
+        self,
+        *,
+        provider: str = "",
+        endpoint: str = "",
+        protocol: str = "",
+        model: str = "",
+    ) -> int:
+        """手动清除匹配路由的熔断、冷却与失败计数；全空时重置全部路由。"""
+        target_provider = provider.strip()
+        target_endpoint = sanitize_endpoint_url(endpoint) if endpoint.strip() else ""
+        target_protocol = protocol.strip()
+        target_model = model.strip()
+        reset_all = not (target_provider or target_endpoint or target_protocol or target_model)
+        cleared = 0
+        for key in list(self._circuits):
+            scope, base, proto, name = key
+            circuit = self._circuits[key]
+            effective_provider = circuit.provider_name or (scope if scope != base else "")
+            if not reset_all:
+                if (
+                    target_provider
+                    and effective_provider != target_provider
+                    and scope != target_provider
+                ):
+                    continue
+                if target_endpoint and base != target_endpoint:
+                    continue
+                if target_protocol and proto != target_protocol:
+                    continue
+                if target_model and name != target_model:
+                    continue
+            # 先清空原对象并递增 probe_token 防止在途旧探针回写脏状态，再从记录表移除。
+            circuit.state = "closed"
+            circuit.reason = ""
+            circuit.cooldown_until = 0.0
+            circuit.cooldown_set_at = 0.0
+            circuit.probe_at = 0.0
+            circuit.reset_at_wall = None
+            circuit.consecutive_failures = 0
+            circuit.last_failure_at = 0.0
+            circuit.probe_in_flight = False
+            circuit.probe_token += 1
+            del self._circuits[key]
+            cleared += 1
+        return cleared
+
+    def reset_all_circuits(self) -> int:
+        return self.reset_circuit()
 
     def _dispatch_waiters(self, slot: _EndpointSlot) -> None:
         while (slot.limit <= 0 or slot.active < slot.limit) and slot.waiters:
@@ -940,6 +1039,8 @@ class ProviderCoordinator:
 
     def status(self) -> JsonObject:
         now = time.monotonic()
+        for circuit in self._circuits.values():
+            self._decay_stale_transient(circuit, now)
         endpoints_view: JsonObject = {}
         for key, slot in self._endpoints.items():
             ep_cooldown = 0.0
@@ -1033,6 +1134,7 @@ class ProviderCoordinator:
                 matching = self._matching_circuits(config)
                 short_wait = 0.0
                 for circ in matching:
+                    self._decay_stale_transient(circ, now)
                     if circ.state == "open":
                         rem = circ.probe_at - now
                         if rem > 0.0:
@@ -1101,6 +1203,7 @@ class ProviderCoordinator:
                 recheck_short = 0.0
                 claimed_probe: _ModelCircuit | None = None
                 for circ in matching:
+                    self._decay_stale_transient(circ, now)
                     if circ.state == "open":
                         rem = circ.probe_at - now
                         if rem > 0.0:

@@ -94,6 +94,12 @@
 .health-tail {
   white-space: nowrap;
 }
+.health-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  justify-self: end;
+}
 .turn-title a {
   color: var(--text);
 }
@@ -560,16 +566,26 @@ a.activity-scope:hover {
   gap: 6px;
   height: var(--control-h-sm);
   padding: 0 12px;
-  border: none;
+  border: 1px solid transparent;
   border-radius: 999px;
   background: var(--accent);
   box-shadow: var(--shadow-pop);
   color: var(--on-accent);
   font-size: var(--fs-xs);
   cursor: pointer;
+  transition: background-color var(--dur) var(--ease), transform var(--dur) var(--ease), opacity var(--dur) var(--ease);
 }
 .session-fresh:hover {
   background: var(--accent-hover);
+}
+.session-fresh.is-subtle {
+  border-color: var(--border);
+  background: color-mix(in srgb, var(--surface) 88%, transparent);
+  backdrop-filter: blur(12px);
+  color: var(--text);
+}
+.session-fresh.is-subtle:hover {
+  background: var(--surface-2);
 }
 
 /* ---------- 后台子代理 ---------- */

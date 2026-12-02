@@ -830,7 +830,13 @@ class ModelSession:
             )
 
     async def _send(
-        self, client: httpx.AsyncClient, config: ModelEndpoint, body: JsonObject, kind: RequestKind
+        self,
+        client: httpx.AsyncClient,
+        config: ModelEndpoint,
+        body: JsonObject,
+        kind: RequestKind,
+        *,
+        has_fallback: bool = False,
     ) -> ModelResponse:
         if kind == "idle_compaction":
             max_retries = min(config.max_retries, IDLE_COMPACTION_MAX_RETRIES)
@@ -890,10 +896,15 @@ class ModelSession:
                             raise
                         except ModelRequestError as error:
                             base_delay = retry_delay(retry + 1, error.retry_after)
+                            trip_breaker = has_fallback or retry == max_retries
                             if error.error_class == "rate_limit_short" and error.retryable:
-                                shared_delay = lease.record_rate_limit(base_delay)
+                                shared_delay = lease.record_rate_limit(
+                                    base_delay, trip_breaker=trip_breaker
+                                )
                             elif error.error_class == "transient" and error.retryable:
-                                breaker_opened = lease.record_transient_failure(reason=error.reason)
+                                breaker_opened = lease.record_transient_failure(
+                                    reason=error.reason, trip_breaker=trip_breaker
+                                )
                             retry_error = error
                         else:
                             # 仅在响应解析、空回复与摘要校验全部通过后才记录成功并闭合熔断器。
@@ -1085,7 +1096,9 @@ class ModelSession:
                 retryable=True,
             ) from None
 
-    async def _request(self, body: JsonObject, *, summary: bool = False) -> ModelResponse:
+    async def _request(
+        self, body: JsonObject, *, summary: bool = False, has_fallback: bool = False
+    ) -> ModelResponse:
         if summary:
             self.compaction_request_count += 1
         else:
@@ -1093,10 +1106,15 @@ class ModelSession:
         self.context_state["model_request_count"] = self.model_request_count
         self.context_state["compaction_request_count"] = self.compaction_request_count
         kind: RequestKind = "compaction" if summary else self.default_request_kind
-        return await self._send(self.client, self.settings, body, kind)
+        return await self._send(self.client, self.settings, body, kind, has_fallback=has_fallback)
 
     async def _send_with_endpoint(
-        self, config: ModelEndpoint, body: JsonObject, kind: RequestKind
+        self,
+        config: ModelEndpoint,
+        body: JsonObject,
+        kind: RequestKind,
+        *,
+        has_fallback: bool = False,
     ) -> ModelResponse:
         if kind == "compaction":
             self.compaction_request_count += 1
@@ -1105,7 +1123,7 @@ class ModelSession:
         if self.owns_client and config.proxy != self.settings.proxy:
             client = httpx.AsyncClient(timeout=config.timeout, proxy=config.proxy, trust_env=False)
         try:
-            return await self._send(client, config, body, kind)
+            return await self._send(client, config, body, kind, has_fallback=has_fallback)
         finally:
             if client is not self.client:
                 await client.aclose()
@@ -1171,9 +1189,10 @@ class ModelSession:
                 sent_body_est = (
                     self.ledger.conversation_est_tokens() + tools_est + self._action_est()
                 )
+                has_fallback = idx + 1 < len(candidates)
                 try:
                     try:
-                        data = await self._request(body)
+                        data = await self._request(body, has_fallback=has_fallback)
                     except ContextWindowExceeded:
                         await self._compact(tools, force=True, endpoints=compaction_chain)
                         body = self._normal_body(tools)
@@ -1181,7 +1200,7 @@ class ModelSession:
                         sent_body_est = (
                             self.ledger.conversation_est_tokens() + tools_est + self._action_est()
                         )
-                        data = await self._request(body)
+                        data = await self._request(body, has_fallback=has_fallback)
                     break
                 except (ContextLimitError, CompactionError):
                     raise
@@ -1383,13 +1402,16 @@ class ModelSession:
             candidates = healthy if healthy else [candidates[0]]
 
         last_err: ProviderError | None = None
-        for ep in candidates:
+        for idx, ep in enumerate(candidates):
+            has_fallback = idx + 1 < len(candidates)
             summaries: list[str] = []
             failed = False
             for chunk in chunks:
                 body = self._summary_body(ep, chunk)
                 try:
-                    resp = await self._send_with_endpoint(ep, body, kind)
+                    resp = await self._send_with_endpoint(
+                        ep, body, kind, has_fallback=has_fallback
+                    )
                 except ContextWindowExceeded:
                     raise
                 except ProviderError as err:

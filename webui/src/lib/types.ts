@@ -283,6 +283,27 @@ export interface WorkflowDetail extends WorkflowSummary {
   subagents: SubagentSummary[];
   blackboard: BlackboardSnapshot;
 }
+export type IdleCompactionState =
+  | "disabled"
+  | "compacting"
+  | "busy"
+  | "unsettled"
+  | "already_compacted"
+  | "below_threshold"
+  | "waiting"
+  | "backoff"
+  | "model_unavailable"
+  | "ready";
+export interface IdleCompactionStatus {
+  enabled: boolean;
+  after_minutes: number;
+  min_tokens: number;
+  keep_recent_turns: number;
+  compactable_tokens: number;
+  status: IdleCompactionState;
+  due_in_seconds: number;
+  retry_in_seconds: number;
+}
 export interface RetainedSession {
   scope_key: string;
   session_id: string;
@@ -297,6 +318,7 @@ export interface RetainedSession {
   active_subagents?: number;
   last_outcome: string;
   context: TurnContext;
+  idle_compaction?: IdleCompactionStatus;
   retained_bytes: number;
   /** 上下文已在控制台重置，等待下次唤醒重新建立。 */
   cleared: boolean;

@@ -80,6 +80,18 @@ class ResetSession(Model):
     stop: bool = False
 
 
+class CompactSession(Model):
+    scope_key: str = Field(min_length=1)
+
+
+class ResetProviderHealth(Model):
+    all: bool = False
+    provider: str = ""
+    endpoint: str = ""
+    protocol: str = ""
+    model: str = ""
+
+
 class Cleanup(Model):
     mode: CleanupMode
     paths: list[str] = Field(default_factory=list)
@@ -202,6 +214,7 @@ def create_app(config_path: Path, *, connect_mcp: bool = True) -> FastAPI:
                 changed = store.reload()
                 if changed:
                     runtime.provider_coordinator.sync_providers(store.settings.providers)
+                    runtime.on_config_updated()
                     subagents.schedule()
                     runtime.record("", "config", "配置已更新并生效")
                 invalid = False
@@ -394,6 +407,7 @@ def create_app(config_path: Path, *, connect_mcp: bool = True) -> FastAPI:
     async def save_config(request: SaveConfig, response: Response) -> JsonObject:
         store.save(request.config, request.sha)
         runtime.provider_coordinator.sync_providers(store.settings.providers)
+        runtime.on_config_updated()
         subagents.schedule()
         snap = snapshot()
         expected = store.settings.server.auth_token
@@ -632,6 +646,38 @@ def create_app(config_path: Path, *, connect_mcp: bool = True) -> FastAPI:
             raise HTTPException(404, "会话尚未建立或已被回收") from None
         except SessionBusy as error:
             raise HTTPException(409, str(error)) from None
+
+    @app.post("/api/sessions/compact")
+    async def compact_session(request: CompactSession) -> JsonObject:
+        try:
+            started = runtime.compact_now(request.scope_key)
+            return {"started": started, "scope_key": request.scope_key}
+        except KeyError:
+            raise HTTPException(404, "会话尚未建立或已被回收") from None
+        except SessionBusy as error:
+            raise HTTPException(409, str(error)) from None
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from None
+
+    @app.post("/api/providers/health/reset")
+    async def reset_provider_health(request: ResetProviderHealth) -> JsonObject:
+        if not request.all and not (
+            request.provider.strip()
+            or request.endpoint.strip()
+            or request.protocol.strip()
+            or request.model.strip()
+        ):
+            raise HTTPException(400, "请指定要清除的模型路由，或传入 all=true 清除全部")
+        cleared = runtime.reset_provider_health(
+            provider="" if request.all else request.provider,
+            endpoint="" if request.all else request.endpoint,
+            protocol="" if request.all else request.protocol,
+            model="" if request.all else request.model,
+        )
+        return {
+            "cleared": cleared,
+            "providers_health": runtime.provider_coordinator.status(),
+        }
 
     @app.get("/api/workspace/status")
     async def workspace_status() -> JsonObject:

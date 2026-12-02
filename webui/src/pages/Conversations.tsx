@@ -854,8 +854,6 @@ function ConversationDetail({ route }: { route: ConversationRoute }) {
   const subagentModel = object(subagentCfg.model);
   const hasProviders = Object.keys(object(state.draft.providers)).length > 0;
   const budget = typeof model.max_context_tokens === "number" ? model.max_context_tokens : 0;
-  const triggerPct = typeof ctxCfg.trigger_percent === "number" ? ctxCfg.trigger_percent : 80;
-  const targetPct = typeof ctxCfg.target_percent === "number" ? ctxCfg.target_percent : 40;
   const personaFile =
     typeof conversation.persona_file === "string" && conversation.persona_file.trim()
       ? conversation.persona_file.trim()
@@ -1092,35 +1090,16 @@ function ConversationDetail({ route }: { route: ConversationRoute }) {
           base={[...base, "model"]}
           helpFor={{
             max_context_tokens: budget
-              ? "按当前上下文策略，达到 " +
-                formatNumber(Math.floor((budget * triggerPct) / 100)) +
-                " token（" +
-                triggerPct +
-                "%）时触发压缩，目标压至 " +
-                formatNumber(Math.floor((budget * targetPct) / 100)) +
-                " token（" +
-                targetPct +
-                "%）。"
+              ? "接近 " +
+                formatNumber(Math.floor((budget * 80) / 100)) +
+                " token（80%）时自动触发轮内压缩，压回约 " +
+                formatNumber(Math.floor((budget * 20) / 100)) +
+                " token（20%）。"
               : undefined,
           }}
         />
         <FallbackModelsCard base={[...base, "fallback_models"]} />
-        <ConfigSection
-          def={contextSection}
-          base={[...base, "context"]}
-          helpFor={{
-            trigger_percent:
-              budget && triggerPct
-                ? "达到约 " + formatNumber(Math.floor((budget * triggerPct) / 100)) + " token 时触发轮内压缩。"
-                : undefined,
-            target_percent:
-              budget && targetPct
-                ? "压缩后将上下文降至约 " +
-                  formatNumber(Math.floor((budget * targetPct) / 100)) +
-                  " token（须低于触发阈值）。"
-                : undefined,
-          }}
-        />
+        <ConfigSection def={contextSection} base={[...base, "context"]} />
         <ConfigSection def={idleCompactionSection} base={[...base, "context", "idle_compaction"]} />
         <ConfigSection
           def={compactionModelSection}

@@ -429,7 +429,7 @@ async def test_exhausted_idle_compaction_keeps_context_and_is_not_rescheduled(
         assert runtime.compact_idle_sessions(now=ended + 3600) == []
         await wake(runtime, message("second", "a", "group", "member"))
         await runtime.close()
-    assert summaries == 2
+    assert summaries == 3
     assert "INPUT_first" in context_text(turns[-1])
 
 

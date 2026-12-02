@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import {
   ArrowDown,
@@ -13,6 +13,7 @@ import {
   RotateCcw,
   ScrollText,
   Send,
+  Shrink,
   SlidersHorizontal,
   Terminal,
 } from "lucide-react";
@@ -22,6 +23,7 @@ import { conversationRoute, scopeLabel } from "../lib/conversations";
 import {
   formatBytes,
   formatClock,
+  formatCooldown,
   formatDuration,
   formatNumber,
   formatRelative,
@@ -38,6 +40,7 @@ import {
 import { linkHandler, navigate, prefersReducedMotion } from "../lib/navigation";
 import { runtimeResource, toolsResource, useGroupNames, useResource } from "../lib/resource";
 import {
+  compactSession,
   groupEntries,
   isBusy,
   isSubagentActive,
@@ -74,6 +77,7 @@ import type {
   ToolOutcome,
   WorkflowSummary,
 } from "../lib/types";
+import { useMediaQuery } from "../lib/ui";
 import type { Tone } from "../lib/ui";
 import type { Route } from "../routes";
 
@@ -841,6 +845,7 @@ function blockKey(block: TimelineBlock, index: number) {
 
 function Timeline({
   entries,
+  sessionKey,
   marker,
   active,
   cleared = false,
@@ -849,11 +854,13 @@ function Timeline({
   subagentsById,
   workflowsById,
   onSubagentChanged,
+  onRefresh,
   title = "保留的上下文",
   emptyTitle,
   emptyDetail,
 }: {
   entries: SessionEntry[];
+  sessionKey: string;
   marker: string;
   active: boolean;
   cleared?: boolean;
@@ -862,6 +869,7 @@ function Timeline({
   subagentsById?: Map<string, SubagentSummary>;
   workflowsById?: Map<string, WorkflowSummary>;
   onSubagentChanged?: () => void;
+  onRefresh?: () => void;
   title?: string;
   emptyTitle?: string;
   emptyDetail?: string;
@@ -869,43 +877,191 @@ function Timeline({
   const tools = useToolTitles();
   const hasEntries = entries.length > 0;
   const blocks = useMemo(() => groupEntries(entries), [entries]);
+  const sectionRef = useRef<HTMLElement>(null);
   const end = useRef<HTMLDivElement>(null);
-  const nearBottom = useRef(false);
+  const autoFollow = useRef(true);
+  const initializedFor = useRef("");
   const seen = useRef("");
+  const lastScrollTop = useRef<number | null>(null);
+  const programmaticUntil = useRef(0);
+  const lastPullRefresh = useRef(0);
   const [fresh, setFresh] = useState(false);
-  useEffect(() => {
-    const scroller = end.current?.closest(".md-detail") as HTMLElement | null;
-    const check = () => {
-      const winNear = window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 160;
-      const paneNear = scroller
-        ? scroller.clientHeight + scroller.scrollTop >= scroller.scrollHeight - 160
-        : true;
-      nearBottom.current = scroller && scroller.scrollHeight > scroller.clientHeight + 4 ? paneNear : winNear;
-      if (nearBottom.current) setFresh(false);
-    };
-    check();
-    window.addEventListener("scroll", check, { passive: true });
-    window.addEventListener("resize", check);
-    scroller?.addEventListener("scroll", check, { passive: true });
-    return () => {
-      window.removeEventListener("scroll", check);
-      window.removeEventListener("resize", check);
-      scroller?.removeEventListener("scroll", check);
-    };
-  }, [hasEntries]);
-  const jump = () => {
-    end.current?.scrollIntoView({ behavior: prefersReducedMotion() ? "instant" : "smooth", block: "end" });
+  const [showJump, setShowJump] = useState(false);
+
+  const getScroller = useCallback(() => {
+    const pane = end.current?.closest(".md-detail") as HTMLElement | null;
+    if (pane && pane.scrollHeight > pane.clientHeight + 4) return pane;
+    return null;
+  }, []);
+
+  const readScroll = useCallback(() => {
+    const pane = getScroller();
+    if (pane) {
+      return {
+        top: pane.scrollTop,
+        client: pane.clientHeight,
+        height: pane.scrollHeight,
+        distance: pane.scrollHeight - (pane.scrollTop + pane.clientHeight),
+      };
+    }
+    const doc = document.documentElement;
+    const top = window.scrollY;
+    const client = window.innerHeight;
+    const height = doc.scrollHeight;
+    return { top, client, height, distance: height - (top + client) };
+  }, [getScroller]);
+
+  const scrollToBottom = useCallback(
+    (smooth = false) => {
+      const behavior: ScrollBehavior = smooth && !prefersReducedMotion() ? "smooth" : "instant";
+      programmaticUntil.current = performance.now() + (behavior === "smooth" ? 480 : 140);
+      const pane = getScroller();
+      if (pane) {
+        pane.scrollTo({ top: pane.scrollHeight, behavior });
+      } else {
+        window.scrollTo({ top: document.documentElement.scrollHeight, behavior });
+      }
+    },
+    [getScroller],
+  );
+
+  // 打开或切换会话后，直接定位到最底部显示最新内容，并启用底部自动跟随。
+  useLayoutEffect(() => {
+    if (!hasEntries || initializedFor.current === sessionKey) return;
+    initializedFor.current = sessionKey;
+    seen.current = marker;
+    autoFollow.current = true;
     setFresh(false);
-  };
-  // 有新条目时：已在底部附近就跟随到最新；否则提示，不打断正在阅读的位置。
+    setShowJump(false);
+    scrollToBottom(false);
+    const raf1 = requestAnimationFrame(() => {
+      if (autoFollow.current) scrollToBottom(false);
+    });
+    const raf2 = requestAnimationFrame(() => {
+      lastScrollTop.current = readScroll().top;
+    });
+    return () => {
+      cancelAnimationFrame(raf1);
+      cancelAnimationFrame(raf2);
+    };
+  }, [hasEntries, sessionKey, marker, scrollToBottom, readScroll]);
+
+  // 监听用户滚动：向上翻看历史时立刻暂停跟随，绝不强行跳回下面；滚回底部自动恢复跟随并触发刷新。
+  useEffect(() => {
+    if (!hasEntries) return;
+    const pane = end.current?.closest(".md-detail") as HTMLElement | null;
+    const triggerPullRefresh = () => {
+      if (!onRefresh) return;
+      const now = performance.now();
+      if (now - lastPullRefresh.current < 1500) return;
+      lastPullRefresh.current = now;
+      onRefresh();
+    };
+    const pauseFollow = () => {
+      programmaticUntil.current = 0;
+      autoFollow.current = false;
+    };
+    const onWheel = (event: WheelEvent) => {
+      if (event.deltaY < 0) {
+        pauseFollow();
+        return;
+      }
+      if (event.deltaY > 0) {
+        const metrics = readScroll();
+        if (metrics.distance <= 16) {
+          autoFollow.current = true;
+          setFresh(false);
+          setShowJump(false);
+          triggerPullRefresh();
+        }
+      }
+    };
+    let touchStartY: number | null = null;
+    const onTouchStart = (event: TouchEvent) => {
+      touchStartY = event.touches[0]?.clientY ?? null;
+    };
+    const onTouchMove = (event: TouchEvent) => {
+      const currentY = event.touches[0]?.clientY;
+      if (touchStartY === null || currentY === undefined) return;
+      if (currentY > touchStartY + 8) {
+        pauseFollow();
+      } else if (currentY < touchStartY - 12 && readScroll().distance <= 16) {
+        triggerPullRefresh();
+      }
+    };
+    const onScroll = () => {
+      const metrics = readScroll();
+      const prevTop = lastScrollTop.current;
+      lastScrollTop.current = metrics.top;
+      if (performance.now() < programmaticUntil.current) return;
+      const movedUp = prevTop !== null && metrics.top < prevTop - 2;
+      const movedDown = prevTop !== null && metrics.top > prevTop + 2;
+      if (movedUp && metrics.distance > 36) {
+        autoFollow.current = false;
+        setShowJump(metrics.distance > 120);
+        return;
+      }
+      if (metrics.distance <= 64) {
+        autoFollow.current = true;
+        setFresh(false);
+        setShowJump(false);
+        if (movedDown && metrics.distance <= 12) triggerPullRefresh();
+      } else {
+        autoFollow.current = false;
+        setShowJump(metrics.distance > 120);
+      }
+    };
+    const gestureTarget: EventTarget = pane ?? window;
+    window.addEventListener("scroll", onScroll, { passive: true });
+    window.addEventListener("resize", onScroll);
+    pane?.addEventListener("scroll", onScroll, { passive: true });
+    gestureTarget.addEventListener("wheel", onWheel as EventListener, { passive: true });
+    gestureTarget.addEventListener("touchstart", onTouchStart as EventListener, { passive: true });
+    gestureTarget.addEventListener("touchmove", onTouchMove as EventListener, { passive: true });
+    return () => {
+      window.removeEventListener("scroll", onScroll);
+      window.removeEventListener("resize", onScroll);
+      pane?.removeEventListener("scroll", onScroll);
+      gestureTarget.removeEventListener("wheel", onWheel as EventListener);
+      gestureTarget.removeEventListener("touchstart", onTouchStart as EventListener);
+      gestureTarget.removeEventListener("touchmove", onTouchMove as EventListener);
+    };
+  }, [hasEntries, onRefresh, readScroll]);
+
+  const jump = useCallback(() => {
+    autoFollow.current = true;
+    setFresh(false);
+    setShowJump(false);
+    scrollToBottom(true);
+    onRefresh?.();
+  }, [onRefresh, scrollToBottom]);
+
+  // 有新条目到达时：处于底部跟随则自动贴底，正在向上浏览则仅提示不拉回。
   useEffect(() => {
     const previous = seen.current;
     seen.current = marker;
     if (!previous || previous === marker) return;
-    if (nearBottom.current)
-      end.current?.scrollIntoView({ behavior: prefersReducedMotion() ? "instant" : "smooth", block: "end" });
-    else setFresh(true);
-  }, [marker]);
+    if (autoFollow.current) {
+      scrollToBottom(false);
+      requestAnimationFrame(() => {
+        if (autoFollow.current) scrollToBottom(false);
+      });
+    } else {
+      setFresh(true);
+    }
+  }, [marker, scrollToBottom]);
+
+  // 内容高度动态增长（实时日志、媒体加载等）时仅在跟随模式下贴底，绝不干扰向上浏览。
+  useEffect(() => {
+    const node = sectionRef.current;
+    if (!node || !hasEntries || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      if (autoFollow.current) scrollToBottom(false);
+    });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [hasEntries, scrollToBottom]);
+
   if (!hasEntries)
     return (
       <EmptyState
@@ -919,7 +1075,7 @@ function Timeline({
     );
   const lastTurn = blocks.findLast((block) => block.type === "turn");
   return (
-    <section className="session-timeline" aria-label={title}>
+    <section ref={sectionRef} className="session-timeline" aria-label={title}>
       <div className="session-timeline-head">
         <h3 className="grow">{title}</h3>
         <Button size="sm" variant="ghost" icon={ArrowDown} onClick={jump}>
@@ -957,10 +1113,14 @@ function Timeline({
         ),
       )}
       <div ref={end} className="session-end" />
-      {fresh && (
-        <button type="button" className="session-fresh" onClick={jump}>
+      {(fresh || showJump) && (
+        <button
+          type="button"
+          className={"session-fresh" + (fresh ? "" : " is-subtle")}
+          onClick={jump}
+        >
           <ArrowDown size={14} aria-hidden="true" />
-          有新内容
+          {fresh ? "有新内容" : "回到底部"}
         </button>
       )}
     </section>
@@ -1540,6 +1700,33 @@ function SessionSummary({
               : "—"}
           </dd>
         </div>
+        {detail.idle_compaction && (
+          <div>
+            <dt>闲时压缩</dt>
+            <dd className="num">
+              {!detail.idle_compaction.enabled
+                ? "未启用"
+                : detail.idle_compaction.status === "compacting"
+                  ? "压缩中"
+                  : detail.idle_compaction.status === "waiting"
+                    ? `距触发 ${formatDuration(detail.idle_compaction.due_in_seconds)}`
+                    : detail.idle_compaction.status === "backoff"
+                      ? `重试等待 ${formatCooldown(detail.idle_compaction.retry_in_seconds)}`
+                      : detail.idle_compaction.status === "model_unavailable"
+                        ? "模型冷却/熔断中"
+                        : detail.idle_compaction.status === "already_compacted"
+                          ? "本轮已压缩"
+                          : detail.idle_compaction.status === "below_threshold"
+                            ? `未达门槛（可压 ${formatNumber(detail.idle_compaction.compactable_tokens)} / ${formatNumber(detail.idle_compaction.min_tokens)}）`
+                            : detail.idle_compaction.status === "ready"
+                              ? "等待调度"
+                              : "空闲后检查"}
+              {detail.idle_compaction.enabled && (
+                <span className="stat-note">闲置 {detail.idle_compaction.after_minutes} 分钟触发</span>
+              )}
+            </dd>
+          </div>
+        )}
       </dl>
       {workflows.length > 0 && (
         <SessionWorkflows scopeKey={scopeKey} workflows={workflows} onChanged={onSubagentChanged} />
@@ -1599,6 +1786,7 @@ function AvailableTools({ names, titles }: { names: string[]; titles: Map<string
 
 function SessionView({ scopeKey, runtime }: { scopeKey: string; runtime: RuntimeEnvelope | null }) {
   const groups = useGroupNames();
+  const [compactingNow, setCompactingNow] = useState(false);
   const summary = runtime?.sessions.find((item) => item.scope_key === scopeKey);
   const preparing = runtime?.turns.some((turn) => turn.scope_key === scopeKey) ?? false;
   const runtimeSubs = useMemo(
@@ -1690,6 +1878,8 @@ function SessionView({ scopeKey, runtime }: { scopeKey: string; runtime: Runtime
   const busy = isBusy(detail.state);
   const activeSubs = detail.active_subagents ?? 0;
   const needStop = busy || activeSubs > 0;
+  const canCompactNow =
+    !detail.cleared && !needStop && (detail.idle_compaction?.compactable_tokens ?? 0) > 0;
   return (
     <div className="detail">
       <div className="detail-sticky">
@@ -1725,6 +1915,24 @@ function SessionView({ scopeKey, runtime }: { scopeKey: string; runtime: Runtime
                   }}
                 >
                   停止本轮
+                </Button>
+              )}
+              {!detail.cleared && !needStop && (
+                <Button
+                  icon={Shrink}
+                  loading={compactingNow}
+                  disabled={!canCompactNow}
+                  onClick={async () => {
+                    setCompactingNow(true);
+                    try {
+                      await compactSession(scopeKey);
+                      refresh();
+                    } finally {
+                      setCompactingNow(false);
+                    }
+                  }}
+                >
+                  立即压缩
                 </Button>
               )}
               <Button
@@ -1764,6 +1972,7 @@ function SessionView({ scopeKey, runtime }: { scopeKey: string; runtime: Runtime
         />
         <Timeline
           entries={detail.entries ?? []}
+          sessionKey={scopeKey + ":" + detail.session_id}
           marker={detail.session_id + ":" + detail.version}
           active={busy}
           cleared={detail.cleared}
@@ -1772,6 +1981,7 @@ function SessionView({ scopeKey, runtime }: { scopeKey: string; runtime: Runtime
           subagentsById={subagentsById}
           workflowsById={workflowsById}
           onSubagentChanged={refresh}
+          onRefresh={refresh}
         />
       </div>
     </div>
@@ -2218,9 +2428,11 @@ function SubagentView({
         <SubagentControlCard detail={detail} onSubmitted={refresh} />
         <Timeline
           entries={detail.entries ?? []}
+          sessionKey={"subagent:" + detail.subagent_id}
           marker={detail.subagent_id + ":" + detail.version}
           active={active}
           botId={botId}
+          onRefresh={refresh}
           title="子代理会话轨迹"
           emptyTitle="还没有执行记录"
           emptyDetail="子代理启动后，任务输入、每步工具调用、纠偏指令与汇报会实时显示在这里。"
@@ -2233,6 +2445,13 @@ function SubagentView({
 export function SessionsPage({ route }: { route: SessionsRoute }) {
   const runtime = useResource(runtimeResource, 3000);
   const rows = useMemo(() => rowsOf(runtime.data), [runtime.data]);
+  const isMobile = useMediaQuery("(max-width: 767px)");
+  useEffect(() => {
+    // 桌面分栏打开会话页时，自动选中并展示最新会话。
+    if (!isMobile && !route.key && rows.length > 0) {
+      void navigate(sessionRoute(rows[0].key), { replace: true });
+    }
+  }, [isMobile, route.key, rows]);
   return (
     <MasterDetail
       label="会话列表"

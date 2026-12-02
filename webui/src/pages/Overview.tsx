@@ -66,6 +66,7 @@ import {
 import {
   isSubagentActive,
   isSubagentExecuting,
+  resetProviderHealth,
   sessionRoute,
   stopSubagent,
   stopTurn,
@@ -602,6 +603,15 @@ function RetainedSessions({ sessions }: { sessions: RetainedSession[] }) {
                     {session.cleared ? "上下文已重置，下次唤醒时重新建立" : "已接入 " + session.turns + " 轮"}
                     {session.updated_at > 0 ? " · 最近结束于 " + formatRelative(session.updated_at) : ""}
                     {session.context.compactions ? " · 已压缩 " + session.context.compactions + " 次" : ""}
+                    {!session.cleared && session.idle_compaction?.enabled && session.idle_compaction.status === "waiting" && session.idle_compaction.due_in_seconds > 0
+                      ? " · 距闲时压缩 " + formatDuration(session.idle_compaction.due_in_seconds)
+                      : ""}
+                    {!session.cleared && session.idle_compaction?.enabled && session.idle_compaction.status === "backoff" && session.idle_compaction.retry_in_seconds > 0
+                      ? " · 压缩重试等待 " + formatCooldown(session.idle_compaction.retry_in_seconds)
+                      : ""}
+                    {!session.cleared && session.idle_compaction?.enabled && session.idle_compaction.status === "model_unavailable"
+                      ? " · 压缩模型冷却中"
+                      : ""}
                   </div>
                 </div>
                 {!session.cleared ? <ContextMeter context={session.context} /> : <span />}
@@ -856,6 +866,7 @@ function QuickSessionList({ sessions, turns }: { sessions: RetainedSession[]; tu
 }
 
 function ProviderHealthCard({ health }: { health?: ProvidersHealth }) {
+  const [busyKey, setBusyKey] = useState<string | null>(null);
   const models = health?.models ?? [];
   const activeEndpoints = Object.entries(health?.endpoints ?? {}).filter(
     ([, ep]) => ep.active > 0 || ep.queued > 0 || ep.cooldown_remaining > 0,
@@ -865,26 +876,70 @@ function ProviderHealthCard({ health }: { health?: ProvidersHealth }) {
   const degradedCount = models.filter(
     (item) => item.state === "half_open" || (item.state === "closed" && item.cooldown_remaining > 0),
   ).length;
+  const abnormalCount = models.filter(
+    (item) =>
+      item.state !== "closed" || item.cooldown_remaining > 0 || item.consecutive_failures > 0,
+  ).length;
+  const clearAll = async () => {
+    setBusyKey("__all__");
+    try {
+      await resetProviderHealth({ all: true });
+    } finally {
+      setBusyKey(null);
+    }
+  };
+  const clearOne = async (rowKey: string, item: ProvidersHealth["models"][number]) => {
+    setBusyKey(rowKey);
+    try {
+      await resetProviderHealth({
+        provider: item.provider,
+        endpoint: item.endpoint,
+        protocol: item.protocol ?? "",
+        model: item.model,
+      });
+    } finally {
+      setBusyKey(null);
+    }
+  };
   return (
     <section className="card">
       <header className="card-header">
         <div className="grow">
           <h2>模型熔断与并发健康</h2>
           <p className="card-subtitle">
-            按路由独立追踪日配额耗尽、限流冷却与熔断探针；配额耗尽时自动快速切换回落链。
+            按路由独立追踪日配额耗尽、限流冷却与熔断探针；配额耗尽时自动快速切换回落链，可随时手动清除异常状态。
           </p>
         </div>
-        {openCount > 0 ? (
-          <Badge tone="danger">{openCount} 个模型熔断中</Badge>
-        ) : degradedCount > 0 ? (
-          <Badge tone="warning">{degradedCount} 个模型冷却/探测中</Badge>
-        ) : (
-          <Badge tone="success">全部健康</Badge>
-        )}
+        <div className="row">
+          {openCount > 0 ? (
+            <Badge tone="danger">{openCount} 个模型熔断中</Badge>
+          ) : degradedCount > 0 ? (
+            <Badge tone="warning">{degradedCount} 个模型冷却/探测中</Badge>
+          ) : (
+            <Badge tone="success">全部健康</Badge>
+          )}
+          {abnormalCount > 0 && (
+            <Button
+              size="sm"
+              variant="ghost"
+              icon={RotateCcw}
+              loading={busyKey === "__all__"}
+              disabled={busyKey !== null}
+              onClick={() => void clearAll()}
+            >
+              全部重置
+            </Button>
+          )}
+        </div>
       </header>
       <ul className="turns">
         {models.length > 0
           ? models.map((item) => {
+              const rowKey = [item.provider, item.endpoint, item.protocol ?? "", item.model].join("::");
+              const abnormal =
+                item.state !== "closed" ||
+                item.cooldown_remaining > 0 ||
+                item.consecutive_failures > 0;
               const badgeTone: Tone =
                 item.state === "open"
                   ? "danger"
@@ -903,10 +958,7 @@ function ProviderHealthCard({ health }: { health?: ProvidersHealth }) {
               const reasonLabel = circuitReason(item.reason);
               const cooldownLabel = item.state === "open" ? "距下次探测" : "短冷却剩余";
               return (
-                <li
-                  className="health-row"
-                  key={[item.provider, item.endpoint, item.protocol ?? "", item.model].join("::")}
-                >
+                <li className="health-row" key={rowKey}>
                   <QQAvatar
                     kind="icon"
                     icon={Gauge}
@@ -936,9 +988,25 @@ function ProviderHealthCard({ health }: { health?: ProvidersHealth }) {
                         : ""}
                     </div>
                   </div>
-                  <span className="tiny muted num health-tail">
-                    {item.consecutive_failures > 0 ? `连续失败 ${item.consecutive_failures} 次` : ""}
-                  </span>
+                  <div className="health-actions">
+                    {item.consecutive_failures > 0 && (
+                      <span className="tiny muted num health-tail">
+                        连续失败 {item.consecutive_failures} 次
+                      </span>
+                    )}
+                    {abnormal && (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        icon={RotateCcw}
+                        loading={busyKey === rowKey}
+                        disabled={busyKey !== null}
+                        onClick={() => void clearOne(rowKey, item)}
+                      >
+                        清除异常
+                      </Button>
+                    )}
+                  </div>
                 </li>
               );
             })

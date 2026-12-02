@@ -455,6 +455,51 @@ export async function sendWorkflowInstruction(
   }
 }
 
+export async function compactSession(scopeKey: string): Promise<boolean> {
+  try {
+    await post<{ started: boolean; scope_key: string }>("/api/sessions/compact", {
+      scope_key: scopeKey,
+    });
+    toast("已开始压缩上下文；期间有新消息到达会自动中断并保留原文", "success");
+    return true;
+  } catch (error) {
+    toast("发起压缩失败：" + errorMessage(error), "danger");
+    return false;
+  } finally {
+    void runtimeResource.refresh();
+  }
+}
+
+export async function resetProviderHealth(target: {
+  all?: boolean;
+  provider?: string;
+  endpoint?: string;
+  protocol?: string;
+  model?: string;
+}): Promise<number> {
+  try {
+    const result = await post<{ cleared: number }>("/api/providers/health/reset", {
+      all: Boolean(target.all),
+      provider: target.provider ?? "",
+      endpoint: target.endpoint ?? "",
+      protocol: target.protocol ?? "",
+      model: target.model ?? "",
+    });
+    toast(
+      result.cleared > 0
+        ? `已清除 ${result.cleared} 条模型异常状态`
+        : "当前没有需要清除的异常状态",
+      result.cleared > 0 ? "success" : "neutral",
+    );
+    return result.cleared;
+  } catch (error) {
+    toast("清除异常状态失败：" + errorMessage(error), "danger");
+    return 0;
+  } finally {
+    void runtimeResource.refresh();
+  }
+}
+
 /** 停止整个多子代理工作流及其下全部活跃/等待节点。 */
 export async function stopWorkflow(workflowId: string, title?: string): Promise<boolean> {
   const accepted = await confirm({
