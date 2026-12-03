@@ -11,7 +11,7 @@ from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError as SchemaError
 from pydantic import Field, JsonValue, ValidationError, model_validator
 
-from .contracts import JsonObject, Model, schema
+from .contracts import JsonObject, Model, provider_schema, schema
 from .session_view import scrub
 
 MAX_BLACKBOARD_ENTRIES = 128
@@ -295,17 +295,17 @@ def local_board_definitions() -> list[JsonObject]:
                 "上报阶段进度、关键结果与产出的工作区文件或 generated_id。"
                 "完成耗时步骤后及时调用，避免超时或中断丢失已有成果。"
             ),
-            "parameters": schema(CheckpointInput),
+            "parameters": provider_schema(schema(CheckpointInput)),
         },
         {
             "name": "board__write",
             "description": "向共享黑板写入结构化数据（如索引、参数、文件路径、结论），供并行或下游子代理读取。",
-            "parameters": schema(BoardWriteInput),
+            "parameters": provider_schema(schema(BoardWriteInput)),
         },
         {
             "name": "board__read",
             "description": "读取共享黑板数据与已登记工件。传 key 读取单条内容；留空列出全部键摘要与工件路径。",
-            "parameters": schema(BoardReadInput),
+            "parameters": provider_schema(schema(BoardReadInput)),
         },
     ]
 

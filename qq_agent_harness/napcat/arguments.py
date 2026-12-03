@@ -368,7 +368,22 @@ class AtPart(Model):
 
 class ReplyPart(Model):
     type: Literal["reply"]
-    message_id: Id = Field(description="要引用的当前目标会话消息 ID")
+    message_id: Id | None = Field(default=None, description="要引用的当前目标会话消息 ID")
+    id: Id | None = Field(
+        default=None,
+        exclude=True,
+        description="message_id 的兼容别名（优先填写 message_id）",
+    )
+
+    @model_validator(mode="after")
+    def resolve_message_id(self) -> ReplyPart:
+        if self.message_id and self.id and self.message_id != self.id:
+            raise ValueError("reply 片段同时提供 message_id 与 id 时二者必须一致")
+        resolved = self.message_id or self.id
+        if not resolved:
+            raise ValueError("reply 片段必须提供 message_id")
+        self.message_id = resolved
+        return self
 
 
 class FacePart(Model):

@@ -16,7 +16,7 @@ from .contracts import (
     ToolContext,
     ToolDefinition,
     ToolResult,
-    compact_schema,
+    provider_schema,
 )
 from .settings import HarnessSettings, Policy
 from .spill import DEFAULT_SPILL_READ_LIMIT, MAX_SPILL_READ_LIMIT
@@ -487,7 +487,7 @@ class ToolRegistry:
         return ToolResult.success(chunk)
 
     def definition(self, tool: ToolDefinition, scope: ConversationScope) -> JsonObject:
-        parameters = compact_schema(tool.parameters)
+        parameters = provider_schema(tool.parameters)
         if tool.cross_scope:
             properties = parameters.get("properties")
             if isinstance(properties, dict):

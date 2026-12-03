@@ -282,6 +282,252 @@ def compact_schema(parameters: JsonObject) -> JsonObject:
     return result
 
 
+def _json_pointer_get(root: JsonObject, ref: str) -> JsonValue | None:
+    if not ref.startswith("#/"):
+        return None
+    current: JsonValue = root
+    for raw_part in ref[2:].split("/"):
+        part = unquote(raw_part).replace("~1", "/").replace("~0", "~")
+        if isinstance(current, dict) and part in current:
+            current = current[part]
+        elif isinstance(current, list) and part.isdigit() and int(part) < len(current):
+            current = current[int(part)]
+        else:
+            return None
+    return current
+
+
+def _infer_json_type(value: JsonValue) -> str | None:
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, int):
+        return "integer"
+    if isinstance(value, float):
+        return "number"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, dict):
+        return "object"
+    return None
+
+
+def _is_null_branch(branch: JsonValue) -> bool:
+    return isinstance(branch, dict) and branch.get("type") == "null" and set(branch) <= {"type", "title"}
+
+
+def _branch_disc_values(branch: JsonObject, key: str) -> list[str] | None:
+    props = branch.get("properties")
+    if not isinstance(props, dict):
+        return None
+    prop = props.get(key)
+    if not isinstance(prop, dict):
+        return None
+    if isinstance(const_val := prop.get("const"), str):
+        return [const_val]
+    enum_vals = prop.get("enum")
+    if isinstance(enum_vals, list) and enum_vals and all(isinstance(v, str) for v in enum_vals):
+        return [str(v) for v in enum_vals]
+    return None
+
+
+def _flatten_object_union(node: JsonObject, branches: list[JsonValue]) -> JsonObject | None:
+    if len(branches) < 2:
+        return None
+    obj_branches: list[JsonObject] = []
+    for branch in branches:
+        if not isinstance(branch, dict):
+            return None
+        if not isinstance(branch.get("properties"), dict):
+            return None
+        obj_branches.append(branch)
+
+    # 检测共享判别键（优先 "type"）
+    disc_key: str | None = None
+    first_props = obj_branches[0]["properties"]
+    assert isinstance(first_props, dict)
+    candidate_keys = (["type"] if "type" in first_props else []) + [
+        k for k in first_props if k != "type"
+    ]
+    for candidate in candidate_keys:
+        if all(_branch_disc_values(branch, candidate) is not None for branch in obj_branches):
+            disc_key = candidate
+            break
+
+    merged_props: JsonObject = {}
+    all_disc_values: list[str] = []
+    prop_entries: dict[str, list[tuple[list[str], bool, JsonObject]]] = {}
+    branch_required_sets: list[set[str]] = []
+
+    for branch in obj_branches:
+        props = branch["properties"]
+        assert isinstance(props, dict)
+        req_raw = branch.get("required")
+        req_set = {str(r) for r in req_raw} if isinstance(req_raw, list) else set()
+        branch_required_sets.append(req_set)
+        disc_vals = _branch_disc_values(branch, disc_key) if disc_key else []
+        assert disc_vals is not None
+        for dv in disc_vals:
+            if dv not in all_disc_values:
+                all_disc_values.append(dv)
+        for pname, pschema in props.items():
+            if not isinstance(pschema, dict):
+                continue
+            if pname == disc_key:
+                continue
+            prop_entries.setdefault(pname, []).append((disc_vals, pname in req_set, pschema))
+
+    if disc_key is not None:
+        merged_props[disc_key] = {
+            "type": "string",
+            "enum": [v for v in all_disc_values],
+        }
+
+    for pname, entries in prop_entries.items():
+        base = deepcopy(entries[0][2])
+        # 收集同字段在各分支里的类型、枚举与说明
+        descs: list[str] = []
+        seen_types: list[str] = []
+        used_by_all_disc: list[str] = []
+        req_in_all = True
+        for disc_vals, is_req, pschema in entries:
+            if not is_req:
+                req_in_all = False
+            for dv in disc_vals:
+                if dv not in used_by_all_disc:
+                    used_by_all_disc.append(dv)
+            ptype = pschema.get("type")
+            if isinstance(ptype, str) and ptype not in seen_types:
+                seen_types.append(ptype)
+            desc = pschema.get("description")
+            if isinstance(desc, str) and desc.strip():
+                clean_desc = desc.strip()
+                if len(entries) > 1 and disc_vals:
+                    tagged = f"{'/'.join(disc_vals)}：{clean_desc}"
+                    if tagged not in descs:
+                        descs.append(tagged)
+                elif clean_desc not in descs:
+                    descs.append(clean_desc)
+
+        if len(seen_types) == 1:
+            base["type"] = seen_types[0]
+        elif len(seen_types) > 1:
+            base.pop("type", None)
+
+        if disc_key and used_by_all_disc and len(used_by_all_disc) < len(all_disc_values):
+            req_tag = " 必填" if req_in_all else ""
+            prefix = f"[{disc_key}={'/'.join(used_by_all_disc)}{req_tag}] "
+            body = "；".join(descs) if descs else ""
+            base["description"] = (prefix + body).strip()
+        elif descs:
+            base["description"] = "；".join(descs)
+
+        merged_props[pname] = base
+
+    common_required = (
+        sorted(set.intersection(*branch_required_sets)) if branch_required_sets else []
+    )
+    if disc_key and disc_key in common_required:
+        common_required = [disc_key, *(k for k in common_required if k != disc_key)]
+
+    flattened: JsonObject = {"type": "object", "properties": merged_props}
+    if common_required:
+        flattened["required"] = [k for k in common_required]
+    if isinstance(desc := node.get("description"), str) and desc.strip():
+        flattened["description"] = desc
+    if "additionalProperties" in node:
+        flattened["additionalProperties"] = node["additionalProperties"]
+    return flattened
+
+
+def _to_provider_node(
+    node: JsonObject, root: JsonObject, visiting: frozenset[str]
+) -> JsonObject:
+    current = deepcopy(node)
+
+    # 1. 内联解析本地 $ref（兼容 sibling description），避免 Gemini/CPA 剥离 $defs 导致子字段消失。
+    if isinstance(ref := current.get("$ref"), str):
+        outer_desc = current.get("description")
+        if ref not in visiting and isinstance(target := _json_pointer_get(root, ref), dict):
+            resolved = _to_provider_node(target, root, visiting | {ref})
+            siblings = {k: v for k, v in current.items() if k != "$ref"}
+            merged: JsonObject = {**resolved, **siblings}
+            if isinstance(outer_desc, str) and outer_desc.strip():
+                merged["description"] = outer_desc
+            current = merged
+        else:
+            current.pop("$ref", None)
+            if "type" not in current:
+                current["type"] = "object"
+
+    current.pop("$defs", None)
+    current.pop("definitions", None)
+    current.pop("$schema", None)
+    current.pop("discriminator", None)
+
+    # 2. 递归处理子 schema 位置
+    for key in ("properties", "patternProperties", "dependentSchemas"):
+        mapping = current.get(key)
+        if isinstance(mapping, dict):
+            current[key] = {
+                k: _to_provider_node(v, root, visiting) if isinstance(v, dict) else v
+                for k, v in mapping.items()
+            }
+    for key in ("items", "additionalProperties", "contains"):
+        child = current.get(key)
+        if isinstance(child, dict):
+            current[key] = _to_provider_node(child, root, visiting)
+    for key in ("anyOf", "oneOf", "allOf"):
+        arr = current.get(key)
+        if isinstance(arr, list):
+            current[key] = [
+                _to_provider_node(item, root, visiting) if isinstance(item, dict) else item
+                for item in arr
+            ]
+
+    # 3. const -> enum，兼容不支持 JSON Schema const 的接口协议
+    if "const" in current:
+        val = current.pop("const")
+        current["enum"] = [val]
+        if "type" not in current and (inferred := _infer_json_type(val)) is not None:
+            current["type"] = inferred
+
+    # 4. 拍平可空联合（含 enum / 数值边界 / items / description）与联合对象分支
+    for union_key in ("anyOf", "oneOf"):
+        branches = current.get(union_key)
+        if not isinstance(branches, list):
+            continue
+        non_null = [b for b in branches if not _is_null_branch(b)]
+        if len(non_null) == 1 and isinstance(non_null[0], dict):
+            current.pop(union_key)
+            parent_desc = current.get("description")
+            for k, v in non_null[0].items():
+                if k == "description":
+                    if not (isinstance(parent_desc, str) and parent_desc.strip()):
+                        current["description"] = v
+                elif k not in current:
+                    current[k] = v
+            continue
+        if (flattened := _flatten_object_union(current, non_null)) is not None:
+            current = flattened
+
+    # 5. 面向模型的 wire schema 简化可空数组类型 ["string", "null"] -> "string"（本地校验仍放行 null）
+    raw_type = current.get("type")
+    if isinstance(raw_type, list):
+        non_null_types = [t for t in raw_type if t != "null"]
+        if len(non_null_types) == 1:
+            current["type"] = non_null_types[0]
+
+    return current
+
+
+def provider_schema(parameters: JsonObject) -> JsonObject:
+    """生成面向模型接口的扁平兼容 Schema：内联 $defs/$ref、展平联合对象与可空联合，不改变本地严格校验。"""
+    compacted = compact_schema(parameters)
+    return _to_provider_node(compacted, compacted, frozenset())
+
+
 def schema(model: type[BaseModel]) -> JsonObject:
     return compact_schema(JSON_OBJECT.validate_python(model.model_json_schema()))
 

@@ -1497,6 +1497,7 @@ async def send_message(
                 raise ValueError("私聊不支持艾特消息段")
             segments.append({"type": "at", "data": {"qq": part.qq}})
         elif isinstance(part, a.ReplyPart):
+            assert part.message_id is not None
             await scoped_message(context.napcat, target, part.message_id)
             segments.append({"type": "reply", "data": {"id": part.message_id}})
         elif isinstance(part, a.FacePart):
