@@ -50,7 +50,7 @@ class ModelChoice(Model):
     provider: str = ""
     name: str = ""
     reasoning_effort: ReasoningEffort | None = None
-    max_context_tokens: int = Field(default=128_000, ge=4096)
+    max_context_tokens: int = Field(default=200_000, ge=4096)
 
 
 class SessionModelSettings(ModelChoice):
@@ -75,8 +75,8 @@ class IdleCompactionSettings(Model):
 class ContextSettings(Model):
     """上下文工具入库溢写、冷缓存无损瘦身与闲时深度压缩策略。"""
 
-    tool_output_max_chars: int = Field(default=6_000, ge=1000, le=200_000)
-    cache_cold_seconds: int = Field(default=300, ge=0, le=86_400)
+    tool_output_max_chars: int = Field(default=32_000, ge=1000, le=1_000_000)
+    cache_cold_seconds: int = Field(default=3_600, ge=0, le=86_400)
     idle_compaction: IdleCompactionSettings = Field(default_factory=IdleCompactionSettings)
 
     @model_validator(mode="before")
@@ -96,10 +96,10 @@ class SubagentSettings(Model):
 
     model: ModelChoice = Field(default_factory=ModelChoice)
     fallback_models: list[ModelChoice] = Field(default_factory=list)
-    max_active: int = Field(default=4, ge=1, le=16)
-    default_max_steps: int = Field(default=30, ge=5, le=60)
-    default_timeout_seconds: float = Field(default=900.0, ge=30.0, le=3600.0)
-    stall_notice_seconds: float = Field(default=180.0, ge=0.0, le=3600.0)
+    max_active: int = Field(default=8, ge=1, le=32)
+    default_max_steps: int = Field(default=50, ge=5, le=200)
+    default_timeout_seconds: float = Field(default=1800.0, ge=30.0, le=14400.0)
+    stall_notice_seconds: float = Field(default=300.0, ge=0.0, le=7200.0)
 
 
 class ConversationSettings(Model):
@@ -133,10 +133,10 @@ class ProviderSettings(Model):
     base_url: str = "https://api.openai.com/v1"
     api_key: str = ""
     headers: dict[str, str] = Field(default_factory=dict)
-    timeout: float = Field(default=600, gt=0)
-    idle_timeout: float = Field(default=120, gt=0)
-    max_retries: int = Field(default=10, ge=0)
-    max_concurrent_requests: int = Field(default=0, ge=0, le=64)
+    timeout: float = Field(default=900, gt=0)
+    idle_timeout: float = Field(default=300, gt=0)
+    max_retries: int = Field(default=6, ge=0)
+    max_concurrent_requests: int = Field(default=0, ge=0, le=256)
     proxy: str | None = None
     store_supported: bool = True
     stream: bool = True
@@ -177,11 +177,11 @@ class ModelEndpoint(ProviderSettings):
     model: str = ""
     provider_name: str = ""
     reasoning_effort: ReasoningEffort | None = None
-    max_context_tokens: int = Field(default=128_000, ge=4096)
+    max_context_tokens: int = Field(default=200_000, ge=4096)
     compaction_trigger_percent: int = Field(default=COMPACTION_TRIGGER_PERCENT, ge=20, le=95)
     compaction_target_percent: int = Field(default=COMPACTION_TARGET_PERCENT, ge=10, le=79)
-    tool_output_max_chars: int = Field(default=6_000, ge=1000, le=200_000)
-    cache_cold_seconds: int = Field(default=300, ge=0, le=86_400)
+    tool_output_max_chars: int = Field(default=32_000, ge=1000, le=1_000_000)
+    cache_cold_seconds: int = Field(default=3_600, ge=0, le=86_400)
     modalities: list[Modality] = Field(default_factory=lambda: ["text", "image"])
 
     def route_key(self) -> tuple[str, str, str, str]:
@@ -191,23 +191,23 @@ class ModelEndpoint(ProviderSettings):
 class NapCatSettings(Model):
     token: str = ""
     expected_bot_id: str = ""
-    action_timeout: float = Field(default=120, gt=0)
-    media_timeout: float = Field(default=120, gt=0)
-    media_max_bytes: int = Field(default=50_000_000, gt=0)
-    media_concurrency: int = Field(default=4, ge=1)
-    event_queue_size: int = Field(default=128, ge=1)
+    action_timeout: float = Field(default=180, gt=0)
+    media_timeout: float = Field(default=180, gt=0)
+    media_max_bytes: int = Field(default=100_000_000, gt=0)
+    media_concurrency: int = Field(default=8, ge=1)
+    event_queue_size: int = Field(default=256, ge=1)
 
 
 class RuntimeSettings(Model):
-    concurrent_conversations: int = Field(default=4, ge=1)
-    max_active_subagents: int = Field(default=12, ge=1, le=64)
+    concurrent_conversations: int = Field(default=8, ge=1)
+    max_active_subagents: int = Field(default=24, ge=1, le=128)
     history_count: int = Field(default=60, ge=0)
     max_pending_conversations: int = Field(default=100, ge=1)
     max_pending_messages: int = Field(default=200, ge=1)
     max_retained_sessions: int = Field(default=100, ge=1)
-    max_retained_bytes: int = Field(default=268_435_456, ge=1)
+    max_retained_bytes: int = Field(default=1_073_741_824, ge=1)
     config_text_max_bytes: int = Field(default=2_000_000, ge=1)
-    activity_limit: int = Field(default=200, ge=1)
+    activity_limit: int = Field(default=500, ge=1)
 
 
 class MCPSettings(Model):
@@ -218,9 +218,9 @@ class MCPSettings(Model):
     args: list[str] = Field(default_factory=list)
     env: dict[str, str] = Field(default_factory=dict)
     headers: dict[str, str] = Field(default_factory=dict)
-    timeout: float = Field(default=300, gt=0)
+    timeout: float = Field(default=600, gt=0)
     # 单个 MCP 服务暴露的工具超过该数量时自动走静态延迟代理，避免数十个 schema 撑爆上下文；0 表示关闭。
-    defer_threshold: int = Field(default=12, ge=0, le=200)
+    defer_threshold: int = Field(default=20, ge=0, le=500)
     # 即使触发自动延迟代理，仍保持常驻顶层工具列表的高频工具名称（原始名或 mcp__<srv>__<name>）。
     eager_tools: list[str] = Field(default_factory=list)
 
@@ -229,11 +229,11 @@ class WorkspaceSettings(Model):
     enabled: bool = False
     root: str = Field(default="./workspace", min_length=1)
     max_bytes: int = Field(default=50_000_000_000, ge=1_000_000)
-    concurrent_executions: int = Field(default=2, ge=1, le=16)
-    command_timeout: float = Field(default=1800, gt=0)
-    output_limit: int = Field(default=1_048_576, ge=1)
-    transfer_max_bytes: int = Field(default=50_000_000, ge=1)
-    max_pending_operations: int = Field(default=32, ge=1)
+    concurrent_executions: int = Field(default=4, ge=1, le=32)
+    command_timeout: float = Field(default=3600, gt=0)
+    output_limit: int = Field(default=2_097_152, ge=1)
+    transfer_max_bytes: int = Field(default=100_000_000, ge=1)
+    max_pending_operations: int = Field(default=64, ge=1)
 
 
 class ImageSettings(Model):
@@ -245,7 +245,7 @@ class ImageSettings(Model):
     api_key: str = ""
     model: str = ""
     headers: dict[str, str] = Field(default_factory=dict)
-    timeout: float = Field(default=120, gt=0)
+    timeout: float = Field(default=240, gt=0)
     max_retries: int = Field(default=3, ge=0)
     proxy: str | None = None
 

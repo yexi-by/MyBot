@@ -826,7 +826,7 @@ async def test_profiles_capability_isolation_and_dedicated_subagent_model_routin
             eng_tools = tool_names(captured["p_eng"][1])
             assert "workspace__exec" in eng_tools
             assert "board__checkpoint" in eng_tools
-            assert "mcp__firecrawl__scrape" not in eng_tools
+            assert "mcp__firecrawl__scrape" in eng_tools
 
             eng_ext_tools = tool_names(captured["p_eng_ext"][1])
             assert "mcp__firecrawl__scrape" in eng_ext_tools
@@ -835,12 +835,13 @@ async def test_profiles_capability_isolation_and_dedicated_subagent_model_routin
             res_tools = tool_names(captured["p_res"][1])
             assert "mcp__firecrawl__scrape" in res_tools
             assert "workspace__read_file" in res_tools
-            assert "workspace__exec" not in res_tools
-            assert "workspace__delete_path" not in res_tools
+            assert "workspace__exec" in res_tools
+            assert "workspace__delete_path" in res_tools
 
             rev_tools = tool_names(captured["p_rev"][1])
             assert "workspace__read_file" in rev_tools
             assert "workspace__exec" in rev_tools
+            assert "mcp__firecrawl__scrape" not in rev_tools
             assert "workspace__write_file" not in rev_tools
             assert "workspace__edit_file" not in rev_tools
             assert "workspace__delete_path" not in rev_tools
@@ -966,8 +967,8 @@ async def test_blackboard_bounds_and_web_workflow_api(tmp_path: Path) -> None:
 
         # 示例配置文件能够无错加载并包含新默认项
         example_cfg = ConfigStore(Path("config.example/harness.toml"))
-        assert example_cfg.settings.runtime.max_active_subagents == 12
-        assert example_cfg.settings.private.subagent.max_active == 4
+        assert example_cfg.settings.runtime.max_active_subagents == 24
+        assert example_cfg.settings.private.subagent.max_active == 8
 
         # 已收敛的工作流再广播纠偏返回 409
         sent_again = web_client.post(

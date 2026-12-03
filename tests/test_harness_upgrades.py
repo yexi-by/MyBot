@@ -496,6 +496,8 @@ async def test_two_stage_pre_compaction_prunes_large_results_and_offloads_old_im
             protocol=protocol,
             model="test-prune",
             max_context_tokens=26_000,
+            tool_output_max_chars=6_000,
+            cache_cold_seconds=300,
             modalities=["image"],
             stream=False,
         )
@@ -625,7 +627,7 @@ async def test_parallel_read_tools_mid_turn_steering_and_loop_guard(tmp_path: Pa
                     ]
                 },
             )
-        if 2 <= step_idx <= 9:
+        if 2 <= step_idx <= 11:
             return httpx.Response(
                 200,
                 json={
@@ -673,7 +675,7 @@ async def test_parallel_read_tools_mid_turn_steering_and_loop_guard(tmp_path: Pa
         await asyncio.gather(*list(runtime.workers.values()))
 
     assert "MID_TURN_STEERING_MSG" in seen_payloads[1]
-    assert fail_calls == 7
+    assert fail_calls == 9
     assert "RepeatedToolCallBlocked" in seen_payloads[-1]
 
 

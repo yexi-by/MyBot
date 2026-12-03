@@ -744,6 +744,7 @@ class ModelSession:
         changed, before, after = self.ledger.cold_trim(
             protocol=self.settings.protocol,
             protect_turn=(self.ledger.turn + 1 if idle else self.ledger.turn),
+            spill_store=self.spill_store,
         )
         if changed:
             self._event(
@@ -1055,7 +1056,22 @@ class ModelSession:
                     if isinstance(inc_details, dict)
                     else None
                 )
-                if inc_reason in ("max_output_tokens", "content_filter"):
+                if inc_reason == "max_output_tokens":
+                    raw_out = data.get("output")
+                    has_calls = isinstance(raw_out, list) and any(
+                        isinstance(item, dict) and item.get("type") == "function_call"
+                        for item in raw_out
+                    )
+                    has_text = isinstance(raw_out, list) and any(
+                        isinstance(item, dict)
+                        and item.get("type") == "message"
+                        and output_text(item.get("content")).strip()
+                        for item in raw_out
+                    )
+                    if has_text and not has_calls:
+                        return data
+                    raise ProviderError("模型输出被截断或过滤，不能继续执行")
+                if inc_reason == "content_filter":
                     raise ProviderError("模型输出被截断或过滤，不能继续执行")
                 raise ModelRequestError(
                     "模型接口未返回完整成功结果",
@@ -1265,7 +1281,8 @@ class ModelSession:
                     error_class="transient",
                     retryable=True,
                 )
-            if choices[0].get("finish_reason") in ("length", "content_filter"):
+            finish_reason = choices[0].get("finish_reason")
+            if finish_reason == "content_filter":
                 raise ProviderError("模型输出被截断或过滤，不能继续执行")
             message = choices[0].get("message")
             if not isinstance(message, dict):
@@ -1311,6 +1328,10 @@ class ModelSession:
                 reply.calls.append(
                     parse_call(call.get("id"), function.get("name"), function.get("arguments"))
                 )
+            if finish_reason == "length":
+                if reply.calls or not reply.text.strip():
+                    raise ProviderError("模型输出被截断或过滤，不能继续执行")
+                reply.text += "\n\n[注：本条输出已达模型单次输出长度上限而被截断]"
             return reply, [assistant]
         output = data.get("output")
         if not isinstance(output, list):
@@ -1332,6 +1353,10 @@ class ModelSession:
                 )
             elif item.get("type") == "message" and isinstance(parts := item.get("content"), list):
                 reply.text += output_text(parts)
+        if data.get("status") == "incomplete":
+            if reply.calls or not reply.text.strip():
+                raise ProviderError("模型输出被截断或过滤，不能继续执行")
+            reply.text += "\n\n[注：本条输出已达模型单次输出长度上限而被截断]"
         return reply, output_items
 
     async def _ensure_budget(
@@ -1347,20 +1372,22 @@ class ModelSession:
         hard_limit = self.settings.max_context_tokens
         trigger = hard_limit * self.settings.compaction_trigger_percent // 100
         target = hard_limit * self.settings.compaction_target_percent // 100
+        prune_relief = min(trigger - 1, max(target, hard_limit * 60 // 100))
         if tokens < hard_limit and (self._compaction_failed or tokens < trigger):
             return
 
-        # 即将打破前缀缓存，先执行零开销瘦身；只有直接压回安全目标线以下才免去摘要请求，
-        # 避免在 79%–81% 临界线反复微调并连续击穿前缀缓存。
+        # 即将打破前缀缓存，先执行零开销瘦身；只要压回安全回落线（约 60%）以下即免去全量摘要，
+        # 既保留近期细节，又在 60%–80% 之间留出防抖区间避免连续击穿前缀缓存。
         changed, before_trim, after_trim = self.ledger.cold_trim(
             protocol=self.settings.protocol,
             protect_turn=self.ledger.turn,
             allow_current_turn_old_groups=True,
+            spill_store=self.spill_store,
         )
         if changed:
             self._event("pruned", after_trim, before_tokens=before_trim, after_tokens=after_trim)
         tokens = self.ledger.total_tokens(extra_est=action_est)
-        if tokens <= target and tokens < hard_limit:
+        if tokens <= prune_relief and tokens < hard_limit:
             return
         if tokens < hard_limit and self._compaction_failed:
             return
@@ -1508,6 +1535,7 @@ class ModelSession:
                 protocol=self.settings.protocol,
                 protect_turn=self.ledger.turn,
                 allow_current_turn_old_groups=True,
+                spill_store=self.spill_store,
             )
 
         self.ledger.tools_est_tokens = self._estimate_tools(tools)
@@ -1751,32 +1779,49 @@ class ModelSession:
         if call.name == "qq__call_tool" and isinstance(t := call.arguments.get("name"), str):
             effective_name = t.strip() or call.name
 
+        # 先从工具结果的 media 列表中提取原生多模态输入并剥离 base64，再进入入库控长闸门，
+        # 避免图片/音频 base64 被当成超长文本误截断或挤占溢写缓冲区。
+        media: list[MediaInput] = []
+        result_for_gate = result
+        if isinstance(result.data, dict) and isinstance(raw_media := result.data.get("media"), list):
+            cleaned_media: list[JsonValue] = []
+            extracted_any = False
+            for entry in raw_media:
+                if not isinstance(entry, dict):
+                    cleaned_media.append(entry)
+                    continue
+                if isinstance(encoded := entry.get("base64"), str):
+                    extracted_any = True
+                    cleaned_entry: JsonObject = {k: v for k, v in entry.items() if k != "base64"}
+                    kind = cleaned_entry.get("type")
+                    if kind in ("image", "audio", "video"):
+                        media.append(
+                            MediaInput(
+                                kind,
+                                str(cleaned_entry.get("mime_type", "application/octet-stream")),
+                                encoded,
+                            )
+                        )
+                    else:
+                        cleaned_entry["notice"] = (
+                            "普通文件仅保留元信息；需要处理文件时使用已授权的工作区导入能力"
+                        )
+                    cleaned_media.append(cleaned_entry)
+                else:
+                    cleaned_media.append(entry)
+            if extracted_any:
+                result_for_gate = result.model_copy(
+                    update={"data": {**result.data, "media": cleaned_media}}
+                )
+
         # Tier 0 入库控长与溢写：超长文本结果写入前截断并转存，永不在热缓存期原地改写历史。
         gated, spill_id = gate_tool_output(
             effective_name,
-            result,
+            result_for_gate,
             max_chars=self.settings.tool_output_max_chars,
             store=self.spill_store,
         )
         data = gated.model_dump(mode="json")
-        media: list[MediaInput] = []
-        value = data.get("data")
-        if isinstance(value, dict) and isinstance(value.get("media"), list):
-            for entry in value["media"]:
-                if not isinstance(entry, dict):
-                    continue
-                encoded = entry.pop("base64", None)
-                kind = entry.get("type")
-                if isinstance(encoded, str) and kind in ("image", "audio", "video"):
-                    media.append(
-                        MediaInput(
-                            kind, str(entry.get("mime_type", "application/octet-stream")), encoded
-                        )
-                    )
-                elif isinstance(encoded, str):
-                    entry["notice"] = (
-                        "普通文件仅保留元信息；需要处理文件时使用已授权的工作区导入能力"
-                    )
         serialized = json.dumps(data, ensure_ascii=False)
         payload: JsonObject = (
             {"role": "tool", "tool_call_id": call.id, "content": serialized}

@@ -35,18 +35,18 @@ PROFILE_SPECS: dict[SubagentProfile, ProfileSpec] = {
     "researcher": ProfileSpec(
         name="researcher",
         label="资料调研",
-        guidance="侧重多源检索、交叉核对与信息提炼。关键事实、来源链接与数据摘要写入 `board__write`，不堆砌大段网页原文。",
+        guidance="侧重多源检索、交叉核对与信息提炼，必要时可用工作区脚本清洗与核验数据。关键事实、来源链接与数据摘要写入 `board__write`，不堆砌大段网页原文。",
         allow_mcp=True,
-        allow_workspace_exec=False,
+        allow_workspace_exec=True,
         allow_workspace_write=True,
-        allow_workspace_delete=False,
+        allow_workspace_delete=True,
         allow_image=False,
     ),
     "engineer": ProfileSpec(
         name="engineer",
         label="工程处理",
-        guidance="侧重资源下载、音视频/图像批处理、脚本计算与命令验证；关键产物生成后先自检完整性再登记。",
-        allow_mcp=False,
+        guidance="侧重资源下载、音视频/图像批处理、脚本计算与命令验证，需要查文档或资料时可直接联网检索；关键产物生成后先自检完整性再登记。",
+        allow_mcp=True,
         allow_workspace_exec=True,
         allow_workspace_write=True,
         allow_workspace_delete=True,
@@ -59,7 +59,7 @@ PROFILE_SPECS: dict[SubagentProfile, ProfileSpec] = {
             "侧重整合上游黑板结论与工作区素材，编写长文档或排版成品。"
             "超过 10 KB 的长文分段写入/追加或用脚本拼装，避免单次调用生成过长文本超时；完成后检查编码与版面。"
         ),
-        allow_mcp=False,
+        allow_mcp=True,
         allow_workspace_exec=True,
         allow_workspace_write=True,
         allow_workspace_delete=True,

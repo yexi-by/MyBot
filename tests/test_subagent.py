@@ -576,14 +576,17 @@ async def test_subagent_step_limit_wrapup_readonly_loop_guard_and_watchdog(tmp_p
         finally:
             await mgr.close()
 
-    # 2. 只读 concurrency_safe 工具连续重复无变化同样会被循环拦截
+    # 2. 连续重复失败会触发循环熔断拦截（同时允许正常成功轮询仅收到提醒不硬杀）
+    async def step_fail(_ctx: ToolContext, _req: _StepArg) -> ToolResult:
+        return ToolResult.failure("持续故障", "FixedError")
+
     registry2 = ToolRegistry(lambda: store.settings)
     registry2.add(
         ToolDefinition(
-            "work__read",
-            "只读查询",
+            "work__fail",
+            "重复失败查询",
             "messages",
-            model_binding(_StepArg, step_read),
+            model_binding(_StepArg, step_fail),
             concurrency_safe=True,
         )
     )
@@ -594,11 +597,11 @@ async def test_subagent_step_limit_wrapup_readonly_loop_guard_and_watchdog(tmp_p
         nonlocal loop_step
         loop_step += 1
         loop_payloads.append(request.content.decode("utf-8"))
-        if loop_step <= 6:
+        if loop_step <= 10:
             return httpx.Response(
-                200, json=_chat_tool_call(f"lp{loop_step}", "work__read", {"n": 1})
+                200, json=_chat_tool_call(f"lp{loop_step}", "work__fail", {"n": 1})
             )
-        return httpx.Response(200, json=answer("chat_completions", "已停止重复读取"))
+        return httpx.Response(200, json=answer("chat_completions", "已停止重复调用"))
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(loop_transport)) as client:
         mgr2 = SubagentManager(
@@ -610,7 +613,7 @@ async def test_subagent_step_limit_wrapup_readonly_loop_guard_and_watchdog(tmp_p
             registry2.add(tool)
         try:
             res = await registry2.execute(
-                ctx, "subagent__spawn", {"task": "重复读测试", "max_steps": 10}
+                ctx, "subagent__spawn", {"task": "重复失败测试", "max_steps": 15}
             )
             assert res.status == "ok" and isinstance(res.data, dict)
             await _wait_until(lambda: not mgr2.has_active(scope.key))

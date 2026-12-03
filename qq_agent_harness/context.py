@@ -19,6 +19,7 @@ from .resilience import (
     ProviderError,
     is_context_overflow,
 )
+from .spill import OutputSpillStore
 
 __all__ = [
     "CompactionError",
@@ -59,7 +60,8 @@ ItemKind = Literal[
     "transfer",
 ]
 
-COLD_PRUNE_PREVIEW_CHARS = 280
+COLD_PRUNE_PREVIEW_CHARS = 800
+_COLD_PRUNE_EXEMPT_TOOLS = frozenset({"skill__load"})
 MIN_CALIBRATION_RATIO = 0.25
 MAX_CALIBRATION_RATIO = 4.00
 
@@ -272,8 +274,14 @@ class ContextEntry:
         )
 
 
-def _compact_tool_result_text(raw: str, *, tool_name: str | None, spill_ref: str | None) -> str | None:
-    """将已完成历史轮次的工具结果折叠为轻量回执，保留状态、溢写句柄与简短摘要。"""
+def _compact_tool_result_text(
+    raw: str,
+    *,
+    tool_name: str | None,
+    spill_ref: str | None,
+    spill_store: OutputSpillStore | None = None,
+) -> tuple[str, str | None] | None:
+    """将已完成历史轮次的工具结果折叠为轻量回执，并在必要时同步转存溢写区防止信息丢失。"""
     if len(raw) <= COLD_PRUNE_PREVIEW_CHARS + 160:
         return None
     status = "ok"
@@ -319,8 +327,14 @@ def _compact_tool_result_text(raw: str, *, tool_name: str | None, spill_ref: str
         compact["error_type"] = error_type
     if detected_spill:
         compact["spill_id"] = detected_spill
+    probe_encoded = json.dumps(compact, ensure_ascii=False)
+    if len(probe_encoded) + 40 >= len(raw):
+        return None
+    if detected_spill is None and spill_store is not None:
+        detected_spill = spill_store.put(tool_name or "tool", preview_source).spill_id
+        compact["spill_id"] = detected_spill
     encoded = json.dumps(compact, ensure_ascii=False)
-    return encoded if len(encoded) < len(raw) else None
+    return (encoded, detected_spill) if len(encoded) < len(raw) else None
 
 
 def _split_oversized_entry(entry: ContextEntry, item: JsonValue, budget: int) -> list[JsonValue]:
@@ -782,6 +796,7 @@ class ContextLedger:
         protocol: str,
         protect_turn: int | None = None,
         allow_current_turn_old_groups: bool = False,
+        spill_store: OutputSpillStore | None = None,
     ) -> tuple[bool, int, int]:
         """Tier 1 零模型开销瘦身：仅在冷缓存或即将切换 Epoch 时执行，不破坏热缓存。"""
         before = self.total_tokens()
@@ -829,8 +844,12 @@ class ContextLedger:
                 new_entries.append(entry)
                 continue
 
-            # 2. 折叠历史已完成工具回执（显式 entry.pruned 幂等标志，绝不重复包装）。
-            if entry.kind == "tool_result" and not entry.pruned:
+            # 2. 折叠历史已完成工具回执（显式 entry.pruned 幂等标志，绝不重复包装；技能文档免裁）。
+            if (
+                entry.kind == "tool_result"
+                and not entry.pruned
+                and entry.tool_name not in _COLD_PRUNE_EXEMPT_TOOLS
+            ):
                 field_name = (
                     "content"
                     if entry.payload.get("role") == "tool"
@@ -840,10 +859,16 @@ class ContextLedger:
                 )
                 if field_name and isinstance(raw_val := entry.payload.get(field_name), str):
                     compacted = _compact_tool_result_text(
-                        raw_val, tool_name=entry.tool_name, spill_ref=entry.spill_ref
+                        raw_val,
+                        tool_name=entry.tool_name,
+                        spill_ref=entry.spill_ref,
+                        spill_store=spill_store,
                     )
                     if compacted is not None:
-                        entry.payload[field_name] = compacted
+                        encoded_val, new_spill = compacted
+                        entry.payload[field_name] = encoded_val
+                        if new_spill:
+                            entry.spill_ref = new_spill
                         entry.pruned = True
                         entry.recompute_tokens()
                         changed = True

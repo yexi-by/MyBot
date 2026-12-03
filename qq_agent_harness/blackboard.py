@@ -14,11 +14,11 @@ from pydantic import Field, JsonValue, ValidationError, model_validator
 from .contracts import JsonObject, Model, schema
 from .session_view import scrub
 
-MAX_BLACKBOARD_ENTRIES = 64
-MAX_BLACKBOARD_VALUE_BYTES = 64 * 1024
-MAX_BLACKBOARD_TOTAL_BYTES = 512 * 1024
-MAX_ARTIFACTS = 64
-MAX_CHECKPOINTS_PER_SUBAGENT = 20
+MAX_BLACKBOARD_ENTRIES = 128
+MAX_BLACKBOARD_VALUE_BYTES = 256 * 1024
+MAX_BLACKBOARD_TOTAL_BYTES = 4 * 1024 * 1024
+MAX_ARTIFACTS = 128
+MAX_CHECKPOINTS_PER_SUBAGENT = 40
 
 KEY_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}$")
 ArtifactKind = Literal["file", "image", "document", "data", "code", "report", "other"]
@@ -70,7 +70,7 @@ class BoardWriteInput(Model):
         max_length=80,
         description="黑板键名（字母数字开头，允许 . _ : / -，如 asr.transcript_meta）",
     )
-    value: JsonValue = Field(description="要共享的 JSON 数据或文本（单条不超过 64 KB）")
+    value: JsonValue = Field(description="要共享的 JSON 数据或文本（单条不超过 256 KB）")
     summary: str = Field(
         default="",
         max_length=300,

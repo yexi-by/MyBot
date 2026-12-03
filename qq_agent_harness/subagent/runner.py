@@ -23,6 +23,7 @@ from ..blackboard import (
     local_board_definitions,
     parse_board_arguments,
 )
+from ..context import ModelReply
 from ..contracts import ConversationScope, JsonObject, JsonValue, ToolContext, ToolResult
 from ..engine import (
     ExecutedCalls,
@@ -70,6 +71,7 @@ class RunnerHost(Protocol):
         self, record: SubagentRecord, child_context: ToolContext, synced_ids: set[str]
     ) -> None: ...
     def _emit_record(self, scope_key: str, message: str, **extra: str) -> None: ...
+    def _live_execution_for(self, record: SubagentRecord) -> JsonObject | None: ...
     def _stall_notice_for(self, scope: ConversationScope) -> float: ...
     async def _notify_parent(self, record: SubagentRecord, event_type: str) -> None: ...
     async def _on_node_terminal(self, record: SubagentRecord) -> None: ...
@@ -285,19 +287,46 @@ async def execute_local_board_tool(
     return ToolResult.failure("未知的本地协作工具", "ToolNotFound")
 
 
+def _soft_grace_seconds(timeout_seconds: float) -> float:
+    """计算两阶段优雅超时收尾窗口：保证模型有充足时间完成无工具阶段汇报。"""
+    if timeout_seconds < 60.0:
+        return 0.0
+    return min(120.0, max(min(60.0, timeout_seconds * 0.25), timeout_seconds * 0.12))
+
+
 async def watchdog_loop(host: RunnerHost, record: SubagentRecord, generation: int) -> None:
     last_check_in = record.started_at
     poll = max(0.02, host.watchdog_poll_seconds)
     stall_limit = host._stall_notice_for(record.scope)
-    soft_grace = (
-        min(45.0, record.timeout_seconds * 0.08) if record.timeout_seconds >= 60.0 else 0.0
-    )
+    soft_grace = _soft_grace_seconds(record.timeout_seconds)
+    last_exec_progress: tuple[str, int] | None = None
     try:
         while record.executing and record.run_generation == generation and not host.closed:
             await asyncio.sleep(poll)
             if not record.executing or record.run_generation != generation or host.closed:
                 return
             now = time.time()
+            # 正在执行的工作区命令只要持续产生新输出，就刷新活跃时间，避免误报停滞告警。
+            live_exec = host._live_execution_for(record)
+            if isinstance(live_exec, dict) and live_exec.get("state") == "running":
+                exec_id = str(live_exec.get("execution_id") or "")
+                raw_out_bytes = live_exec.get("output_bytes")
+                out_bytes = (
+                    raw_out_bytes
+                    if isinstance(raw_out_bytes, int) and not isinstance(raw_out_bytes, bool)
+                    else 0
+                )
+                current_exec = (exec_id, out_bytes)
+                if last_exec_progress is None or (
+                    current_exec[0] != last_exec_progress[0]
+                    or current_exec[1] > last_exec_progress[1]
+                ):
+                    record.last_activity_at = now
+                    record.updated_at = now
+                last_exec_progress = current_exec
+            else:
+                last_exec_progress = None
+
             elapsed = now - record.started_at
             hard_deadline = (
                 record.timeout_seconds + soft_grace
@@ -343,12 +372,12 @@ async def run_subagent(host: RunnerHost, record: SubagentRecord, generation: int
     loop_guard = LoopGuard(
         reminder_thresholds=REPEAT_REMINDER_THRESHOLDS,
         block_threshold=REPEAT_BLOCK_THRESHOLD,
-        block_errors_only=False,
+        block_errors_only=True,
         role_label="子智能体",
     )
     soft_enabled = record.timeout_seconds >= 60.0
-    warn_reserve = min(90.0, record.timeout_seconds * 0.15) if soft_enabled else 0.0
-    soft_grace = min(45.0, record.timeout_seconds * 0.08) if soft_enabled else 0.0
+    warn_reserve = min(180.0, record.timeout_seconds * 0.20) if soft_enabled else 0.0
+    soft_grace = _soft_grace_seconds(record.timeout_seconds)
 
     def on_tool_result(call: ToolCall, res: ToolResult, _duration_ms: int) -> str | None:
         session.result(call, res)
@@ -378,10 +407,13 @@ async def run_subagent(host: RunnerHost, record: SubagentRecord, generation: int
 
     def on_batch_start(batch: list[ToolCall]) -> None:
         first_name = resolve_call_target(batch[0])[0]
+        now = time.time()
         record.current_tool = (
             first_name if len(batch) == 1 else f"{first_name} 等 {len(batch)} 项"
         )
-        record.current_tool_started_at = time.time()
+        record.current_tool_started_at = now
+        record.last_activity_at = now
+        record.updated_at = now
 
     def on_batch_end(_batch: list[ToolCall]) -> None:
         record.current_tool = ""
@@ -390,8 +422,11 @@ async def run_subagent(host: RunnerHost, record: SubagentRecord, generation: int
     def on_exclusive_start(call: ToolCall) -> None:
         nonlocal interrupted_call
         interrupted_call = call.id
+        now = time.time()
         record.current_tool = resolve_call_target(call)[0]
-        record.current_tool_started_at = time.time()
+        record.current_tool_started_at = now
+        record.last_activity_at = now
+        record.updated_at = now
 
     def on_exclusive_end(_call: ToolCall, interrupted: bool) -> None:
         nonlocal interrupted_call
@@ -458,6 +493,24 @@ async def run_subagent(host: RunnerHost, record: SubagentRecord, generation: int
             **({"workflow_id": record.workflow_id} if record.workflow_id else {}),
         )
 
+    async def _run_wrap_up_step(timeout_cap: float | None = None) -> ModelReply:
+        """无工具阶段收尾调用：临时剥离 reasoning_effort，防止高思考模型在收尾窗口内思考超时。"""
+        orig_settings = session.settings
+        session.settings = orig_settings.model_copy(update={"reasoning_effort": None})
+        session.fallback_endpoints = [
+            ep.model_copy(update={"reasoning_effort": None})
+            for ep in host._subagent_endpoints(record)
+        ]
+        session.on_fallback = on_fallback
+        try:
+            if timeout_cap is not None:
+                async with asyncio.timeout(timeout_cap):
+                    return await session.step([])
+            return await session.step([])
+        finally:
+            if session.settings.route_key() == orig_settings.route_key():
+                session.settings = orig_settings
+
     try:
         finished_cleanly = False
         while record.steps < record.max_steps:
@@ -484,10 +537,7 @@ async def run_subagent(host: RunnerHost, record: SubagentRecord, generation: int
                 update_action_state(wrap_up=True)
                 wrap_ok = False
                 try:
-                    async with asyncio.timeout(max(5.0, soft_grace)):
-                        session.fallback_endpoints = host._subagent_endpoints(record)
-                        session.on_fallback = on_fallback
-                        wrap_reply = await session.step([])
+                    wrap_reply = await _run_wrap_up_step(max(5.0, soft_grace))
                     record.report = wrap_reply.text.strip()
                     record.consecutive_retries = 0
                     record.last_activity_at = time.time()
@@ -569,9 +619,7 @@ async def run_subagent(host: RunnerHost, record: SubagentRecord, generation: int
                 "请汇总已完成内容、关键路径/数据与未完成项。"
             )
             update_action_state(wrap_up=True)
-            session.fallback_endpoints = host._subagent_endpoints(record)
-            session.on_fallback = on_fallback
-            wrap_reply = await session.step([])
+            wrap_reply = await _run_wrap_up_step()
             record.report = wrap_reply.text.strip()
             record.consecutive_retries = 0
             record.last_activity_at = time.time()

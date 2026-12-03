@@ -294,14 +294,14 @@ async def test_empty_summary_retries_atomically_with_its_selected_protocol(
 
 
 @pytest.mark.parametrize("recover", [True, False])
-async def test_default_retry_budget_allows_ten_retries_and_then_stops(recover, immediate_backoff):
+async def test_default_retry_budget_allows_six_retries_and_then_stops(recover, immediate_backoff):
     attempts = 0
     events = []
 
     def respond(_request):
         nonlocal attempts
         attempts += 1
-        if recover and attempts == 11:
+        if recover and attempts == 7:
             return httpx.Response(200, json=answer("responses", "RECOVERED"))
         return httpx.Response(503)
 
@@ -312,13 +312,13 @@ async def test_default_retry_budget_allows_ten_retries_and_then_stops(recover, i
             assert (await session.step([])).text == "RECOVERED"
         else:
             original = list(session.items)
-            with pytest.raises(ProviderError, match="已重试 10 次"):
+            with pytest.raises(ProviderError, match="已重试 6 次"):
                 await session.step([])
             assert session.items == original
-        assert attempts == 11 and session.model_request_count == 1
-        assert session.request_count == 11 and session.retry_count == 10
+        assert attempts == 7 and session.model_request_count == 1
+        assert session.request_count == 7 and session.retry_count == 6
         assert events[-1]["phase"] == ("recovered" if recover else "failed")
-        assert events[-1]["attempt"] == 11
+        assert events[-1]["attempt"] == 7
 
 
 @pytest.mark.parametrize("maximum", [0, 2])

@@ -997,7 +997,7 @@ def test_workspace_restart_required_only_for_root_or_concurrency_changes(tmp_pat
 
         # 修改并发上限或目录路径时标记 workspace 需重启
         next_cfg = saved.json()
-        next_cfg["config"]["workspace"]["concurrent_executions"] = 4
+        next_cfg["config"]["workspace"]["concurrent_executions"] = 8
         updated = client.put(
             "/api/config", json={"config": next_cfg["config"], "sha": next_cfg["sha"]}
         )

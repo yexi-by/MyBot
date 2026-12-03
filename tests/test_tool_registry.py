@@ -300,8 +300,8 @@ async def test_search_tools_caps_inline_schemas_and_keeps_top_level_definitions_
     assert searched.data["total_matched"] == 22
     matched = searched.data["matched"]
     more = searched.data["more_tools"]
-    assert isinstance(matched, list) and len(matched) == 8
-    assert isinstance(more, list) and len(more) == 14
+    assert isinstance(matched, list) and len(matched) == 16
+    assert isinstance(more, list) and len(more) == 6
     assert [item["name"] for item in registry.definitions(context)] == [
         "qq__search_tools",
         "qq__call_tool",

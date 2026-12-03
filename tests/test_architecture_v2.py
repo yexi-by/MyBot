@@ -29,6 +29,7 @@ from qq_agent_harness.contracts import (
     ToolResult,
     json_binding,
     model_binding,
+    schema,
 )
 from qq_agent_harness.engine import ExecutionHooks, LoopGuard, execute_tool_calls
 from qq_agent_harness.napcat.tools import build_tools
@@ -47,7 +48,13 @@ from qq_agent_harness.settings import (
     ProviderSettings,
 )
 from qq_agent_harness.spill import OutputSpillStore
-from qq_agent_harness.subagent import SpawnSubagentInput, SubagentManager
+from qq_agent_harness.subagent import (
+    SpawnSubagentInput,
+    SubagentManager,
+)
+from qq_agent_harness.subagent import (
+    build_tools as subagent_tools,
+)
 
 PNG_BYTES = (
     b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
@@ -513,13 +520,13 @@ async def test_static_tool_proxy_core_qq_trim_parallel_reads_and_loop_guard(
     assert {t.name for t in registry.tools.values() if not t.deferred} == expected_core_qq
     assert sum(1 for t in registry.tools.values() if t.deferred) >= 80
 
-    # qq__search_tools 检索超过 8 个匹配项时：完整 Schema 封顶 8 项，其余收入 more_tools，且顶层定义不变
+    # qq__search_tools 检索超过 16 个匹配项时：完整 Schema 封顶 16 项，其余收入 more_tools，且顶层定义不变
     defs_before = registry.definitions(ctx)
     search_all = await registry.execute(ctx, "qq__search_tools", {"query": "group"})
     assert search_all.status == "ok" and isinstance(search_all.data, dict)
     matched = search_all.data.get("matched")
     more_tools = search_all.data.get("more_tools")
-    assert isinstance(matched, list) and len(matched) == 8
+    assert isinstance(matched, list) and len(matched) == 16
     assert isinstance(more_tools, list) and len(more_tools) > 0
     assert registry.definitions(ctx) == defs_before
 
@@ -1419,5 +1426,376 @@ async def test_multi_turn_error_session_idle_compaction_and_manual_compact_api(
     app = create_app(store.path, connect_mcp=False)
     with TestClient(app) as tc:
         assert tc.post("/api/sessions/compact", json={"scope_key": "bot:group:missing"}).status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# 15. 媒体提取顺序、豁免工具、冷瘦身无损落溢写、文本截断续留与子代理收尾/保活回归
+# ---------------------------------------------------------------------------
+
+
+async def test_read_media_large_base64_exempt_tools_and_lossless_cold_trim() -> None:
+    """验证 qq__read_media 大图不被控长截断、skill__load/subagent__inspect 豁免截断、冷瘦身自动落溢写。"""
+    step_no = 0
+    bodies: list[JsonObject] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal step_no
+        step_no += 1
+        bodies.append(json.loads(request.content))
+        if step_no == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "finish_reason": "tool_calls",
+                            "message": {
+                                "role": "assistant",
+                                "content": None,
+                                "tool_calls": [
+                                    {
+                                        "id": "call-media",
+                                        "type": "function",
+                                        "function": {"name": "qq__read_media", "arguments": "{}"},
+                                    },
+                                    {
+                                        "id": "call-skill",
+                                        "type": "function",
+                                        "function": {"name": "skill__load", "arguments": "{}"},
+                                    },
+                                    {
+                                        "id": "call-inspect",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "subagent__inspect",
+                                            "arguments": "{}",
+                                        },
+                                    },
+                                    {
+                                        "id": "call-mid",
+                                        "type": "function",
+                                        "function": {"name": "web__fetch", "arguments": "{}"},
+                                    },
+                                ],
+                            },
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, json=answer("chat_completions", "OK"))
+
+    spill_store = OutputSpillStore()
+    large_b64 = base64.b64encode(PNG_BYTES + (b"Z" * 16_000)).decode("ascii")
+    assert len(large_b64) > 20_000
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        session = ModelSession(
+            ModelEndpoint(
+                protocol="chat_completions",
+                model="test",
+                max_context_tokens=128_000,
+                tool_output_max_chars=2_000,
+                cache_cold_seconds=300,
+                modalities=["image"],
+                stream=False,
+            ),
+            "SYSTEM",
+            "TURN_1",
+            client=client,
+            spill_store=spill_store,
+        )
+        r1 = await session.step([])
+        call_media, call_skill, call_inspect, call_mid = r1.calls
+
+        # 1) 真实 qq__read_media 结构（含 index 与 source）且大图 > 20KB base64
+        media_result = ToolResult.success(
+            {
+                "media": [
+                    {
+                        "index": 0,
+                        "type": "image",
+                        "mime_type": "image/png",
+                        "base64": large_b64,
+                        "size": 16_068,
+                        "source": "https://gchat.qpic.cn/test.png",
+                    }
+                ],
+                "errors": [],
+                "total": 1,
+                "next_offset": None,
+                "forward_paths": [],
+            }
+        )
+        session.result(call_media, media_result)
+        # 不得原地破坏调用方 ToolResult
+        assert isinstance(media_result.data, dict)
+        orig_media = media_result.data["media"]
+        assert isinstance(orig_media, list) and isinstance(orig_media[0], dict)
+        assert orig_media[0]["base64"] == large_b64
+        assert len(session.pending_media) == 1
+        assert session.pending_media[0].kind == "image"
+        assert session.pending_media[0].base64 == large_b64
+        assert spill_store.count == 0
+
+        # 2) skill__load 与 subagent__inspect 即使超过 tool_output_max_chars 也不得被外层拍扁
+        skill_body = "SKILL_START_" + ("规范正文" * 1_500) + "_SKILL_END"
+        session.result(call_skill, ToolResult.success({"name": "demo", "instructions": skill_body}))
+        inspect_report = "REPORT_START_" + ("报告内容" * 1_500) + "_REPORT_END"
+        session.result(
+            call_inspect,
+            ToolResult.success({"subagent_id": "sub_1", "report_chunk": inspect_report}),
+        )
+        assert spill_store.count == 0
+
+        # 3) 普通工具返回中等长度（未触发入库溢写，但超过冷瘦身预览长度）
+        mid_text = "MID_START_" + ("数据行" * 500) + "_MID_END"
+        session.result(call_mid, ToolResult.success({"text": mid_text}))
+        assert spill_store.count == 0
+
+        await session.step([])
+        session.end_turn("completed")
+
+        # 验证第 2 次请求确实把大图通过多模态 image_url 注入给模型，且未出现截断文本
+        wire_turn1 = json.dumps(bodies[-1], ensure_ascii=False)
+        assert "data:image/png;base64," + large_b64[:40] in wire_turn1
+        assert "工具输出超长" not in wire_turn1
+        assert "SKILL_END" in wire_turn1
+        assert "REPORT_END" in wire_turn1
+
+        # 4) 缓存变冷后执行冷瘦身：skill__load 完整保留；未溢写的 web__fetch 自动落入 spill_store 并附 spill_id
+        session.ledger.last_request_at -= 400
+        session.begin_turn("TURN_2")
+        changed, _, _ = session.cold_trim(idle=False)
+        assert changed is True
+
+        skill_entry = next(
+            e for e in session.ledger.entries if e.kind == "tool_result" and e.tool_name == "skill__load"
+        )
+        assert skill_entry.pruned is False
+        assert "SKILL_END" in str(skill_entry.payload["content"])
+
+        mid_entry = next(
+            e for e in session.ledger.entries if e.kind == "tool_result" and e.tool_name == "web__fetch"
+        )
+        assert mid_entry.pruned is True
+        assert mid_entry.spill_ref is not None
+        spilled = spill_store.read(mid_entry.spill_ref, offset=0, limit=10_000)
+        assert spilled is not None and "_MID_END" in str(spilled["content"])
+
+
+@pytest.mark.parametrize("protocol", ["chat_completions", "responses"])
+async def test_text_only_length_truncation_preserved_and_loop_guard_full_hash(
+    protocol: str,
+) -> None:
+    """验证无工具调用的纯文本触发输出长度上限时保留正文不崩溃，且 LoopGuard 对超 1024 字符结果做全量哈希。"""
+    def respond(_request: httpx.Request) -> httpx.Response:
+        if protocol == "chat_completions":
+            data = answer("chat_completions", "长正文前半段")
+            data["choices"][0]["finish_reason"] = "length"
+            return httpx.Response(200, json=data)
+        data = answer("responses", "长正文前半段", status="incomplete")
+        data["incomplete_details"] = {"reason": "max_output_tokens"}
+        return httpx.Response(200, json=data)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        session = ModelSession(
+            ModelEndpoint(protocol=protocol, model="test", max_retries=0, stream=False),  # type: ignore[arg-type]
+            "SYS",
+            "USER",
+            client=client,
+        )
+        reply = await session.step([])
+        assert "长正文前半段" in reply.text
+        assert "截断" in reply.text
+
+    # LoopGuard 超过 1024 字符的相同前缀但尾部变化的结果不得误判为重复无进展
+    guard = LoopGuard(reminder_thresholds=(2,), block_threshold=3, block_errors_only=False)
+    shared_prefix = "P" * 2048
+    call = ToolCall("c1", "poll__status", {"id": "1"})
+    for step in range(5):
+        note = guard.observe(call, ToolResult.success({"blob": shared_prefix + f"_step_{step}"}))
+        assert note is None
+        assert guard.is_blocked(call) is False
+
+
+async def test_subagent_wrapup_strips_reasoning_effort_and_live_exec_prevents_false_stall(
+    tmp_path: Path,
+) -> None:
+    """验证子代理超时收尾时剥离高思考等级，且持续产出的工作区命令不会误报停滞告警。"""
+    store = make_store(tmp_path)
+    store.settings.providers["test"].protocol = "chat_completions"
+    store.settings.providers["test"].stream = False
+    store.settings.groups["a"].model.reasoning_effort = "xhigh"
+    store.settings.groups["a"].policy.categories["subagent"] = True
+    store.settings.groups["a"].policy.categories["messages"] = True
+
+    registry = ToolRegistry(lambda: store.settings)
+    mgr_ref: list[SubagentManager] = []
+
+    async def shift_time(_ctx: ToolContext, _args: JsonObject) -> ToolResult:
+        rec = next(iter(mgr_ref[0].records.values()))
+        rec.started_at = time.time() - 210.0
+        return ToolResult.success({"ok": True})
+
+    registry.add(
+        ToolDefinition("work__tick", "推进时间", "messages", json_binding(schema(Empty), shift_time))
+    )
+
+    seen_bodies: list[JsonObject] = []
+
+    def transport(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen_bodies.append(body)
+        if len(seen_bodies) == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "finish_reason": "tool_calls",
+                            "message": {
+                                "role": "assistant",
+                                "content": None,
+                                "tool_calls": [
+                                    {
+                                        "id": "tc1",
+                                        "type": "function",
+                                        "function": {"name": "work__tick", "arguments": "{}"},
+                                    }
+                                ],
+                            },
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, json=answer("chat_completions", "无思考快速收尾汇报"))
+
+    scope = ConversationScope(bot_id="bot", kind="group", peer_id="a")
+    ctx = ToolContext(scope=scope, turn_id="t1", napcat=_FakeBot())
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+        mgr = SubagentManager(
+            lambda: store,
+            registry,
+            session_factory=lambda *args: ModelSession(*args, client=client),
+        )
+        mgr_ref.append(mgr)
+        for tool in subagent_tools(mgr):
+            registry.add(tool)
+        try:
+            res = await registry.execute(
+                ctx, "subagent__spawn", {"title": "收尾降思考", "task": "测试", "timeout_seconds": 240.0}
+            )
+            assert res.status == "ok" and isinstance(res.data, dict)
+            sub_id = str(res.data["subagent_id"])
+            for _ in range(100):
+                if not mgr.has_active(scope.key):
+                    break
+                await asyncio.sleep(0.02)
+            rec = mgr.records[sub_id]
+            assert rec.state == "timeout"
+            assert rec.report == "无思考快速收尾汇报"
+            assert seen_bodies[0].get("reasoning_effort") == "xhigh"
+            assert "reasoning_effort" not in seen_bodies[1]
+            # 收尾后原会话模型的 reasoning_effort 应恢复，供后续续跑保留
+            assert rec.model is not None and rec.model.settings.reasoning_effort == "xhigh"
+        finally:
+            await mgr.close()
+
+    # 场景 2：活跃工作区命令持续增长 output_bytes 时，看门狗不误报停滞告警
+    class _ActiveInspector:
+        def __init__(self) -> None:
+            self.bytes_seen = 0
+
+        def inspect_active(self, owner: str = "", *, tail_bytes: int = 1500) -> list[JsonObject]:
+            _ = tail_bytes
+            self.bytes_seen += 128
+            return [
+                {
+                    "execution_id": "exec-live-1",
+                    "owner": owner,
+                    "command_preview": "ffmpeg ...",
+                    "state": "running",
+                    "elapsed_seconds": 10.0,
+                    "output_bytes": self.bytes_seen,
+                    "output_tail": "frame=100",
+                }
+            ]
+
+    stall_wakes: list[str] = []
+
+    async def on_stall_wake(
+        _s: ConversationScope, _sid: str, _eid: str, etype: str, _t: str, _text: str
+    ) -> bool:
+        stall_wakes.append(etype)
+        return True
+
+    gate = asyncio.Event()
+
+    async def long_tool(_ctx: ToolContext, _args: JsonObject) -> ToolResult:
+        await gate.wait()
+        return ToolResult.success({"done": True})
+
+    reg_stall = ToolRegistry(lambda: store.settings)
+    reg_stall.add(
+        ToolDefinition("work__long", "长命令", "messages", json_binding(schema(Empty), long_tool))
+    )
+    req_idx = 0
+
+    def stall_transport(_request: httpx.Request) -> httpx.Response:
+        nonlocal req_idx
+        req_idx += 1
+        if req_idx == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "finish_reason": "tool_calls",
+                            "message": {
+                                "role": "assistant",
+                                "content": None,
+                                "tool_calls": [
+                                    {
+                                        "id": "lc1",
+                                        "type": "function",
+                                        "function": {"name": "work__long", "arguments": "{}"},
+                                    }
+                                ],
+                            },
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, json=answer("chat_completions", "长命令完成"))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(stall_transport)) as client:
+        mgr_stall = SubagentManager(
+            lambda: store,
+            reg_stall,
+            session_factory=lambda *args: ModelSession(*args, client=client),
+            workspace_inspector=_ActiveInspector(),
+            on_wake=on_stall_wake,
+            stall_notice_seconds=0.08,
+            watchdog_poll_seconds=0.02,
+        )
+        for tool in subagent_tools(mgr_stall):
+            reg_stall.add(tool)
+        try:
+            r = await reg_stall.execute(
+                ctx, "subagent__spawn", {"title": "长命令保活", "task": "跑长命令", "timeout_seconds": 30.0}
+            )
+            assert r.status == "ok"
+            await asyncio.sleep(0.25)
+            assert "stall_warning" not in stall_wakes
+            gate.set()
+            for _ in range(100):
+                if not mgr_stall.has_active(scope.key):
+                    break
+                await asyncio.sleep(0.02)
+            assert "completed" in stall_wakes
+        finally:
+            gate.set()
+            await mgr_stall.close()
+
 
 

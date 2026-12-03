@@ -21,17 +21,17 @@ from .contracts import (
 
 CATEGORY_LABELS = {"timer": "定时提醒"}
 
-MAX_TOTAL_TIMERS = 64
-MAX_SCOPE_TIMERS = 8
+MAX_TOTAL_TIMERS = 256
+MAX_SCOPE_TIMERS = 32
 MIN_DELAY_SECONDS = 5.0
-MAX_DELAY_SECONDS = 86_400.0
+MAX_DELAY_SECONDS = 7 * 86_400.0
 
 
 class ScheduleTimerInput(Model):
     delay_seconds: float = Field(
         ge=MIN_DELAY_SECONDS,
         le=MAX_DELAY_SECONDS,
-        description="多少秒后唤醒当前会话（5–86400 秒，即 24 小时内）",
+        description="多少秒后唤醒当前会话（5–604800 秒，即 7 天内）",
     )
     note: str = Field(
         min_length=1,
@@ -178,7 +178,7 @@ def build_tools(manager: TimerManager) -> list[ToolDefinition]:
     return [
         ToolDefinition(
             "timer__schedule",
-            "设定延时唤醒提醒（5 秒至 24 小时内，仅存内存，重启清空），到期自动唤醒当前会话。",
+            "设定延时唤醒提醒（5 秒至 7 天内，仅存内存，重启清空），到期自动唤醒当前会话。",
             "timer",
             model_binding(ScheduleTimerInput, schedule_tool),
             title="创建定时提醒",

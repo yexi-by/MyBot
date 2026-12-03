@@ -10,15 +10,29 @@ from dataclasses import dataclass
 
 from .contracts import JsonObject, JsonValue, ToolResult
 
-DEFAULT_SPILL_MAX_ENTRIES = 64
-DEFAULT_SPILL_MAX_BYTES = 8 * 1024 * 1024
-DEFAULT_SPILL_READ_LIMIT = 4_000
-MAX_SPILL_READ_LIMIT = 16_000
+DEFAULT_SPILL_MAX_ENTRIES = 128
+DEFAULT_SPILL_MAX_BYTES = 32 * 1024 * 1024
+DEFAULT_SPILL_READ_LIMIT = 12_000
+MAX_SPILL_READ_LIMIT = 64_000
 
-EXEMPT_OUTPUT_GATE_TOOLS = frozenset({"qq__read_spill", "qq__search_tools"})
-_ALLOWED_MEDIA_KEYS = frozenset(
-    {"type", "mime_type", "base64", "url", "name", "size", "generated_id"}
+EXEMPT_OUTPUT_GATE_TOOLS = frozenset(
+    {"qq__read_spill", "qq__search_tools", "skill__load", "subagent__inspect"}
 )
+_ALLOWED_MEDIA_KEYS = frozenset(
+    {
+        "type",
+        "mime_type",
+        "base64",
+        "url",
+        "name",
+        "size",
+        "generated_id",
+        "index",
+        "source",
+        "notice",
+    }
+)
+_MAX_MEDIA_META_STRING_CHARS = 2048
 
 
 @dataclass(frozen=True)
@@ -52,8 +66,18 @@ def _is_standard_media_list(value: JsonValue) -> bool:
             return False
         if not isinstance(item.get("type"), str) or not isinstance(item.get("mime_type"), str):
             return False
-        if not isinstance(item.get("base64"), str) and not isinstance(item.get("url"), str):
+        has_media_identity = (
+            isinstance(item.get("base64"), str)
+            or isinstance(item.get("url"), str)
+            or isinstance(item.get("generated_id"), str)
+            or isinstance(item.get("notice"), str)
+            or (isinstance(item.get("size"), int) and not isinstance(item.get("size"), bool))
+        )
+        if not has_media_identity:
             return False
+        for key, val in item.items():
+            if key != "base64" and isinstance(val, str) and len(val) > _MAX_MEDIA_META_STRING_CHARS:
+                return False
     return True
 
 

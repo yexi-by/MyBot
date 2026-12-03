@@ -27,34 +27,34 @@ from ..spill import OutputSpillStore
 
 CATEGORY_LABELS = {"subagent": "子任务委派"}
 
-DEFAULT_MAX_STEPS = 30
+DEFAULT_MAX_STEPS = 50
 MIN_MAX_STEPS = 5
-MAX_MAX_STEPS = 60
-DEFAULT_RESUME_STEPS = 20
+MAX_MAX_STEPS = 200
+DEFAULT_RESUME_STEPS = 40
 
-DEFAULT_TIMEOUT_SECONDS = 900.0
+DEFAULT_TIMEOUT_SECONDS = 1800.0
 MIN_TIMEOUT_SECONDS = 30.0
-MAX_TIMEOUT_SECONDS = 3600.0
+MAX_TIMEOUT_SECONDS = 14400.0
 
 MIN_CHECK_IN_SECONDS = 30.0
-MAX_CHECK_IN_SECONDS = 1800.0
-DEFAULT_STALL_NOTICE_SECONDS = 180.0
-MAX_STALL_NOTICES_PER_RUN = 3
+MAX_CHECK_IN_SECONDS = 3600.0
+DEFAULT_STALL_NOTICE_SECONDS = 300.0
+MAX_STALL_NOTICES_PER_RUN = 5
 
-MAX_ACTIVE_PER_SCOPE = 4
-MAX_ACTIVE_TOTAL = 12
-MAX_RETAINED_SUBAGENTS = 60
-MAX_RETAINED_WORKFLOWS = 24
-MAX_RETAINED_BYTES = 96 * 1024 * 1024
+MAX_ACTIVE_PER_SCOPE = 8
+MAX_ACTIVE_TOTAL = 32
+MAX_RETAINED_SUBAGENTS = 120
+MAX_RETAINED_WORKFLOWS = 48
+MAX_RETAINED_BYTES = 512 * 1024 * 1024
 
-MAX_PARALLEL_READ_TOOLS = 8
-REPEAT_REMINDER_THRESHOLDS = (3, 5)
-REPEAT_BLOCK_THRESHOLD = 6
+MAX_PARALLEL_READ_TOOLS = 16
+REPEAT_REMINDER_THRESHOLDS = (4, 7)
+REPEAT_BLOCK_THRESHOLD = 10
 
-MAX_INLINE_REPORT_CHARS = 12_000
-MAX_UPSTREAM_REPORT_CHARS = 4_000
-MAX_INSPECT_ENTRY_CHARS = 3_000
-MAX_INSPECT_TOTAL_CHARS = 16_000
+MAX_INLINE_REPORT_CHARS = 24_000
+MAX_UPSTREAM_REPORT_CHARS = 12_000
+MAX_INSPECT_ENTRY_CHARS = 6_000
+MAX_INSPECT_TOTAL_CHARS = 32_000
 
 NODE_KEY_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$")
 
@@ -98,7 +98,7 @@ class SubagentBusyError(RuntimeError):
 class SpawnSubagentInput(Model):
     task: str = Field(
         min_length=1,
-        max_length=8000,
+        max_length=20_000,
         description="委派给子代理的任务目标、输入路径/ID 与产出要求",
     )
     title: str = Field(
@@ -108,24 +108,24 @@ class SpawnSubagentInput(Model):
     )
     context_hint: str = Field(
         default="",
-        max_length=4000,
+        max_length=8_000,
         description="补充会话背景说明（可选）",
     )
     profile: SubagentProfile = Field(
         default="general",
         description=(
-            "子代理角色：general（默认全能）/ researcher（检索调研）/ engineer（工作区脚本与媒体处理）"
-            "/ writer（长文与排版）/ reviewer（只读核验）"
+            "子代理角色：general（默认全能）/ researcher（检索调研，可用脚本辅助清洗核验）/ "
+            "engineer（工程处理与媒体脚本，支持联网查资料）/ writer（长文与排版）/ reviewer（只读核验）"
         ),
     )
     tool_categories: list[str] = Field(
         default_factory=list,
-        max_length=12,
+        max_length=24,
         description="在 profile 基础上额外开放的工具分类（如 mcp.firecrawl、workspace）",
     )
     depends_on: list[str] = Field(
         default_factory=list,
-        max_length=8,
+        max_length=16,
         description="前置依赖的同会话 subagent_id 列表；全部完成后携上游报告与工件启动",
     )
     reasoning_effort: ReasoningEffort | None = Field(
@@ -140,19 +140,19 @@ class SpawnSubagentInput(Model):
         default=None,
         ge=MIN_MAX_STEPS,
         le=MAX_MAX_STEPS,
-        description="最大模型步数（5–60，默认按会话配置）",
+        description="最大模型步数（5–200）；默认留空沿用会话配置，通常无需填写，切勿凭空压低",
     )
     timeout_seconds: float | None = Field(
         default=None,
         ge=MIN_TIMEOUT_SECONDS,
         le=MAX_TIMEOUT_SECONDS,
-        description="总超时秒数（30–3600，默认按会话配置）",
+        description="总超时秒数（30–14400）；默认留空沿用会话配置，通常无需填写，切勿凭空压低",
     )
     check_in_seconds: float | None = Field(
         default=None,
         ge=MIN_CHECK_IN_SECONDS,
         le=MAX_CHECK_IN_SECONDS,
-        description="定时汇报间隔秒数（30–1800）；默认不定时唤醒，仅在停滞或结束时通知",
+        description="定时汇报间隔秒数（30–3600）；默认不定时唤醒，仅在停滞或结束时通知",
     )
 
 
@@ -169,7 +169,7 @@ class WorkflowNodeInput(Model):
     )
     task: str = Field(
         min_length=1,
-        max_length=8000,
+        max_length=20_000,
         description="该节点的任务说明与期望产出（可引用上游节点的工作区路径或黑板键）",
     )
     profile: SubagentProfile = Field(
@@ -178,17 +178,17 @@ class WorkflowNodeInput(Model):
     )
     depends_on: list[str] = Field(
         default_factory=list,
-        max_length=12,
+        max_length=16,
         description="依赖的上游节点 key 列表；留空表示工作流启动后立即并行执行",
     )
     context_hint: str = Field(
         default="",
-        max_length=2000,
+        max_length=8_000,
         description="该节点的补充说明（可选）",
     )
     tool_categories: list[str] = Field(
         default_factory=list,
-        max_length=12,
+        max_length=24,
         description="在 profile 基础上额外开放的工具分类（如 mcp.firecrawl）",
     )
     reasoning_effort: ReasoningEffort | None = Field(
@@ -199,13 +199,13 @@ class WorkflowNodeInput(Model):
         default=None,
         ge=MIN_MAX_STEPS,
         le=MAX_MAX_STEPS,
-        description="该节点最大模型步数（5–60）",
+        description="该节点最大模型步数（5–200）；默认留空沿用会话配置，切勿凭空压低",
     )
     timeout_seconds: float | None = Field(
         default=None,
         ge=MIN_TIMEOUT_SECONDS,
         le=MAX_TIMEOUT_SECONDS,
-        description="该节点超时秒数（30–3600）",
+        description="该节点超时秒数（30–14400）；默认留空沿用会话配置，切勿凭空压低",
     )
 
     @model_validator(mode="after")
@@ -223,19 +223,19 @@ class OrchestrateWorkflowInput(Model):
     )
     description: str = Field(
         default="",
-        max_length=2000,
+        max_length=4_000,
         description="全体节点共享的背景、约束或交付要求（可选）",
     )
     nodes: list[WorkflowNodeInput] = Field(
         min_length=1,
-        max_length=16,
-        description="子任务节点列表（1–16 个，按 depends_on 无环依赖执行）",
+        max_length=32,
+        description="子任务节点列表（1–32 个，按 depends_on 无环依赖执行）",
     )
     max_parallel: int = Field(
-        default=3,
+        default=6,
         ge=1,
-        le=8,
-        description="本工作流同时执行的最大节点数（默认 3）",
+        le=16,
+        description="本工作流同时执行的最大节点数（默认 6）",
     )
     failure_policy: FailurePolicy = Field(
         default="fail_fast_dependents",
@@ -276,7 +276,7 @@ class InspectSubagentInput(Model):
     tail: int = Field(
         default=12,
         ge=1,
-        le=60,
+        le=120,
         description="读取末尾最近多少条可见会话记录（默认 12）；传入 offset 时按偏移分页",
     )
     offset: int | None = Field(
@@ -314,14 +314,14 @@ class SendSubagentInput(Model):
     )
     message: str = Field(
         min_length=1,
-        max_length=6000,
+        max_length=12_000,
         description="发给子代理的纠偏指令、补充线索（运行中实时注入）或追问任务（已结束时原上下文续跑并可自动恢复后续依赖节点）",
     )
     extra_steps: int | None = Field(
         default=None,
         ge=MIN_MAX_STEPS,
         le=MAX_MAX_STEPS,
-        description="仅续跑已结束子代理时生效：本次续跑允许的最大步数（默认 20）",
+        description="仅续跑已结束子代理时生效：本次续跑允许的最大步数（默认 40）",
     )
     timeout_seconds: float | None = Field(
         default=None,

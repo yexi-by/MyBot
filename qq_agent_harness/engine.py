@@ -1,6 +1,7 @@
 """统一智能体工具执行引擎与无进展循环防卫，供主会话与后台子代理共用。"""
 
 import asyncio
+import hashlib
 import json
 import time
 from collections.abc import Awaitable, Callable
@@ -81,7 +82,10 @@ class LoopGuard:
         outcome_fp = (
             f"err:{result.error_type}:{result.message}"
             if result.status != "ok"
-            else "ok:" + json.dumps(result.data, sort_keys=True, ensure_ascii=False)[:1024]
+            else "ok:"
+            + hashlib.sha256(
+                json.dumps(result.data, sort_keys=True, ensure_ascii=False).encode("utf-8")
+            ).hexdigest()[:24]
         )
         sig = (eff_name, canon_args, outcome_fp)
         if sig == self._signature:

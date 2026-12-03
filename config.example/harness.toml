@@ -8,21 +8,21 @@ auth_token = ""
 [napcat]
 token = ""
 expected_bot_id = ""
-action_timeout = 120.0
-media_timeout = 120.0
-media_max_bytes = 50000000
-media_concurrency = 4
-event_queue_size = 128
+action_timeout = 180.0
+media_timeout = 180.0
+media_max_bytes = 100000000
+media_concurrency = 8
+event_queue_size = 256
 
 [runtime]
-concurrent_conversations = 4
-max_active_subagents = 12
+concurrent_conversations = 8
+max_active_subagents = 24
 history_count = 60
 max_pending_conversations = 100
 max_pending_messages = 200
-activity_limit = 200
+activity_limit = 500
 max_retained_sessions = 100
-max_retained_bytes = 268435456
+max_retained_bytes = 1073741824
 config_text_max_bytes = 2000000
 
 # 服务商只负责连接；模型、回落链与压缩策略在各会话内配置。
@@ -30,11 +30,11 @@ config_text_max_bytes = 2000000
 protocol = "responses"
 base_url = "https://api.openai.com/v1"
 api_key = ""
-timeout = 600.0
-idle_timeout = 120.0
-max_retries = 10
-# 单端点并发请求上限（默认 0 表示不限，生产推荐 2–4 防触发上游并发限流）。
-max_concurrent_requests = 2
+timeout = 900.0
+idle_timeout = 300.0
+max_retries = 6
+# 单端点并发请求上限（默认 0 表示不限，按上游限流能力设置）。
+max_concurrent_requests = 0
 stream = true
 store_supported = true
 
@@ -56,13 +56,13 @@ provider = "default"
 name = ""
 # 思考等级未配置时不发送；按接口实际支持可选 none/minimal/low/medium/high/xhigh/max。
 # reasoning_effort = "high"
-max_context_tokens = 128000
+max_context_tokens = 200000
 modalities = ["text", "image"]
 
 # 上下文工具入库溢写与冷缓存无损瘦身策略（轮内压缩内置 80% 触发并压至约 20%）。
 [private.context]
-tool_output_max_chars = 6000
-cache_cold_seconds = 300
+tool_output_max_chars = 32000
+cache_cold_seconds = 3600
 
 # 闲时深度压缩：连续无活跃达到 after_minutes 且可压缩对话 >= min_tokens 时自动触发。
 [private.context.idle_compaction]
@@ -76,20 +76,20 @@ fallback_models = []
 [private.context.idle_compaction.model]
 provider = ""
 name = ""
-max_context_tokens = 128000
+max_context_tokens = 200000
 
 # 后台子代理与多节点编排默认参数；model 留空时继承当前会话模型链。
 [private.subagent]
-max_active = 4
-default_max_steps = 30
-default_timeout_seconds = 900.0
-stall_notice_seconds = 180.0
+max_active = 8
+default_max_steps = 50
+default_timeout_seconds = 1800.0
+stall_notice_seconds = 300.0
 fallback_models = []
 
 [private.subagent.model]
 provider = ""
 name = ""
-max_context_tokens = 128000
+max_context_tokens = 200000
 
 [private.policy]
 allow_at_all = false
@@ -104,18 +104,18 @@ members = true
 
 [private.policy.parameters]
 
-# 外部 MCP 服务；可选配置 defer_threshold（默认 12，超过自动折叠为静态代理）与 eager_tools（常驻工具名列表）。
+# 外部 MCP 服务；可选配置 defer_threshold（默认 20，超过自动折叠为静态代理）与 eager_tools（常驻工具名列表）。
 [mcp]
 
 [workspace]
 enabled = false
 root = "./workspace"
 max_bytes = 50000000000
-concurrent_executions = 2
-command_timeout = 1800.0
-output_limit = 1048576
-transfer_max_bytes = 50000000
-max_pending_operations = 32
+concurrent_executions = 4
+command_timeout = 3600.0
+output_limit = 2097152
+transfer_max_bytes = 100000000
+max_pending_operations = 64
 
 # 图像生成：支持多协议生图与改图。
 # protocol 可选：openai_images（默认）/ chat_completions / responses / gemini / xai_images / ark_images / dashscope
@@ -125,7 +125,7 @@ protocol = "openai_images"
 base_url = "https://api.openai.com/v1"
 api_key = ""
 model = ""
-timeout = 120.0
+timeout = 240.0
 max_retries = 3
 
 [image.headers]

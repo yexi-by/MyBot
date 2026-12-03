@@ -19,13 +19,14 @@ from .contracts import (
     compact_schema,
 )
 from .settings import HarnessSettings, Policy
+from .spill import DEFAULT_SPILL_READ_LIMIT, MAX_SPILL_READ_LIMIT
 
 _SEARCH_TOOL_NAME = "qq__search_tools"
 _CALL_TOOL_NAME = "qq__call_tool"
 _READ_SPILL_TOOL_NAME = "qq__read_spill"
 META_TOOL_NAMES = frozenset({_SEARCH_TOOL_NAME, _CALL_TOOL_NAME, _READ_SPILL_TOOL_NAME})
-_MAX_FULL_SCHEMAS_PER_SEARCH = 8
-_MAX_INLINE_SCHEMAS_EMPTY_QUERY = 8
+_MAX_FULL_SCHEMAS_PER_SEARCH = 16
+_MAX_INLINE_SCHEMAS_EMPTY_QUERY = 16
 
 _SEARCH_TOOL_DEFINITION: JsonObject = {
     "name": _SEARCH_TOOL_NAME,
@@ -93,8 +94,8 @@ _READ_SPILL_TOOL_DEFINITION: JsonObject = {
             "limit": {
                 "type": "integer",
                 "minimum": 1,
-                "maximum": 16000,
-                "description": "本次读取的最大字符数（1–16000，默认 4000）",
+                "maximum": MAX_SPILL_READ_LIMIT,
+                "description": f"本次读取的最大字符数（1–{MAX_SPILL_READ_LIMIT}，默认 {DEFAULT_SPILL_READ_LIMIT}）",
             },
         },
         "required": ["spill_id"],
@@ -456,7 +457,7 @@ class ToolRegistry:
         unknown_keys = set(arguments) - {"spill_id", "offset", "limit"}
         spill_id = arguments.get("spill_id")
         raw_offset = arguments.get("offset", 0)
-        raw_limit = arguments.get("limit", 4000)
+        raw_limit = arguments.get("limit", DEFAULT_SPILL_READ_LIMIT)
         if (
             unknown_keys
             or not isinstance(spill_id, str)
@@ -467,12 +468,14 @@ class ToolRegistry:
             or not isinstance(raw_limit, int)
             or isinstance(raw_limit, bool)
             or raw_limit < 1
-            or raw_limit > 16000
+            or raw_limit > MAX_SPILL_READ_LIMIT
         ):
             return ToolResult(
                 status="error",
                 error_type="InvalidArguments",
-                message="参数格式无效：需要 spill_id（非空字符串）、offset（>=0）与 limit（1–16000）",
+                message=(
+                    f"参数格式无效：需要 spill_id（非空字符串）、offset（>=0）与 limit（1–{MAX_SPILL_READ_LIMIT}）"
+                ),
                 data={"tool": _READ_SPILL_TOOL_NAME, "schema": _READ_SPILL_TOOL_DEFINITION["parameters"]},
             )
         chunk = context.spill_store.read(spill_id.strip(), offset=raw_offset, limit=raw_limit)
