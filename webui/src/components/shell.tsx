@@ -363,12 +363,20 @@ export function DetailHeader({
 export function MasterDetail({
   list,
   children,
+  aside,
+  asideOpen = false,
+  asideLabel = "侧边面板",
+  onCloseAside,
   hasDetail,
   label,
   mode = "split",
 }: {
   list: ReactNode;
   children: ReactNode;
+  aside?: ReactNode;
+  asideOpen?: boolean;
+  asideLabel?: string;
+  onCloseAside?: () => void;
   hasDetail: boolean;
   label: string;
   mode?: "split" | "section" | "dashboard";
@@ -379,6 +387,8 @@ export function MasterDetail({
         "master-detail",
         "mode-" + mode,
         hasDetail ? "has-detail" : "",
+        aside ? "has-aside" : "",
+        aside && !asideOpen ? "aside-closed" : "",
       ]
         .filter(Boolean)
         .join(" ")}
@@ -387,6 +397,19 @@ export function MasterDetail({
         {list}
       </nav>
       <div className="md-detail">{children}</div>
+      {aside && (
+        <>
+          <div className="aside-scrim" aria-hidden="true" onClick={onCloseAside} />
+          <aside
+            className="md-aside"
+            aria-label={asideLabel}
+            aria-hidden={!asideOpen || undefined}
+            inert={!asideOpen ? true : undefined}
+          >
+            <div className="md-aside-inner">{aside}</div>
+          </aside>
+        </>
+      )}
     </div>
   );
 }

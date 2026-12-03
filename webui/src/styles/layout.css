@@ -540,6 +540,50 @@
   overflow-y: auto;
   background: var(--canvas);
 }
+
+/* ---------- 第三栏：右侧子代理与工作流常驻面板 ---------- */
+.master-detail.has-aside {
+  grid-template-columns: var(--list-w) minmax(0, 1fr) var(--aside-w);
+  transition: grid-template-columns 220ms var(--ease);
+}
+.master-detail.has-aside.aside-closed {
+  grid-template-columns: var(--list-w) minmax(0, 1fr) 0px;
+}
+.master-detail.has-aside .detail-body {
+  margin-inline: auto;
+}
+.aside-scrim {
+  display: none;
+}
+.md-aside {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+  border-left: 1px solid var(--border);
+  background: var(--pane-list);
+  backdrop-filter: blur(16px);
+  transition:
+    opacity 180ms var(--ease),
+    border-color 180ms var(--ease);
+}
+.master-detail.has-aside.aside-closed .md-aside {
+  opacity: 0;
+  border-left-width: 0;
+  border-left-color: transparent;
+  pointer-events: none;
+}
+.md-aside-inner {
+  display: flex;
+  flex-direction: column;
+  width: var(--aside-w);
+  min-width: var(--aside-w);
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+}
 .md-Back {
   display: none;
 }
@@ -686,6 +730,64 @@
 }
 .power-card .row {
   margin-top: 8px;
+}
+
+/* ---------- 较窄宽屏（1180–1399px）收紧右侧子代理面板宽度 ---------- */
+@media (max-width: 1399px) and (min-width: 1180px) {
+  :root {
+    --aside-w: 312px;
+  }
+}
+
+/* ---------- 中等与窄屏（≤1179px）：右侧子代理面板转为滑出抽屉 ---------- */
+@media (max-width: 1179px) {
+  .master-detail.has-aside,
+  .master-detail.has-aside.aside-closed {
+    grid-template-columns: var(--list-w) minmax(0, 1fr);
+    transition: none;
+  }
+  .aside-scrim {
+    position: fixed;
+    z-index: 55;
+    inset: 0;
+    display: block;
+    background: var(--scrim);
+    opacity: 1;
+    pointer-events: auto;
+    transition: opacity 200ms var(--ease);
+  }
+  .master-detail.has-aside.aside-closed .aside-scrim {
+    opacity: 0;
+    pointer-events: none;
+  }
+  .md-aside {
+    position: fixed;
+    z-index: 60;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: min(368px, 90vw);
+    height: auto;
+    border-left: 1px solid var(--border);
+    background: color-mix(in srgb, var(--surface) 92%, var(--pane-list));
+    box-shadow: var(--shadow-pop);
+    transform: translateX(0);
+    opacity: 1;
+    transition:
+      transform 220ms var(--ease),
+      opacity 180ms var(--ease);
+  }
+  .master-detail.has-aside.aside-closed .md-aside {
+    border-left-width: 1px;
+    border-left-color: var(--border);
+    transform: translateX(104%);
+    opacity: 0;
+    pointer-events: none;
+  }
+  .md-aside-inner {
+    width: 100%;
+    min-width: 0;
+  }
 }
 
 /* ---------- 中等桌面（768–1099px） ---------- */
