@@ -1,12 +1,14 @@
 """有界内存定时唤醒服务；不落盘持久化，进程重启后清空。"""
 
 import asyncio
+import logging
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import datetime
 from uuid import uuid4
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from .contracts import (
     ConversationScope,
@@ -19,25 +21,60 @@ from .contracts import (
     model_binding,
 )
 
+logger = logging.getLogger(__name__)
+
 CATEGORY_LABELS = {"timer": "定时提醒"}
 
 MAX_TOTAL_TIMERS = 256
 MAX_SCOPE_TIMERS = 32
 MIN_DELAY_SECONDS = 5.0
 MAX_DELAY_SECONDS = 7 * 86_400.0
+MAX_NOTE_LENGTH = 4000
+
+
+def parse_due_at_delay(raw: str, *, now: float | None = None) -> float:
+    """解析 ISO-8601 到期时间戳并换算为距今延时秒数；无时区时按本机时区处理。"""
+    text = raw.strip()
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError as exc:
+        raise ValueError(f"due_at 不是有效的 ISO-8601 时间戳：{text}") from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=datetime.now().astimezone().tzinfo)
+    ref = time.time() if now is None else now
+    delay = parsed.timestamp() - ref
+    if delay < MIN_DELAY_SECONDS:
+        raise ValueError(f"due_at 距当前时间不足 {int(MIN_DELAY_SECONDS)} 秒或已过期")
+    if delay > MAX_DELAY_SECONDS:
+        raise ValueError(f"due_at 超出最大延时上限（{int(MAX_DELAY_SECONDS // 86_400)} 天）")
+    return delay
 
 
 class ScheduleTimerInput(Model):
-    delay_seconds: float = Field(
+    delay_seconds: float | None = Field(
+        default=None,
         ge=MIN_DELAY_SECONDS,
         le=MAX_DELAY_SECONDS,
-        description="多少秒后唤醒当前会话（5–604800 秒，即 7 天内）",
+        description="多少秒后唤醒当前会话（5–604800 秒，即 7 天内；与 due_at 二选一）",
+    )
+    due_at: str | None = Field(
+        default=None,
+        max_length=64,
+        description="到期 ISO-8601 时间戳（如 2026-12-04T22:30:00+08:00 或 Z；与 delay_seconds 二选一）",
     )
     note: str = Field(
         min_length=1,
-        max_length=500,
-        description="到期唤醒时的提醒内容",
+        max_length=MAX_NOTE_LENGTH,
+        description=f"到期唤醒时的提醒内容（最多 {MAX_NOTE_LENGTH} 字）",
     )
+
+    @model_validator(mode="after")
+    def require_single_schedule_mode(self) -> ScheduleTimerInput:
+        has_delay = self.delay_seconds is not None
+        has_due = bool(self.due_at and self.due_at.strip())
+        if has_delay == has_due:
+            raise ValueError("必须且只能指定 delay_seconds 或 due_at 之一")
+        return self
 
 
 class ListTimersInput(Model):
@@ -65,7 +102,7 @@ class TimerEntry:
             "created_at": round(self.created_at, 3),
             "due_at": round(self.due_at, 3),
             "remaining_seconds": round(max(0.0, self.due_at - now), 1),
-            "delay_seconds": self.delay_seconds,
+            "delay_seconds": round(self.delay_seconds, 3),
             "note": self.note,
         }
         if include_scope:
@@ -85,6 +122,11 @@ class TimerManager:
     def schedule(self, scope: ConversationScope, delay_seconds: float, note: str) -> TimerEntry:
         if self.closed:
             raise ValueError("服务正在关闭，无法创建新的定时提醒")
+        cleaned_note = note.strip()
+        if not cleaned_note:
+            raise ValueError("提醒内容不能为空")
+        if len(cleaned_note) > MAX_NOTE_LENGTH:
+            raise ValueError(f"提醒内容超过 {MAX_NOTE_LENGTH} 字上限")
         if len(self.timers) >= MAX_TOTAL_TIMERS:
             raise ValueError(f"全局活动定时器已达上限（{MAX_TOTAL_TIMERS} 个）")
         scope_count = sum(1 for item in self.timers.values() if item.scope == scope)
@@ -102,7 +144,10 @@ class TimerManager:
             entry = self.timers.pop(timer_id, None)
             if entry is None or self.closed:
                 return
-            await self.on_fire(entry.scope, entry.id, entry.note)
+            try:
+                await self.on_fire(entry.scope, entry.id, entry.note)
+            except Exception:
+                logger.exception("timer_fire_failed id=%s scope=%s", entry.id, entry.scope.key)
 
         task = asyncio.create_task(runner())
         entry = TimerEntry(
@@ -111,7 +156,7 @@ class TimerManager:
             created_at=now,
             due_at=due_at,
             delay_seconds=delay_seconds,
-            note=note.strip(),
+            note=cleaned_note,
             task=task,
         )
         self.timers[timer_id] = entry
@@ -154,7 +199,15 @@ def build_tools(manager: TimerManager) -> list[ToolDefinition]:
             return ToolResult(status="cancelled", message="当前轮次已停止")
         if denied := context.recheck():
             return denied
-        entry = manager.schedule(context.scope, request.delay_seconds, request.note)
+        try:
+            delay = (
+                request.delay_seconds
+                if request.delay_seconds is not None
+                else parse_due_at_delay(request.due_at or "")
+            )
+            entry = manager.schedule(context.scope, delay, request.note)
+        except ValueError as exc:
+            return ToolResult.failure(str(exc), "InvalidArguments")
         return ToolResult.success(entry.public())
 
     async def list_tool(context: ToolContext, _request: ListTimersInput) -> ToolResult:
@@ -178,7 +231,7 @@ def build_tools(manager: TimerManager) -> list[ToolDefinition]:
     return [
         ToolDefinition(
             "timer__schedule",
-            "设定延时唤醒提醒（5 秒至 7 天内，仅存内存，重启清空），到期自动唤醒当前会话。",
+            "设定定时唤醒提醒（支持 delay_seconds 或 ISO-8601 due_at，5 秒至 7 天内，仅存内存），到期自动唤醒当前会话。",
             "timer",
             model_binding(ScheduleTimerInput, schedule_tool),
             title="创建定时提醒",

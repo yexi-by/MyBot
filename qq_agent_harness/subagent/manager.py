@@ -1,4 +1,4 @@
-"""有界内存多子代理与 DAG 工作流编排调度器。"""
+"""轻量异步子代理调度器、执行循环与生命周期管理。"""
 
 import asyncio
 import json
@@ -6,11 +6,9 @@ import logging
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from contextlib import suppress
-from typing import Literal
 
-from ..blackboard import MAX_ARTIFACTS, ArtifactRef, SharedBlackboard
 from ..configuration import ConfigStore
 from ..contracts import (
     ConversationScope,
@@ -19,57 +17,85 @@ from ..contracts import (
     NapCatConnection,
     ToolContext,
     ToolDefinition,
+    ToolResult,
     remember_generated,
 )
-from ..providers import ModelSession, ProviderCoordinator
+from ..engine import (
+    ExecutedCalls,
+    ExecutionHooks,
+    LoopGuard,
+    execute_tool_calls,
+    resolve_call_target,
+)
+from ..providers import (
+    CompactionError,
+    ContextLimitError,
+    ModelSession,
+    ProviderCoordinator,
+    ProviderError,
+    ToolCall,
+)
 from ..registry import ToolRegistry
 from ..session_view import project, scrub
 from ..settings import ModelEndpoint
 from ..skills import SKILL_TOOL_NAME, discover_skills
-from .dag import (
-    _topological_order,
-    build_upstream_handoff,
-    format_wakeup,
-    format_workflow_wakeup,
-    revive_dependents_after_resume,
-)
+from ..spill import OutputSpillStore
+from . import models as m
 from .models import (
-    DEFAULT_RESUME_STEPS,
-    MAX_INLINE_REPORT_CHARS,
-    MAX_INSPECT_ENTRY_CHARS,
-    MAX_INSPECT_TOTAL_CHARS,
-    MAX_RETAINED_BYTES,
-    MAX_RETAINED_SUBAGENTS,
-    MAX_RETAINED_WORKFLOWS,
-    TERMINAL_SUBAGENT_STATES,
-    FailurePolicy,
-    MediaCallback,
-    OrchestrateWorkflowInput,
-    RecordCallback,
-    SessionIdLookup,
+    CancelSource,
     SpawnSubagentInput,
     SteerSource,
     SubagentBusyError,
     SubagentNotFound,
     SubagentRecord,
     SubagentState,
-    WakeCallback,
-    WorkflowRecord,
-    WorkspaceInspector,
-    _compact_entry,
-    _derive_title,
-    _LiveNapCat,
-    _source_label,
-    _truncate_text,
 )
-from .profiles import PROFILE_LABELS, _build_profile_filter, _compose_subagent_system
-from .runner import run_subagent
 
 logger = logging.getLogger(__name__)
 
+SUBAGENT_SYSTEM_PREFIX = """你是后台子代理，在独立上下文中执行委派任务。
+- 不能直接向 QQ 发消息或执行群管写入；完成后输出清晰的总结报告。
+- 通过共享工作区文件交换数据与产物；跨步骤中间文件可放在 `$SUBAGENT_SCRATCH`（`.scratch/<subagent_id>`），避免覆盖其他并发子代理的临时文件。
+- 可用 `subagent__list` / `subagent__inspect` / `subagent__send` 与同会话子代理协作；允许嵌套时可用 `subagent__spawn` 拆分独立子任务，并可用 `subagent__cancel` 取消自己派生的子任务。
+- 延迟工具经 `qq__search_tools` 与 `qq__call_tool` 调用；超长输出附带 `spill_id` 时用 `qq__read_spill` 分段读取。"""
+
+_PEER_TOOLS = frozenset({"subagent__list", "subagent__inspect", "subagent__send", "subagent__cancel"})
+_CANCEL_REASONS = {
+    "operator": "管理员已在控制台手动停止",
+    "subagent": "父子代理已停止该子任务",
+    "main_agent": "主会话已停止该子代理",
+}
+_TERMINAL_LABELS = {
+    "completed": "已完成",
+    "step_limit": "达步数上限并输出汇报",
+    "timeout": "运行超时已停止",
+    "failed": "运行失败",
+    "cancelled": "已停止",
+}
+
+
+def subagent_tool_filter(*, depth: int, max_depth: int) -> Callable[[ToolDefinition], bool]:
+    """统一全能力子代理过滤：屏蔽外发与群管写入，放开协作、受控嵌套与只读定时查询。"""
+
+    def allowed(tool: ToolDefinition) -> bool:
+        name = tool.name
+        if name == "subagent__spawn":
+            return depth < max_depth
+        if name.startswith("subagent__"):
+            return name in _PEER_TOOLS
+        if name.startswith("timer__"):
+            return name == "timer__list"
+        if name == "qq__send_message":
+            return False
+        if name.startswith("qq__"):
+            return tool.concurrency_safe or name == "qq__save_media_to_workspace"
+        return True
+
+    return allowed
+
 
 class SubagentManager:
-    """有界内存多子代理与 DAG 工作流编排调度器。"""
+    """支持受控嵌套与同会话协作的有界内存子代理调度器。"""
 
     def __init__(
         self,
@@ -78,546 +104,214 @@ class SubagentManager:
         *,
         session_factory: Callable[..., ModelSession] = ModelSession,
         get_napcat: Callable[[str], NapCatConnection] | None = None,
-        on_wake: WakeCallback | None = None,
-        on_record: RecordCallback | None = None,
-        on_media: MediaCallback | None = None,
-        get_parent_session_id: SessionIdLookup | None = None,
+        on_wake: m.WakeCallback | None = None,
+        on_record: m.RecordCallback | None = None,
+        on_media: m.MediaCallback | None = None,
+        get_parent_session_id: m.SessionIdLookup | None = None,
         provider_coordinator: ProviderCoordinator | None = None,
-        workspace_inspector: WorkspaceInspector | None = None,
-        stall_notice_seconds: float | None = None,
-        watchdog_poll_seconds: float = 1.0,
+        workspace_inspector: m.WorkspaceInspector | None = None,
         max_active_per_scope: int | None = None,
         max_active_total: int | None = None,
-        max_retained: int = MAX_RETAINED_SUBAGENTS,
-        max_retained_workflows: int = MAX_RETAINED_WORKFLOWS,
-        max_retained_bytes: int = MAX_RETAINED_BYTES,
+        max_depth: int | None = None,
+        max_retained: int = m.MAX_RETAINED_SUBAGENTS,
     ) -> None:
-        self.get_store = get_store
-        self.registry = registry
-        self.session_factory = session_factory
-        self.get_napcat = get_napcat
-        self.on_wake = on_wake
-        self.on_record = on_record
-        self.on_media = on_media
-        self.get_parent_session_id = get_parent_session_id
+        self.get_store, self.registry, self.session_factory = get_store, registry, session_factory
+        self.get_napcat, self.on_wake, self.on_record = get_napcat, on_wake, on_record
+        self.on_media, self.get_parent_session_id = on_media, get_parent_session_id
         self.provider_coordinator = provider_coordinator or ProviderCoordinator()
         self.workspace_inspector = workspace_inspector
-        self._stall_notice_override = stall_notice_seconds
-        self.watchdog_poll_seconds = watchdog_poll_seconds
-        self._max_active_per_scope_override = max_active_per_scope
-        self._max_active_total_override = max_active_total
-        self.max_retained = max_retained
-        self.max_retained_workflows = max_retained_workflows
-        self.max_retained_bytes = max_retained_bytes
+        self._max_active_per_scope = max_active_per_scope
+        self._max_active_total = max_active_total
+        self._max_depth = max_depth
+        self.max_retained = max(0, max_retained)
         self.records: OrderedDict[str, SubagentRecord] = OrderedDict()
-        self.workflows: OrderedDict[str, WorkflowRecord] = OrderedDict()
-        self.scope_blackboards: dict[str, SharedBlackboard] = {}
-        self._bg_tasks: set[asyncio.Task[None]] = set()
         self.closed = False
 
-    def _spawn_bg(self, coro: Awaitable[None]) -> asyncio.Task[None]:
-        async def _runner() -> None:
-            await coro
+    def _scope_limit(self, scope: ConversationScope) -> int:
+        v = self._max_active_per_scope
+        return max(1, v if v is not None else self.get_store().settings.conversation(scope).subagent.max_active)
 
-        task = asyncio.create_task(_runner())
-        self._bg_tasks.add(task)
-        task.add_done_callback(self._bg_tasks.discard)
-        return task
+    def _total_limit(self) -> int:
+        v = self._max_active_total
+        return max(1, v if v is not None else self.get_store().settings.runtime.max_active_subagents)
 
-    def _live_execution_for(self, record: SubagentRecord) -> JsonObject | None:
+    def _max_depth_for(self, scope: ConversationScope) -> int:
+        if self._max_depth is not None:
+            return max(0, self._max_depth)
+        raw = getattr(self.get_store().settings.conversation(scope).subagent, "max_depth", m.DEFAULT_MAX_DEPTH)
+        return max(0, raw) if isinstance(raw, int) else m.DEFAULT_MAX_DEPTH
+
+    def _emit(self, record: SubagentRecord, message: str, status: str) -> None:
+        if self.on_record is not None:
+            self.on_record(record.scope.key, "subagent", message, status=status, subagent_id=record.id)
+
+    def _live_exec(self, record: SubagentRecord) -> JsonObject | None:
         if not record.executing or self.workspace_inspector is None:
             return None
         active = self.workspace_inspector.inspect_active(record.id)
-        if not active:
-            return None
-        cleaned = scrub(active[0])
+        cleaned = scrub(active[0]) if active else None
         return cleaned if isinstance(cleaned, dict) else None
 
-    def _finalize_unstarted(
-        self,
-        record: SubagentRecord,
-        state: SubagentState,
-        error: str = "",
-        *,
-        now: float | None = None,
-    ) -> None:
-        """统一收尾尚未进入 _run 主循环的子代理记录，确保队列清空且已打开的会话轮次正确闭合。"""
-        ts = time.time() if now is None else now
-        record.state = state
-        record.error = error
-        record.finished_at = ts
-        record.updated_at = ts
-        record.current_tool = ""
-        record.current_tool_started_at = None
-        record.wrapping_up = False
-        record.task_handle = None
-        record.watchdog_handle = None
+    def _bind_session(self, session: ModelSession, store: ConfigStore) -> None:
+        session.default_request_kind = "subagent"
+        session.coordinator = self.provider_coordinator
+        session.media_limit = store.settings.napcat.media_max_bytes
+
+    def _finalize_unstarted(self, record: SubagentRecord, state: SubagentState, error: str = "") -> None:
+        record.state, record.error = state, error
+        record.finished_at = record.updated_at = time.time()
+        record.current_tool, record.current_tool_started_at, record.task_handle = "", None, None
         record.inbox.clear()
         if record.model is not None:
-            turn_outcome = "cancelled" if state in ("cancelled", "skipped") else state
-            record.model.end_turn(turn_outcome)
-            record.retained_bytes = record.measure()
+            record.model.end_turn(state)
 
-    def _scope_exec_limit(self, scope: ConversationScope) -> int:
-        if self._max_active_per_scope_override is not None:
-            return max(1, self._max_active_per_scope_override)
-        return max(1, self.get_store().settings.conversation(scope).subagent.max_active)
-
-    def _total_exec_limit(self) -> int:
-        if self._max_active_total_override is not None:
-            return max(1, self._max_active_total_override)
-        return max(1, self.get_store().settings.runtime.max_active_subagents)
-
-    def _stall_notice_for(self, scope: ConversationScope) -> float:
-        if self._stall_notice_override is not None:
-            return self._stall_notice_override
-        return self.get_store().settings.conversation(scope).subagent.stall_notice_seconds
-
-    def _board_for_record(self, record: SubagentRecord) -> SharedBlackboard:
-        if record.workflow_id and (wf := self.workflows.get(record.workflow_id)) is not None:
-            return wf.blackboard
-        return self.scope_blackboards.setdefault(record.scope.key, SharedBlackboard())
-
-    def _emit_record(self, scope_key: str, message: str, **extra: str) -> None:
-        if self.on_record is not None:
-            self.on_record(scope_key, "subagent", message, **extra)
-
-    def _executing_counts(self, scope_key: str) -> tuple[int, int]:
-        total = 0
-        scoped = 0
-        for rec in self.records.values():
-            if rec.executing:
-                total += 1
-                if rec.scope.key == scope_key:
-                    scoped += 1
-        return scoped, total
-
-    def _live_counts(self, scope_key: str) -> tuple[int, int]:
-        total = 0
-        scoped = 0
-        for rec in self.records.values():
-            if rec.active:
-                total += 1
-                if rec.scope.key == scope_key:
-                    scoped += 1
-        return scoped, total
-
-    def _workflow_executing_count(self, workflow_id: str) -> int:
-        return sum(
-            1
-            for rec in self.records.values()
-            if rec.workflow_id == workflow_id and rec.executing
-        )
-
-    def _check_queue_capacity(self, scope: ConversationScope, adding: int = 1) -> None:
+    def _check_capacity(self, scope: ConversationScope) -> None:
         if self.closed:
             raise SubagentBusyError("服务正在关闭，无法启动子代理")
-        scoped_live, total_live = self._live_counts(scope.key)
-        scope_limit = max(16, self._scope_exec_limit(scope) * 4)
-        total_limit = max(48, self._total_exec_limit() * 4)
-        if scoped_live + adding > scope_limit:
-            raise SubagentBusyError(
-                f"当前会话活跃与排队子代理总数将超过上限（{scope_limit} 个），"
-                "请等待现有任务完成或先取消无关任务"
-            )
-        if total_live + adding > total_limit:
-            raise SubagentBusyError(
-                f"全局活跃与排队子代理总数将超过上限（{total_limit} 个），请稍后再试"
-            )
+        scope_limit, total_limit = max(16, self._scope_limit(scope) * 4), max(48, self._total_limit() * 4)
+        if sum(1 for r in self.records.values() if r.active and r.scope == scope) >= scope_limit:
+            raise SubagentBusyError(f"当前会话活跃与排队子代理已达上限（{scope_limit} 个）")
+        if sum(1 for r in self.records.values() if r.active) >= total_limit:
+            raise SubagentBusyError(f"全局活跃与排队子代理已达上限（{total_limit} 个）")
+
+    def _pick_endpoint(self, endpoints: list[ModelEndpoint], current: ModelEndpoint | None = None) -> ModelEndpoint:
+        if (
+            current is not None
+            and not self.provider_coordinator.is_available(endpoints[0])
+            and self.provider_coordinator.is_available(current)
+            and (matched := next((e for e in endpoints if e.route_key() == current.route_key()), None))
+        ):
+            return matched
+        return next((e for e in endpoints if self.provider_coordinator.is_available(e)), endpoints[0])
 
     def _inject_background(
-        self,
-        session: ModelSession,
-        scope: ConversationScope,
-        tool_filter: Callable[[ToolDefinition], bool],
+        self, session: ModelSession, scope: ConversationScope, tool_filter: Callable[[ToolDefinition], bool]
     ) -> None:
         store = self.get_store()
         skill_tool = self.registry.tools.get(SKILL_TOOL_NAME)
-        if skill_tool is not None and self.registry.permitted(scope, skill_tool)[0]:
-            skills = [(item.name, item.description) for item in discover_skills(store)]
-            if skills:
+        if skill_tool and self.registry.permitted(scope, skill_tool)[0]:
+            if skills := [(s.name, s.description) for s in discover_skills(store)]:
                 session.add_background(
-                    json.dumps(
-                        {
-                            "可用技能目录": [
-                                {"名称": name, "说明": desc} for name, desc in skills
-                            ],
-                            "说明": "处理对应任务前先调用 skill__load 读取规范。",
-                        },
-                        ensure_ascii=False,
-                    ),
+                    json.dumps({"可用技能目录": [{"名称": n, "说明": d} for n, d in skills]}, ensure_ascii=False),
                     "background",
                 )
-        deferred_mcp = self.registry.deferred_mcp_summary(scope, tool_filter=tool_filter)
-        if deferred_mcp:
+        if deferred := self.registry.deferred_mcp_summary(scope, tool_filter=tool_filter):
             session.add_background(
-                json.dumps(
-                    {
-                        "按需MCP工具目录": [
-                            {"服务": server, "工具数": count} for server, count in deferred_mcp
-                        ],
-                        "说明": "调用 qq__search_tools（传关键词或 category='mcp.<服务名>'）查看定义，再用 qq__call_tool 调用。",
-                    },
-                    ensure_ascii=False,
-                ),
+                json.dumps({"按需MCP工具目录": [{"服务": s, "工具数": c} for s, c in deferred]}, ensure_ascii=False),
                 "background",
             )
 
-    def _launch_record(self, record: SubagentRecord) -> bool:
-        """为已就绪的排队子代理初始化/复用独立会话并拉起执行协程；失败则直接收敛为 failed。"""
+    def _launch(self, record: SubagentRecord) -> bool:
         if self.closed or record.cancel_requested:
             return False
-        if record.model is not None:
-            record.model.default_request_kind = "subagent"
-            record.model.coordinator = self.provider_coordinator
-            now = time.time()
-            record.state = "running"
-            record.started_at = now
-            record.updated_at = now
-            record.last_activity_at = now
-            record.last_stall_notice_at = now
-            record.finished_at = None
-            record.skip_terminal_progression = False
-            record.wrapping_up = False
-            record.time_warned = False
-            record.retained_bytes = record.measure()
-            self.records.move_to_end(record.id)
-            record.task_handle = asyncio.create_task(
-                run_subagent(self, record, record.run_generation)
-            )
-            return True
         store = self.get_store()
-        endpoints = store.settings.subagent_endpoints(
-            record.scope, reasoning_effort=record.reasoning_effort
-        )
-        if not endpoints:
-            record.state = "failed"
-            record.error = "当前会话未配置有效模型"
-            record.finished_at = time.time()
-            record.updated_at = record.finished_at
-            self._emit_record(
-                record.scope.key,
-                f"子代理「{record.title}」（{record.id}）启动失败：{record.error}",
-                status="error",
-                subagent_id=record.id,
-                profile=record.profile,
-                **({"workflow_id": record.workflow_id} if record.workflow_id else {}),
+        if record.model is None:
+            endpoints = store.settings.subagent_endpoints(record.scope, reasoning_effort=record.reasoning_effort)
+            if not endpoints:
+                self._finalize_unstarted(record, "failed", "当前会话未配置有效模型")
+                self._emit(record, f"子代理「{record.title}」（{record.id}）启动失败：{record.error}", "error")
+                return False
+            prompt: JsonObject = {
+                "来源会话": record.scope.model_dump(mode="json"),
+                "任务标题": record.title,
+                "委派任务": record.task,
+            }
+            if record.parent_subagent_id:
+                prompt["父子代理"] = record.parent_subagent_id
+            if record.context_hint:
+                prompt["补充背景"] = record.context_hint
+            session = self.session_factory(
+                self._pick_endpoint(endpoints), SUBAGENT_SYSTEM_PREFIX, json.dumps(prompt, ensure_ascii=False)
             )
-            return False
-        endpoint = next(
-            (ep for ep in endpoints if self.provider_coordinator.is_available(ep)),
-            endpoints[0],
-        )
+            session.spill_store = record.spill_store
+            tf = subagent_tool_filter(depth=record.depth, max_depth=self._max_depth_for(record.scope))
+            self._inject_background(session, record.scope, tf)
+            record.model = session
+            self._emit(record, f"启动后台子代理「{record.title}」（{record.id}）", "running")
 
-        tool_filter = _build_profile_filter(record.profile, record.tool_categories)
-        prompt_payload: JsonObject = {
-            "来源会话": record.scope.model_dump(mode="json"),
-            "任务标题": record.title,
-            "角色": f"{record.profile}（{PROFILE_LABELS.get(record.profile, record.profile)}）",
-            "委派任务": record.task,
-        }
-        if record.workflow_id:
-            prompt_payload["所属工作流"] = record.workflow_id
-        if record.node_key:
-            prompt_payload["节点标识"] = record.node_key
-        if record.context_hint:
-            prompt_payload["补充背景"] = record.context_hint
-        if record.depends_on_ids:
-            upstream = build_upstream_handoff(record, self.records)
-            if upstream:
-                prompt_payload["上游依赖成果"] = upstream
-        board = self._board_for_record(record)
-        if board.entries or board.artifacts:
-            prompt_payload["共享黑板索引"] = board.read()
-
-        session = self.session_factory(
-            endpoint,
-            _compose_subagent_system(record.profile),
-            json.dumps(prompt_payload, ensure_ascii=False),
-        )
-        session.default_request_kind = "subagent"
-        session.coordinator = self.provider_coordinator
-        session.spill_store = record.spill_store
-        session.media_limit = store.settings.napcat.media_max_bytes
-        self._inject_background(session, record.scope, tool_filter)
-
-        now = time.time()
-        record.model = session
-        record.state = "running"
-        record.started_at = now
-        record.updated_at = now
-        record.last_activity_at = now
-        record.last_stall_notice_at = now
-        record.finished_at = None
-        record.skip_terminal_progression = False
-        record.wrapping_up = False
-        record.time_warned = False
-        record.retained_bytes = record.measure()
+        self._bind_session(record.model, store)
+        record.state, record.finished_at = "running", None
+        record.started_at = record.touch()
         self.records.move_to_end(record.id)
-        self._emit_record(
-            record.scope.key,
-            f"启动后台子代理「{record.title}」（{record.id}）",
-            status="running",
-            subagent_id=record.id,
-            profile=record.profile,
-            **({"workflow_id": record.workflow_id} if record.workflow_id else {}),
-        )
-        record.task_handle = asyncio.create_task(run_subagent(self, record, record.run_generation))
+        record.task_handle = asyncio.create_task(self._run(record, record.run_generation))
         return True
 
     def schedule(self) -> list[SubagentRecord]:
-        """公开调度入口：配置提高并发上限后可立即拉起排队中的子代理。"""
-        return self._schedule()
-
-    def _schedule(self) -> list[SubagentRecord]:
-        """跨会话公平并发调度：按会话当前在跑数最少优先（同额保持 FIFO）拉起就绪子代理。"""
+        """按 FIFO 顺序在会话与全局并发上限内拉起排队子代理。"""
         if self.closed:
             return []
+        total_limit = self._total_limit()
+        scope_run: dict[str, int] = {}
+        total_run = 0
+        for r in self.records.values():
+            if r.executing:
+                total_run += 1
+                scope_run[r.scope.key] = scope_run.get(r.scope.key, 0) + 1
         launched: list[SubagentRecord] = []
-        failed_during_launch: list[SubagentRecord] = []
-        total_limit = self._total_exec_limit()
-
-        scope_running: dict[str, int] = {}
-        wf_running: dict[str, int] = {}
-        total_running = 0
-        for rec in self.records.values():
-            if rec.executing:
-                total_running += 1
-                scope_running[rec.scope.key] = scope_running.get(rec.scope.key, 0) + 1
-                if rec.workflow_id:
-                    wf_running[rec.workflow_id] = wf_running.get(rec.workflow_id, 0) + 1
-
-        candidates: list[tuple[int, SubagentRecord]] = [
-            (fifo_idx, rec)
-            for fifo_idx, rec in enumerate(list(self.records.values()))
-            if rec.state == "queued" and not rec.cancel_requested
-        ]
-
-        eligible_pool: list[tuple[int, SubagentRecord]] = []
-        for fifo_idx, rec in candidates:
-            if reason := self._policy_alive(rec):
+        for r in list(self.records.values()):
+            if r.state != "queued" or r.cancel_requested:
+                continue
+            if reason := self._policy_alive(r):
                 err = "" if reason == "cancelled" else reason
-                self._finalize_unstarted(rec, "cancelled", err)
-                self._emit_record(
-                    rec.scope.key,
-                    f"子代理「{rec.title}」已停止（{err or '已取消'}）",
-                    status="cancelled",
-                    subagent_id=rec.id,
-                    **({"workflow_id": rec.workflow_id} if rec.workflow_id else {}),
-                )
-                failed_during_launch.append(rec)
-            else:
-                eligible_pool.append((fifo_idx, rec))
-
-        while total_running < total_limit and eligible_pool:
-            best_pos: int | None = None
-            best_key: tuple[int, int] | None = None
-            for pos, (fifo_idx, rec) in enumerate(eligible_pool):
-                s_run = scope_running.get(rec.scope.key, 0)
-                if s_run >= self._scope_exec_limit(rec.scope):
-                    continue
-                if rec.workflow_id and (wf := self.workflows.get(rec.workflow_id)) is not None:
-                    if wf_running.get(wf.id, 0) >= wf.max_parallel:
-                        continue
-                rank = (s_run, fifo_idx)
-                if best_key is None or rank < best_key:
-                    best_key = rank
-                    best_pos = pos
-            if best_pos is None:
+                self._finalize_unstarted(r, "cancelled", err)
+                self._emit(r, f"子代理「{r.title}」已停止（{err or '已取消'}）", "cancelled")
+                continue
+            if total_run >= total_limit:
                 break
-            _, chosen = eligible_pool.pop(best_pos)
-            if self._launch_record(chosen):
-                total_running += 1
-                scope_running[chosen.scope.key] = scope_running.get(chosen.scope.key, 0) + 1
-                if chosen.workflow_id:
-                    wf_running[chosen.workflow_id] = wf_running.get(chosen.workflow_id, 0) + 1
-                launched.append(chosen)
-            elif not chosen.active:
-                failed_during_launch.append(chosen)
-
-        for failed_rec in failed_during_launch:
-            self._spawn_bg(self._on_node_terminal(failed_rec))
+            cur = scope_run.get(r.scope.key, 0)
+            if cur < self._scope_limit(r.scope) and self._launch(r):
+                total_run += 1
+                scope_run[r.scope.key] = cur + 1
+                launched.append(r)
         return launched
 
     def spawn(self, context: ToolContext, request: SpawnSubagentInput) -> SubagentRecord:
         scope = context.scope
-        self._check_queue_capacity(scope, adding=1)
+        self._check_capacity(scope)
         store = self.get_store()
-        endpoint = store.settings.subagent_endpoint(
-            scope, reasoning_effort=request.reasoning_effort
-        )
-        if endpoint is None:
+        if store.settings.subagent_endpoint(scope, reasoning_effort=request.reasoning_effort) is None:
             raise ValueError("当前会话未配置有效模型")
-
-        dep_ids: list[str] = []
-        for raw_dep in request.depends_on:
-            dep_id = raw_dep.strip()
-            if not dep_id:
-                continue
-            dep_rec = self.records.get(dep_id)
-            if dep_rec is None or dep_rec.scope != scope:
-                raise ValueError(f"前置依赖子代理不存在或不属于当前会话：{dep_id}")
-            if dep_id not in dep_ids:
-                dep_ids.append(dep_id)
-
-        sub_cfg = store.settings.conversation(scope).subagent
-        max_steps = request.max_steps if request.max_steps is not None else sub_cfg.default_max_steps
-        timeout_seconds = (
-            request.timeout_seconds
-            if request.timeout_seconds is not None
-            else sub_cfg.default_timeout_seconds
-        )
-        sub_id = "sub_" + uuid.uuid4().hex[:10]
-        title = _derive_title(request.title, request.task)
-        parent_session_id = (
-            self.get_parent_session_id(scope.key) if self.get_parent_session_id is not None else ""
-        )
-
-        initial_state: SubagentState = "queued"
-        skip_error = ""
-        if dep_ids:
-            dep_records = [self.records[d] for d in dep_ids]
-            if any(d.state in ("failed", "timeout", "cancelled", "skipped") for d in dep_records):
-                bad = next(
-                    d for d in dep_records if d.state in ("failed", "timeout", "cancelled", "skipped")
-                )
-                raise ValueError(f"前置依赖 {bad.id} 已处于异常状态（{bad.state}），无法继续依赖")
-            if any(d.active for d in dep_records):
-                initial_state = "waiting"
-
+        parent_id, depth = "", 0
+        parent_sid = self.get_parent_session_id(scope.key) if self.get_parent_session_id else ""
+        if context.is_subagent and context.subagent_id:
+            parent = self.records.get(context.subagent_id)
+            parent_id = parent.id if parent else context.subagent_id
+            depth = (parent.depth + 1) if parent else 1
+            if parent and parent.parent_session_id:
+                parent_sid = parent.parent_session_id
+            max_depth = self._max_depth_for(scope)
+            if depth > max_depth:
+                raise ValueError(f"子代理嵌套深度已达上限（max_depth={max_depth}），无法继续派生")
+        cfg = store.settings.conversation(scope).subagent
         now = time.time()
+        sub_id = "sub_" + uuid.uuid4().hex[:10]
         record = SubagentRecord(
-            id=sub_id,
-            scope=scope,
-            parent_session_id=parent_session_id,
-            title=title,
-            task=request.task,
-            context_hint=request.context_hint.strip(),
-            model=None,
-            state=initial_state,
-            created_at=now,
-            started_at=now,
-            updated_at=now,
-            last_activity_at=now,
-            last_stall_notice_at=now,
-            max_steps=max_steps,
-            timeout_seconds=timeout_seconds,
-            check_in_seconds=request.check_in_seconds,
-            profile=request.profile,
-            tool_categories=tuple(request.tool_categories),
+            id=sub_id, scope=scope, parent_session_id=parent_sid,
+            parent_subagent_id=parent_id, depth=depth,
+            title=m._derive_title(request.title, request.task),
+            task=request.task, context_hint=request.context_hint.strip(),
+            model=None, state="queued",
+            created_at=now, started_at=now, updated_at=now, last_activity_at=now,
+            max_steps=request.max_steps if request.max_steps is not None else cfg.default_max_steps,
+            timeout_seconds=request.timeout_seconds if request.timeout_seconds is not None else cfg.default_timeout_seconds,
             reasoning_effort=request.reasoning_effort,
-            depends_on_ids=tuple(dep_ids),
-            wake_policy=request.wake_policy,
-            read_workspace=context.read_workspace,
-            write_workspace=context.write_workspace,
+            read_workspace=context.read_workspace, write_workspace=context.write_workspace,
             fallback_napcat=context.napcat,
-            fallback_generated_media=context.generated_media,
-            error=skip_error,
+            fallback_generated_media=(
+                parent.fallback_generated_media
+                if (
+                    context.is_subagent
+                    and context.subagent_id
+                    and (parent := self.records.get(context.subagent_id)) is not None
+                    and parent.fallback_generated_media is not None
+                )
+                else context.generated_media
+            ),
         )
         self.records[sub_id] = record
         self.records.move_to_end(sub_id)
-        if initial_state == "queued":
-            self._schedule()
-        else:
-            self._emit_record(
-                scope.key,
-                f"登记等待前置依赖的子代理「{title}」（{sub_id}）",
-                status="running",
-                subagent_id=sub_id,
-                profile=record.profile,
-            )
+        self.schedule()
         return record
-
-    def orchestrate(
-        self, context: ToolContext, request: OrchestrateWorkflowInput
-    ) -> WorkflowRecord:
-        """创建并调度多子代理 DAG 工作流：校验无环性、建立共享黑板并拉起所有无前置依赖的节点。"""
-        scope = context.scope
-        ordered_nodes = _topological_order(request.nodes)
-        self._check_queue_capacity(scope, adding=len(ordered_nodes))
-        store = self.get_store()
-        if store.settings.subagent_endpoint(scope) is None:
-            raise ValueError("当前会话未配置有效模型")
-
-        sub_cfg = store.settings.conversation(scope).subagent
-        wf_id = "wf_" + uuid.uuid4().hex[:10]
-        parent_session_id = (
-            self.get_parent_session_id(scope.key) if self.get_parent_session_id is not None else ""
-        )
-        now = time.time()
-        key_to_id: dict[str, str] = {
-            node.key: "sub_" + uuid.uuid4().hex[:10] for node in ordered_nodes
-        }
-        workflow = WorkflowRecord(
-            id=wf_id,
-            scope=scope,
-            parent_session_id=parent_session_id,
-            title=request.title.strip(),
-            description=request.description.strip(),
-            failure_policy=request.failure_policy,
-            wake_policy=request.wake_policy,
-            max_parallel=request.max_parallel,
-            state="running",
-            created_at=now,
-            updated_at=now,
-            node_keys=[node.key for node in ordered_nodes],
-            key_to_id=key_to_id,
-        )
-        self.workflows[wf_id] = workflow
-        self.workflows.move_to_end(wf_id)
-
-        for node in ordered_nodes:
-            sub_id = key_to_id[node.key]
-            dep_keys = tuple(dict.fromkeys(node.depends_on))
-            dep_ids = tuple(key_to_id[k] for k in dep_keys)
-            hint_parts = [part for part in (workflow.description, node.context_hint.strip()) if part]
-            record = SubagentRecord(
-                id=sub_id,
-                scope=scope,
-                parent_session_id=parent_session_id,
-                title=_derive_title(node.title, node.task),
-                task=node.task,
-                context_hint="\n\n".join(hint_parts),
-                model=None,
-                state="waiting" if dep_ids else "queued",
-                created_at=now,
-                started_at=now,
-                updated_at=now,
-                last_activity_at=now,
-                last_stall_notice_at=now,
-                max_steps=(
-                    node.max_steps if node.max_steps is not None else sub_cfg.default_max_steps
-                ),
-                timeout_seconds=(
-                    node.timeout_seconds
-                    if node.timeout_seconds is not None
-                    else sub_cfg.default_timeout_seconds
-                ),
-                check_in_seconds=None,
-                profile=node.profile,
-                tool_categories=tuple(node.tool_categories),
-                reasoning_effort=node.reasoning_effort,
-                workflow_id=wf_id,
-                node_key=node.key,
-                depends_on_ids=dep_ids,
-                depends_on_keys=dep_keys,
-                wake_policy="silent",
-                read_workspace=context.read_workspace,
-                write_workspace=context.write_workspace,
-                fallback_napcat=context.napcat,
-                fallback_generated_media=context.generated_media,
-            )
-            self.records[sub_id] = record
-            self.records.move_to_end(sub_id)
-
-        self._emit_record(
-            scope.key,
-            f"启动多子代理工作流「{workflow.title}」（{wf_id}，共 {len(ordered_nodes)} 个节点）",
-            status="running",
-            workflow_id=wf_id,
-        )
-        self._schedule()
-        return workflow
 
     async def send_message(
         self,
@@ -625,6 +319,7 @@ class SubagentManager:
         message: str,
         *,
         source: SteerSource,
+        sender_id: str = "",
         scope: ConversationScope | None = None,
         extra_steps: int | None = None,
         timeout_seconds: float | None = None,
@@ -633,213 +328,69 @@ class SubagentManager:
         text = message.strip()
         if not text:
             raise ValueError("指示内容不能为空")
-        now = time.time()
+        if source == "subagent" and sender_id and sender_id == record.id:
+            raise ValueError("不能向自己发送消息")
+        label = m._source_label(source, sender_id)
         if record.active:
-            # 仅入队纠偏指令，不刷新 last_activity_at，避免掩盖子代理实际卡顿并重置停滞看门狗。
-            record.inbox.append((source, text))
-            record.updated_at = now
+            record.inbox.append((source, sender_id, text))
+            record.updated_at = time.time()
             self.records.move_to_end(record.id)
-            self._emit_record(
-                record.scope.key,
-                f"向子代理「{record.title}」注入纠偏指令（{_source_label(source)}）",
-                status="running",
-                subagent_id=record.id,
-                **({"workflow_id": record.workflow_id} if record.workflow_id else {}),
-            )
+            self._emit(record, f"向子代理「{record.title}」发送消息（{label}）", "running")
             return {
-                "subagent_id": record.id,
-                "title": record.title,
-                "mode": "steered",
-                "state": record.state,
-                "queued_messages": len(record.inbox),
-                "notice": (
-                    "指令已入队，当前工具调用结束后立即注入。"
-                    if record.executing
-                    else "指令已入队，子代理启动后读取执行。"
-                ),
+                "subagent_id": record.id, "title": record.title,
+                "mode": "steered", "state": record.state, "queued_messages": len(record.inbox),
             }
-
-        if self.get_parent_session_id is not None and record.parent_session_id:
-            current_parent = self.get_parent_session_id(record.scope.key)
-            if current_parent != record.parent_session_id:
+        if record.model is None:
+            raise SubagentBusyError("该子代理上下文已释放，无法续跑")
+        if self.get_parent_session_id and record.parent_session_id:
+            if self.get_parent_session_id(record.scope.key) != record.parent_session_id:
                 raise SubagentBusyError("所属主会话已重置，不能续跑旧会话的子代理")
-        self._check_queue_capacity(record.scope, adding=1)
+        self._check_capacity(record.scope)
         store = self.get_store()
-        if not store.settings.conversation(record.scope).enabled:
+        conv = store.settings.conversation(record.scope)
+        if not conv.enabled:
             raise ValueError("所属会话当前未启用，无法续跑子代理")
-        endpoints = store.settings.subagent_endpoints(
-            record.scope, reasoning_effort=record.reasoning_effort
-        )
+        endpoints = store.settings.subagent_endpoints(record.scope, reasoning_effort=record.reasoning_effort)
         if not endpoints:
             raise ValueError("所属会话未配置有效模型，无法续跑子代理")
-        # 若子代理当前已位于健康备选路由且主模型仍在冷却，优先沿用当前路由，避免 B->A->B 双重重置。
-        current_ep = record.model.settings if record.model is not None else None
-        if (
-            current_ep is not None
-            and not self.provider_coordinator.is_available(endpoints[0])
-            and self.provider_coordinator.is_available(current_ep)
-            and any(ep.route_key() == current_ep.route_key() for ep in endpoints)
-        ):
-            endpoint = next(ep for ep in endpoints if ep.route_key() == current_ep.route_key())
-        else:
-            endpoint = next(
-                (ep for ep in endpoints if self.provider_coordinator.is_available(ep)),
-                endpoints[0],
+        await record.model.configure(self._pick_endpoint(endpoints, record.model.settings), SUBAGENT_SYSTEM_PREFIX)
+        self._bind_session(record.model, store)
+        record.model.begin_turn(
+            json.dumps(
+                {"来源会话": record.scope.model_dump(mode="json"), "来源": label, "子代理续跑指令": text},
+                ensure_ascii=False,
             )
-
-        if record.model is None:
-            if record.state != "skipped":
-                raise SubagentBusyError("该子代理上下文已释放，无法续跑")
-            record.context_hint = (
-                f"{record.context_hint}\n\n[{_source_label(source)}补充指示]\n{text}".strip()
-            )
-            record.report = ""
-            record.error = ""
-            record.retry_count = 0
-            record.consecutive_retries = 0
-            record.last_request_error = ""
-            record.inbox.clear()
-            record.cancel_requested = False
-            record.stop_reason = ""
-            record.suppress_wake = False
-            record.skip_terminal_progression = False
-            record.wrapping_up = False
-            record.time_warned = False
-            record.finished_at = None
-            record.state = "queued"
-            record.updated_at = now
-            record.last_activity_at = now
-            record.last_stall_notice_at = now
-            record.stall_notices_sent = 0
-            record.run_generation += 1
-            if extra_steps is not None:
-                record.max_steps = extra_steps
-            if timeout_seconds is not None:
-                record.timeout_seconds = timeout_seconds
-            self.records.move_to_end(record.id)
-            revived = revive_dependents_after_resume(record, self.records, self.workflows)
-            self._emit_record(
-                record.scope.key,
-                f"重新激活跳过的子代理「{record.title}」（{_source_label(source)}）",
-                status="running",
-                subagent_id=record.id,
-                **({"workflow_id": record.workflow_id} if record.workflow_id else {}),
-            )
-            self._schedule()
-            return {
-                "subagent_id": record.id,
-                "title": record.title,
-                "mode": "resumed",
-                "state": record.state,
-                "max_steps": record.max_steps,
-                "timeout_seconds": record.timeout_seconds,
-                "revived_dependents": revived,
-                "notice": (
-                    f"已重新激活此前跳过的节点并自动恢复 {revived} 个下游等待节点。"
-                    if revived > 0
-                    else "已重新激活此前跳过的节点并纳入调度队列。"
-                ),
-            }
-
-        await record.model.configure(endpoint, _compose_subagent_system(record.profile))
-        record.model.default_request_kind = "subagent"
-        record.model.coordinator = self.provider_coordinator
-        record.model.media_limit = store.settings.napcat.media_max_bytes
-        resume_payload: JsonObject = {
-            "来源会话": record.scope.model_dump(mode="json"),
-            "来源": _source_label(source),
-            "子代理续跑指令": text,
-        }
-        record.model.begin_turn(json.dumps(resume_payload, ensure_ascii=False))
-        record.steps = 0
-        record.max_steps = extra_steps if extra_steps is not None else DEFAULT_RESUME_STEPS
+        )
+        record.steps = record.retry_count = record.consecutive_retries = 0
+        record.max_steps = extra_steps if extra_steps is not None else conv.subagent.default_max_steps
         if timeout_seconds is not None:
             record.timeout_seconds = timeout_seconds
-        record.cancel_requested = False
-        record.stop_reason = ""
-        record.suppress_wake = False
-        record.skip_terminal_progression = False
-        record.wrapping_up = False
-        record.time_warned = False
-        record.report = ""
-        record.error = ""
-        record.retry_count = 0
-        record.consecutive_retries = 0
-        record.last_request_error = ""
-        record.state = "queued"
-        record.updated_at = now
-        record.finished_at = None
-        record.last_activity_at = now
-        record.last_stall_notice_at = now
-        record.stall_notices_sent = 0
+        record.cancel_requested = record.suppress_wake = False
+        record.report = record.error = record.last_request_error = ""
+        record.state, record.finished_at = "queued", None
+        record.touch()
         record.run_generation += 1
-        record.retained_bytes = record.measure()
         self.records.move_to_end(record.id)
-        revived = revive_dependents_after_resume(record, self.records, self.workflows)
-        self._emit_record(
-            record.scope.key,
-            f"续跑子代理「{record.title}」（{_source_label(source)}）",
-            status="running",
-            subagent_id=record.id,
-            **({"workflow_id": record.workflow_id} if record.workflow_id else {}),
-        )
-        self._schedule()
-        state_notice = (
-            "已在原上下文中继续运行"
-            if record.state == "running"
-            else "并发已满，已排队等待恢复运行"
-        )
+        self._emit(record, f"续跑子代理「{record.title}」（{label}）", "running")
+        self.schedule()
         return {
-            "subagent_id": record.id,
-            "title": record.title,
-            "mode": "resumed",
-            "state": record.state,
-            "max_steps": record.max_steps,
-            "timeout_seconds": record.timeout_seconds,
-            "revived_dependents": revived,
-            "notice": (
-                f"{state_notice}，已恢复 {revived} 个下游节点，完成后自动唤醒。"
-                if revived > 0
-                else f"{state_notice}，完成后自动唤醒。"
-            ),
+            "subagent_id": record.id, "title": record.title, "mode": "resumed",
+            "state": record.state, "max_steps": record.max_steps, "timeout_seconds": record.timeout_seconds,
         }
 
-    async def broadcast_workflow_steer(
-        self,
-        workflow_id: str,
-        message: str,
-        *,
-        source: SteerSource,
-        scope: ConversationScope | None = None,
-    ) -> JsonObject:
-        wf = self._get_workflow(workflow_id, scope=scope)
-        text = message.strip()
-        if not text:
-            raise ValueError("指示内容不能为空")
-        targets = [rec for rec in wf.node_records(self.records) if rec.active]
-        if not targets:
-            raise SubagentBusyError("该工作流当前没有活跃或等待中的节点可接收广播指令")
-        now = time.time()
-        steered_ids: list[str] = []
-        for rec in targets:
-            # 仅入队纠偏指令，不刷新 last_activity_at。
-            rec.inbox.append((source, text))
-            rec.updated_at = now
-            steered_ids.append(rec.id)
-        wf.updated_at = now
-        self._emit_record(
-            wf.scope.key,
-            f"向工作流「{wf.title}」的 {len(steered_ids)} 个活跃节点广播纠偏指令（{_source_label(source)}）",
-            status="running",
-            workflow_id=wf.id,
-        )
-        return {
-            "workflow_id": wf.id,
-            "title": wf.title,
-            "mode": "broadcast_steered",
-            "affected_subagents": [sid for sid in steered_ids],
-            "notice": f"已向 {len(steered_ids)} 个活跃/等待节点写入纠偏指令。",
-        }
+    def is_descendant(self, subagent_id: str, ancestor_id: str) -> bool:
+        if not ancestor_id or subagent_id == ancestor_id:
+            return False
+        seen: set[str] = set()
+        cur = self.records.get(subagent_id)
+        while cur is not None and (pid := cur.parent_subagent_id):
+            if pid == ancestor_id:
+                return True
+            if pid in seen:
+                return False
+            seen.add(pid)
+            cur = self.records.get(pid)
+        return False
 
     async def cancel(
         self,
@@ -847,103 +398,231 @@ class SubagentManager:
         *,
         scope: ConversationScope | None = None,
         reason: str = "",
-        source: Literal["main_agent", "operator", "system"] = "main_agent",
+        source: CancelSource = "main_agent",
         suppress_wake: bool = False,
-        trigger_progression: bool = True,
     ) -> bool:
         record = self.records.get(subagent_id)
-        if record is None or (scope is not None and record.scope != scope):
-            return False
-        if not record.active:
+        if record is None or (scope is not None and record.scope != scope) or not record.active:
             return False
         record.cancel_requested = True
-        record.stop_reason = "cancelled"
         if suppress_wake:
             record.suppress_wake = True
-        if not trigger_progression:
-            record.skip_terminal_progression = True
-        if reason.strip():
-            record.error = reason.strip()
-        elif source == "operator":
-            record.error = "管理员已在控制台手动停止"
-        elif source == "main_agent":
-            record.error = "主会话已停止该子代理"
-        task = record.task_handle
-        watchdog = record.watchdog_handle
-        if watchdog is not None:
-            watchdog.cancel()
-        if task is not None:
+        record.error = reason.strip() or _CANCEL_REASONS.get(source, record.error)
+        if (task := record.task_handle) is not None:
             task.cancel()
             with suppress(asyncio.CancelledError):
                 await task
         if record.active:
             self._finalize_unstarted(record, "cancelled", record.error)
-            self._emit_record(
-                record.scope.key,
-                f"子代理「{record.title}」已停止",
-                status="cancelled",
-                subagent_id=record.id,
-                **({"workflow_id": record.workflow_id} if record.workflow_id else {}),
-            )
-            if trigger_progression:
-                await self._on_node_terminal(record)
+            self._emit(record, f"子代理「{record.title}」已停止", "cancelled")
+            self.schedule()
             await self._trim()
         return True
 
-    async def cancel_workflow(
-        self,
-        workflow_id: str,
-        *,
-        scope: ConversationScope | None = None,
-        reason: str = "",
-        source: Literal["main_agent", "operator", "system"] = "main_agent",
-    ) -> JsonObject:
-        wf = self._get_workflow(workflow_id, scope=scope)
-        live = [rec for rec in wf.node_records(self.records) if rec.active]
-        if not wf.active and not live:
-            return {
-                "workflow_id": wf.id,
-                "cancelled": False,
-                "state": wf.state,
-                "cancelled_subagents": [],
-            }
-        wf.cancel_requested = True
-        cancelled_ids: list[str] = []
-        if live:
-            results = await asyncio.gather(
-                *(
-                    self.cancel(
-                        rec.id,
-                        scope=scope,
-                        reason=reason or "所属工作流已停止",
-                        source=source,
-                        suppress_wake=True,
-                        trigger_progression=False,
-                    )
-                    for rec in live
+    def _wire_events(self, record: SubagentRecord, session: ModelSession) -> None:
+        def on_context(event: JsonObject) -> None:
+            phase = event.get("phase")
+            if phase == "compacting":
+                record.state = "compacting"
+                self._emit(record, f"子代理「{record.title}」正在压缩上下文", "running")
+            elif record.state == "compacting":
+                record.state = "running"
+            if phase in ("compacted", "pruned"):
+                lbl = "上下文压缩" if phase == "compacted" else "前置减压"
+                self._emit(
+                    record,
+                    f"子代理「{record.title}」{lbl}完成：{event.get('before_tokens')} → {event.get('after_tokens')} token",
+                    "completed",
                 )
-            )
-            cancelled_ids = [
-                rec.id for rec, ok in zip(live, results, strict=True) if ok
-            ]
-        wf.state = "cancelled"
-        wf.finished_at = time.time()
-        wf.updated_at = wf.finished_at
-        wf.settled_generation = wf.run_generation
-        self._emit_record(
-            wf.scope.key,
-            f"多子代理工作流「{wf.title}」（{wf.id}）已整体停止（取消 {len(cancelled_ids)} 个节点）",
-            status="cancelled",
-            workflow_id=wf.id,
+            record.updated_at = time.time()
+
+        def on_request(event: JsonObject) -> None:
+            phase = str(event.get("phase") or "")
+            lvl = logging.ERROR if phase == "failed" else logging.WARNING if phase == "retry" else logging.INFO
+            logger.log(lvl, "model_request_%s", phase, extra={**event, "scope_key": record.scope.key, "subagent_id": record.id})
+            active: SubagentState = "compacting" if event.get("request_kind") == "compaction" else "running"
+            reason = str(event.get("reason") or event.get("error_type") or "")
+            if phase == "retry":
+                record.state = "retrying"
+                record.retry_count += 1
+                record.consecutive_retries += 1
+                if reason:
+                    record.last_request_error = reason
+                self._emit(
+                    record,
+                    f"子代理「{record.title}」模型请求失败：{event.get('reason')}；"
+                    f"{event.get('delay_seconds')} 秒后第 {event.get('retry')}/{event.get('max_retries')} 次重试",
+                    "retrying",
+                )
+            elif phase == "recovered":
+                record.state, record.consecutive_retries = active, 0
+                self._emit(record, f"子代理「{record.title}」模型请求已恢复（第 {event.get('retry')} 次重试）", "completed")
+            elif phase == "failed" and reason:
+                record.last_request_error = reason
+            elif phase == "attempt" and record.state == "retrying":
+                record.state = active
+            record.updated_at = time.time()
+
+        def on_activity() -> None:
+            record.touch()
+
+        session.on_context_event, session.on_request_event, session.on_activity = on_context, on_request, on_activity
+
+    async def _run(self, record: SubagentRecord, generation: int) -> None:
+        session = record.model
+        assert session is not None and record.fallback_napcat is not None
+        child_ctx = ToolContext(
+            scope=record.scope, turn_id=record.id,
+            napcat=m._LiveNapCat(self.get_napcat, record.scope.bot_id, record.fallback_napcat),
+            cancelled=lambda: record.cancel_requested or self.closed,
+            spill_store=record.spill_store,
+            read_workspace=record.read_workspace, write_workspace=record.write_workspace,
+            is_subagent=True, subagent_id=record.id,
         )
-        self._schedule()
-        await self._trim()
-        return {
-            "workflow_id": wf.id,
-            "cancelled": True,
-            "state": wf.state,
-            "cancelled_subagents": [sid for sid in cancelled_ids],
-        }
+        synced_media = set(record.generated_ids)
+        self._wire_events(record, session)
+        outcome: SubagentState = "failed"
+        interrupted_call: str | None = None
+        executed: ExecutedCalls = {}
+        loop_guard = LoopGuard(
+            reminder_thresholds=(), block_threshold=m.REPEAT_BLOCK_THRESHOLD,
+            block_errors_only=True, role_label="子代理",
+        )
+
+        def sync_state() -> None:
+            session.action_state = {"subagent_id": record.id, "step": record.steps, "max_steps": record.max_steps}
+
+        def drain_inbox() -> bool:
+            if not record.inbox:
+                return False
+            batch: list[JsonValue] = []
+            while record.inbox:
+                s, sid, t = record.inbox.popleft()
+                batch.append({"来源": m._source_label(s, sid), "内容": t})
+            session.append_mid_turn_wake(json.dumps({"子代理插话": batch}, ensure_ascii=False))
+            record.touch()
+            return True
+
+        def set_tool(name: str) -> None:
+            record.current_tool = name
+            record.current_tool_started_at = record.touch() if name else None
+
+        def on_result(call: ToolCall, res: ToolResult, _ms: int) -> str | None:
+            session.result(call, res)
+            eff_name, _ = resolve_call_target(call)
+            if call.id not in executed and res.error_type != "DuplicateCall" and res.status != "cancelled":
+                executed[call.id] = (
+                    call.name, call.arguments,
+                    res.model_copy(update={"data": None, "message": res.message or "该调用已执行，见先前回执"}),
+                )
+            if res.status != "cancelled":
+                record.last_tool = eff_name
+            record.touch()
+            self._sync_media(record, child_ctx, synced_media)
+            return None if res.status == "cancelled" else loop_guard.observe(call, res)
+
+        def on_excl_start(call: ToolCall) -> None:
+            nonlocal interrupted_call
+            interrupted_call = call.id
+            set_tool(resolve_call_target(call)[0])
+
+        def on_excl_end(_call: ToolCall, interrupted: bool) -> None:
+            nonlocal interrupted_call
+            set_tool("")
+            if not interrupted:
+                interrupted_call = None
+
+        def on_fallback(prev_ep: ModelEndpoint, next_ep: ModelEndpoint, reason: str) -> None:
+            tgt = f"{next_ep.provider_name}/{next_ep.model}" if next_ep.provider_name else next_ep.model
+            self._emit(record, f"子代理「{record.title}」模型 {prev_ep.model} 不可用（{reason}），已回落到 {tgt}", "warning")
+
+        def refresh_fallback() -> None:
+            session.fallback_endpoints = self.get_store().settings.subagent_endpoints(
+                record.scope, reasoning_effort=record.reasoning_effort
+            )
+            session.on_fallback = on_fallback
+
+        try:
+            async with asyncio.timeout(record.timeout_seconds):
+                finished = False
+                while record.max_steps == 0 or record.steps < record.max_steps:
+                    if reason := self._policy_alive(record):
+                        outcome, finished = "cancelled", True
+                        if reason != "cancelled":
+                            record.error = reason
+                        break
+                    if drain_inbox():
+                        loop_guard.reset()
+                    record.steps += 1
+                    record.total_steps += 1
+                    record.touch()
+                    sync_state()
+                    tf = subagent_tool_filter(depth=record.depth, max_depth=self._max_depth_for(record.scope))
+                    refresh_fallback()
+                    reply = await session.step(self.registry.definitions(child_ctx, tool_filter=tf))
+                    record.consecutive_retries = 0
+                    record.touch()
+                    if not reply.calls:
+                        if not record.cancel_requested and record.inbox:
+                            continue
+                        record.report, outcome, finished = reply.text.strip(), "completed", True
+                        break
+                    # 不设 should_yield：运行中插话在当前工具批完整结束后自然注入。
+                    hooks = ExecutionHooks(
+                        is_cancelled=lambda: record.cancel_requested or self.closed,
+                        on_result=on_result, tool_filter=tf,
+                        on_batch_start=lambda b: set_tool(
+                            resolve_call_target(b[0])[0] if len(b) == 1
+                            else f"{resolve_call_target(b[0])[0]} 等 {len(b)} 项"
+                        ),
+                        on_batch_end=lambda _b: set_tool(""),
+                        on_exclusive_start=on_excl_start, on_exclusive_end=on_excl_end,
+                        raise_on_cancel=True,
+                        denied_message="子代理不允许调用该工具（对外发送或群管写入请交回主会话）",
+                    )
+                    await execute_tool_calls(
+                        reply.calls, registry=self.registry, context=child_ctx,
+                        loop_guard=loop_guard, hooks=hooks,
+                        max_parallel=m.MAX_PARALLEL_READ_TOOLS, executed=executed,
+                    )
+                if not finished and not record.cancel_requested and not self.closed:
+                    drain_inbox()
+                    session.add_notice(f"已达步数上限（{record.max_steps} 步），请汇总当前结果与未完成项。")
+                    sync_state()
+                    refresh_fallback()
+                    record.report = (await session.step([])).text.strip()
+                    record.consecutive_retries = 0
+                    record.touch()
+                    outcome = "step_limit"
+        except TimeoutError:
+            outcome = "cancelled" if record.cancel_requested else "timeout"
+            if outcome == "timeout":
+                record.error = f"子代理运行超过 {int(record.timeout_seconds)} 秒上限已停止"
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+        except (ContextLimitError, CompactionError, ProviderError) as exc:
+            outcome, record.error = "failed", f"子代理模型请求失败：{exc}"
+        except Exception as exc:
+            outcome, record.error = "failed", f"子代理运行发生 {type(exc).__name__}"
+            logger.error("subagent_failed id=%s scope=%s", record.id, record.scope.key, exc_info=True)
+        finally:
+            record.current_tool, record.current_tool_started_at = "", None
+            self._sync_media(record, child_ctx, synced_media)
+            record.finished_at = record.updated_at = time.time()
+            record.state = outcome
+            sync_state()
+            session.end_turn(outcome, interrupted_call)
+            session.on_context_event = session.on_request_event = session.on_activity = None
+            record.inbox.clear()
+            record.task_handle = None
+            self.records.move_to_end(record.id)
+            act = "error" if outcome == "failed" else "limit" if outcome == "step_limit" else outcome
+            self._emit(record, f"子代理「{record.title}」（{record.id}）{_TERMINAL_LABELS[outcome]}", act)
+
+        if record.run_generation == generation and not self.closed:
+            await self._on_terminal(record)
+        else:
+            await self._trim()
 
     def _get(self, subagent_id: str, *, scope: ConversationScope | None = None) -> SubagentRecord:
         record = self.records.get(subagent_id)
@@ -951,59 +630,21 @@ class SubagentManager:
             raise SubagentNotFound("未找到属于当前会话的该子代理（可能不存在或已被回收）")
         return record
 
-    def _get_workflow(
-        self, workflow_id: str, *, scope: ConversationScope | None = None
-    ) -> WorkflowRecord:
-        wf = self.workflows.get(workflow_id)
-        if wf is None or (scope is not None and wf.scope != scope):
-            raise SubagentNotFound("未找到属于当前会话的该工作流（可能不存在或已被回收）")
-        return wf
-
     def _policy_alive(self, record: SubagentRecord) -> str | None:
         if self.closed or record.cancel_requested:
             return "cancelled"
-        store = self.get_store()
-        if not store.settings.conversation(record.scope).enabled:
+        if not self.get_store().settings.conversation(record.scope).enabled:
             return "所属会话已禁用"
-        if self.get_parent_session_id is not None and record.parent_session_id:
+        if self.get_parent_session_id and record.parent_session_id:
             if self.get_parent_session_id(record.scope.key) != record.parent_session_id:
                 return "所属主会话已重置"
-        required_tool_name = "subagent__orchestrate" if record.workflow_id else "subagent__spawn"
-        required_tool = self.registry.tools.get(required_tool_name)
-        if required_tool is not None and not self.registry.permitted(record.scope, required_tool)[0]:
+        spawn_tool = self.registry.tools.get("subagent__spawn")
+        if spawn_tool is not None and not self.registry.permitted(record.scope, spawn_tool)[0]:
             return "当前会话已关闭子代理权限"
         return None
 
-    def _subagent_endpoints(self, record: SubagentRecord) -> list[ModelEndpoint]:
-        return self.get_store().settings.subagent_endpoints(
-            record.scope, reasoning_effort=record.reasoning_effort
-        )
-
-    def _child_context(self, record: SubagentRecord) -> ToolContext:
-        assert record.fallback_napcat is not None
-        live_napcat = _LiveNapCat(self.get_napcat, record.scope.bot_id, record.fallback_napcat)
-        tool_filter = _build_profile_filter(record.profile, record.tool_categories)
-        read_tool = self.registry.tools.get("workspace__read_file")
-        write_tool = self.registry.tools.get("workspace__write_file")
-        allow_read = read_tool is None or tool_filter(read_tool)
-        allow_write = write_tool is None or tool_filter(write_tool)
-        return ToolContext(
-            scope=record.scope,
-            turn_id=record.id,
-            napcat=live_napcat,
-            cancelled=lambda: record.cancel_requested or self.closed,
-            spill_store=record.spill_store,
-            read_workspace=record.read_workspace if allow_read else None,
-            write_workspace=record.write_workspace if allow_write else None,
-            is_subagent=True,
-            subagent_id=record.id,
-        )
-
-    def _sync_media(
-        self, record: SubagentRecord, child_context: ToolContext, synced_ids: set[str]
-    ) -> None:
-        board = self._board_for_record(record)
-        for gid, item in child_context.generated_media.items():
+    def _sync_media(self, record: SubagentRecord, child_ctx: ToolContext, synced_ids: set[str]) -> None:
+        for gid, item in child_ctx.generated_media.items():
             if gid in synced_ids:
                 continue
             synced_ids.add(gid)
@@ -1016,264 +657,22 @@ class SubagentManager:
                 attached = False
             if attached and gid not in record.generated_ids:
                 record.generated_ids.append(gid)
-                art = ArtifactRef(
-                    path="",
-                    generated_id=gid,
-                    kind="image" if item.mime_type.startswith("image/") else "other",
-                    description=f"生成媒体（{item.mime_type}，{len(item.content)} 字节）",
-                    producer_id=record.id,
-                    producer_title=record.title,
-                    created_at=time.time(),
-                )
-                record.artifacts.append(art)
-                if len(record.artifacts) > MAX_ARTIFACTS:
-                    del record.artifacts[:-MAX_ARTIFACTS]
-                board.add_artifact(art)
 
-    async def _notify_parent(self, record: SubagentRecord, event_type: str) -> None:
-        if self.on_wake is None or self.closed:
-            return
-        record.event_seq += 1
-        event_id = f"{record.id}:{record.run_generation}:{record.event_seq}:{event_type}"
-        live_exec = (
-            self._live_execution_for(record)
-            if event_type in ("check_in", "stall_warning")
-            else None
-        )
-        text = format_wakeup(record, event_type, live_execution=live_exec)
-        try:
-            await self.on_wake(
-                record.scope,
-                record.parent_session_id,
-                event_id,
-                event_type,
-                record.title,
-                text,
-            )
-        except Exception as exc:
-            logger.error(
-                "subagent_wake_failed id=%s scope=%s error_type=%s",
-                record.id,
-                record.scope.key,
-                type(exc).__name__,
-                exc_info=True,
-            )
-
-    async def _notify_parent_workflow(self, wf: WorkflowRecord, event_type: str) -> None:
-        if self.on_wake is None or self.closed:
-            return
-        wf.event_seq += 1
-        event_id = f"{wf.id}:{wf.run_generation}:{wf.event_seq}:{event_type}"
-        text = format_workflow_wakeup(wf, self.records)
-        try:
-            await self.on_wake(
-                wf.scope,
-                wf.parent_session_id,
-                event_id,
-                event_type,
-                f"工作流：{wf.title}",
-                text,
-            )
-        except Exception as exc:
-            logger.error(
-                "workflow_wake_failed id=%s scope=%s error_type=%s",
-                wf.id,
-                wf.scope.key,
-                type(exc).__name__,
-                exc_info=True,
-            )
-
-    async def _on_node_terminal(self, record: SubagentRecord) -> None:
-        """节点到达终态后的统一 DAG 推进、失败传播、队列拉起与聚合唤醒入口。"""
-        now = time.time()
-        wf = self.workflows.get(record.workflow_id) if record.workflow_id else None
-
-        # 1. 工作流 abort_all 快速中止策略
-        if (
-            wf is not None
-            and wf.active
-            and not wf.cancel_requested
-            and wf.failure_policy == "abort_all"
-        ):
-            failed_trigger = (
-                record
-                if record.state in ("failed", "timeout", "cancelled")
-                else next(
-                    (
-                        n
-                        for n in wf.node_records(self.records)
-                        if n.state in ("failed", "timeout", "cancelled")
-                    ),
-                    None,
-                )
-            )
-            if failed_trigger is not None:
-                trigger_label = failed_trigger.node_key or failed_trigger.id
-                others = [
-                    rec
-                    for rec in wf.node_records(self.records)
-                    if rec.id != failed_trigger.id and rec.active
-                ]
-                for other in others:
-                    if other.state in ("waiting", "queued"):
-                        self._finalize_unstarted(
-                            other,
-                            "skipped",
-                            f"因节点 {trigger_label} 失败（{failed_trigger.state}），触发工作流整体中止",
-                            now=now,
-                        )
-                running_others = [other for other in others if other.executing]
-                if running_others:
-                    await asyncio.gather(
-                        *(
-                            self.cancel(
-                                other.id,
-                                reason=f"因节点 {trigger_label} 失败触发工作流整体中止",
-                                source="system",
-                                suppress_wake=True,
-                                trigger_progression=False,
-                            )
-                            for other in running_others
-                        )
-                    )
-
-        # 2. 扫描所有 waiting 节点
-        skipped_standalone: list[SubagentRecord] = []
-        propagated = True
-        while propagated:
-            propagated = False
-            for candidate in list(self.records.values()):
-                if candidate.state != "waiting" or not candidate.depends_on_ids:
-                    continue
-                cand_wf = (
-                    self.workflows.get(candidate.workflow_id)
-                    if candidate.workflow_id
-                    else None
-                )
-                if cand_wf is not None and cand_wf.cancel_requested:
-                    self._finalize_unstarted(candidate, "skipped", "所属工作流已停止", now=now)
-                    propagated = True
-                    continue
-                if cand_wf is not None and cand_wf.failure_policy == "abort_all":
-                    failed_peer = next(
-                        (
-                            n
-                            for n in cand_wf.node_records(self.records)
-                            if n.state in ("failed", "timeout", "cancelled")
-                        ),
-                        None,
-                    )
-                    if failed_peer is not None:
-                        peer_label = failed_peer.node_key or failed_peer.id
-                        self._finalize_unstarted(
-                            candidate,
-                            "skipped",
-                            f"因节点 {peer_label} 失败（{failed_peer.state}），触发工作流整体中止",
-                            now=now,
-                        )
-                        propagated = True
-                        continue
-                policy: FailurePolicy = (
-                    cand_wf.failure_policy if cand_wf is not None else "fail_fast_dependents"
-                )
-                deps = [self.records.get(dep_id) for dep_id in candidate.depends_on_ids]
-                if any(d is None for d in deps):
-                    self._finalize_unstarted(candidate, "skipped", "前置依赖记录已被回收", now=now)
-                    if cand_wf is None:
-                        skipped_standalone.append(candidate)
-                    propagated = True
-                    continue
-                dep_recs = [d for d in deps if d is not None]
-                if any(d.active for d in dep_recs):
-                    continue
-                bad_dep = next(
-                    (
-                        d
-                        for d in dep_recs
-                        if d.state in ("failed", "timeout", "cancelled", "skipped")
-                    ),
-                    None,
-                )
-                if bad_dep is not None and policy != "continue_partial":
-                    dep_label = bad_dep.node_key or bad_dep.id
-                    self._finalize_unstarted(
-                        candidate,
-                        "skipped",
-                        f"前置依赖 {dep_label} 未成功（{bad_dep.state}）",
-                        now=now,
-                    )
-                    if cand_wf is None:
-                        skipped_standalone.append(candidate)
-                    propagated = True
-                else:
-                    candidate.state = "queued"
-                    candidate.updated_at = now
-                    propagated = True
-
-        # 3. 释放槽位后立即公平调度
-        self._schedule()
-
-        # 3.5 通知被跳过的独立子代理
-        for skipped in skipped_standalone:
-            if skipped.wake_policy != "silent" and not skipped.suppress_wake and not self.closed:
-                await self._notify_parent(skipped, "skipped")
-
-        # 4. 工作流整体收敛判定与单次 Fan-In 唤醒
-        if wf is not None:
-            wf.updated_at = now
-            nodes = wf.node_records(self.records)
-            all_terminal = all(n.state in TERMINAL_SUBAGENT_STATES for n in nodes)
-            if all_terminal and wf.settled_generation != wf.run_generation:
-                wf.settled_generation = wf.run_generation
-                wf.finished_at = now
-                if wf.cancel_requested:
-                    wf.state = "cancelled"
-                elif all(n.state == "completed" for n in nodes):
-                    wf.state = "completed"
-                elif any(n.state in ("completed", "step_limit") for n in nodes):
-                    wf.state = "partial"
-                else:
-                    wf.state = "failed"
-                act_status = (
-                    "error"
-                    if wf.state == "failed"
-                    else "warning"
-                    if wf.state == "partial"
-                    else wf.state
-                )
-                self._emit_record(
-                    wf.scope.key,
-                    f"多子代理工作流「{wf.title}」（{wf.id}）结束：{wf.state}",
-                    status=act_status,
-                    workflow_id=wf.id,
-                )
-                if wf.wake_policy != "silent" and not wf.cancel_requested and not self.closed:
-                    wake_event = "completed" if wf.state in ("completed", "partial") else "failed"
-                    await self._notify_parent_workflow(wf, wake_event)
-            elif not all_terminal and not wf.cancel_requested and not record.suppress_wake:
-                if wf.wake_policy == "each_node" and record.state in (
-                    "completed",
-                    "step_limit",
-                    "timeout",
-                    "failed",
-                ):
-                    await self._notify_parent(record, record.state)
-                elif wf.wake_policy == "on_failure_or_complete" and record.state in (
-                    "timeout",
-                    "failed",
-                ):
-                    await self._notify_parent(record, record.state)
-            await self._trim()
-            return
-
-        # 5. 独立子代理的唤醒通知
-        if (
-            record.wake_policy != "silent"
-            and not record.suppress_wake
-            and record.state in ("completed", "step_limit", "timeout", "failed")
-            and not self.closed
-        ):
-            await self._notify_parent(record, record.state)
+    async def _on_terminal(self, record: SubagentRecord) -> None:
+        self.schedule()
+        if not record.suppress_wake and not self.closed and record.state in ("completed", "step_limit", "timeout", "failed"):
+            parent = self.records.get(record.parent_subagent_id) if record.parent_subagent_id else None
+            text = m.format_wakeup(record, record.state)
+            if parent is not None and parent.active:
+                parent.inbox.append(("subagent", record.id, text))
+                parent.updated_at = time.time()
+            elif self.on_wake is not None:
+                record.event_seq += 1
+                eid = f"{record.id}:{record.run_generation}:{record.event_seq}:{record.state}"
+                try:
+                    await self.on_wake(record.scope, record.parent_session_id, eid, record.state, record.title, text)
+                except Exception:
+                    logger.error("subagent_wake_failed id=%s scope=%s", record.id, record.scope.key, exc_info=True)
         await self._trim()
 
     def inspect_for_agent(
@@ -1285,201 +684,92 @@ class SubagentManager:
         offset: int | None = None,
         include_report: bool = True,
         report_offset: int = 0,
+        report_limit: int = m.DEFAULT_REPORT_LIMIT,
+        spill_store: OutputSpillStore | None = None,
     ) -> JsonObject:
         record = self._get(subagent_id, scope=scope)
-        raw_entries = project(record.model) if record.model is not None else []
-        visible = [entry for entry in raw_entries if entry.get("kind") != "system"]
+        visible = [e for e in (project(record.model) if record.model else []) if e.get("kind") != "system"]
         total = len(visible)
-        if offset is not None:
-            start = min(offset, total)
-            end = min(total, start + tail)
-        else:
-            end = total
-            start = max(0, total - tail)
-
+        start = min(offset, total) if offset is not None else max(0, total - tail)
+        end = min(total, start + tail) if offset is not None else total
         selected: list[JsonValue] = []
-        used_chars = 0
+        used = 0
         for entry in visible[start:end]:
-            compact = _compact_entry(entry, MAX_INSPECT_ENTRY_CHARS)
+            compact = m._compact_entry(entry, m.MAX_INSPECT_ENTRY_CHARS)
             size = len(json.dumps(compact, ensure_ascii=False))
-            if selected and used_chars + size > MAX_INSPECT_TOTAL_CHARS:
+            if selected and used + size > m.MAX_INSPECT_TOTAL_CHARS:
                 break
             selected.append(compact)
-            used_chars += size
-
+            used += size
         payload: JsonObject = {
-            **record.summary(live_execution=self._live_execution_for(record)),
-            "task": _truncate_text(record.task, 2000),
-            "checkpoints": [cp.public() for cp in record.checkpoints],
-            "total_entries": total,
-            "returned_range": [start, start + len(selected)],
-            "entries": selected,
+            **record.summary(live_execution=self._live_exec(record)),
+            "task": record.task, "total_entries": total,
+            "returned_range": [start, start + len(selected)], "entries": selected,
         }
         if include_report:
             report = record.report
-            chunk = report[report_offset : report_offset + MAX_INLINE_REPORT_CHARS]
-            payload["report_chunk"] = chunk
-            payload["report_offset"] = report_offset
-            payload["report_total_chars"] = len(report)
-            payload["report_truncated"] = report_offset + len(chunk) < len(report)
+            start_r, step = max(0, report_offset), max(1, min(report_limit, m.MAX_REPORT_LIMIT))
+            chunk = report[start_r : start_r + step]
+            has_more = start_r + len(chunk) < len(report)
+            payload.update({
+                "report_chunk": chunk, "report_offset": start_r, "report_limit": step,
+                "report_total_chars": len(report), "report_has_more": has_more,
+                "report_next_offset": start_r + len(chunk) if has_more else None,
+            })
+            if has_more and spill_store is not None:
+                payload["report_spill_id"] = spill_store.put("subagent__inspect", report).spill_id
         return payload
-
-    def inspect_workflow_for_agent(
-        self, workflow_id: str, scope: ConversationScope
-    ) -> JsonObject:
-        wf = self._get_workflow(workflow_id, scope=scope)
-        return wf.detail(self.records, live_lookup=self._live_execution_for)
 
     def inspect_detail(self, subagent_id: str, *, since: int | None = None) -> JsonObject | None:
         record = self.records.get(subagent_id)
-        if record is None:
-            return None
-        board = self._board_for_record(record)
-        return record.detail(
-            since=since,
-            board=board,
-            live_execution=self._live_execution_for(record),
-        )
-
-    def inspect_workflow_detail(self, workflow_id: str) -> JsonObject | None:
-        wf = self.workflows.get(workflow_id)
-        if wf is None:
-            return None
-        return wf.detail(self.records, live_lookup=self._live_execution_for)
+        return None if record is None else record.detail(since=since, live_execution=self._live_exec(record))
 
     def has_active(self, scope_key: str) -> bool:
-        return any(rec.active and rec.scope.key == scope_key for rec in self.records.values())
+        return any(r.active and r.scope.key == scope_key for r in self.records.values())
 
     def active_count(self, scope_key: str) -> int:
-        return sum(1 for rec in self.records.values() if rec.active and rec.scope.key == scope_key)
+        return sum(1 for r in self.records.values() if r.active and r.scope.key == scope_key)
 
     def action_summary(self, scope: ConversationScope) -> list[JsonValue]:
         now = time.time()
-        active: list[JsonValue] = [
-            rec.action_summary(now, live_execution=self._live_execution_for(rec))
-            for rec in self.records.values()
-            if rec.active and rec.scope == scope
-        ]
-        return active
+        return [r.action_summary(now, live_execution=self._live_exec(r)) for r in self.records.values() if r.active and r.scope == scope]
+
+    def _sorted_summaries(self, pred: Callable[[SubagentRecord], bool]) -> list[JsonValue]:
+        now = time.time()
+        items = sorted((r for r in self.records.values() if pred(r)), key=lambda r: (not r.active, -r.updated_at))
+        return [r.summary(now, live_execution=self._live_exec(r)) for r in items]
 
     def list_for_scope(self, scope_key: str, *, include_finished: bool = True) -> list[JsonValue]:
-        now = time.time()
-        items = [
-            rec
-            for rec in self.records.values()
-            if rec.scope.key == scope_key and (include_finished or rec.active)
-        ]
-        items.sort(key=lambda rec: (not rec.active, -rec.updated_at))
-        return [rec.summary(now, live_execution=self._live_execution_for(rec)) for rec in items]
-
-    def list_workflows_for_scope(
-        self, scope_key: str, *, include_finished: bool = True
-    ) -> list[JsonValue]:
-        now = time.time()
-        items = [
-            wf
-            for wf in self.workflows.values()
-            if wf.scope.key == scope_key and (include_finished or wf.active)
-        ]
-        items.sort(key=lambda wf: (not wf.active, -wf.updated_at))
-        return [wf.summary(self.records, now) for wf in items]
-
-    def blackboard_for_scope(self, scope_key: str) -> JsonObject | None:
-        board = self.scope_blackboards.get(scope_key)
-        if board is None or (not board.entries and not board.artifacts):
-            return None
-        return board.snapshot(include_values=False)
+        return self._sorted_summaries(lambda r: r.scope.key == scope_key and (include_finished or r.active))
 
     def snapshot(self) -> list[JsonValue]:
-        now = time.time()
-        items = sorted(self.records.values(), key=lambda rec: (not rec.active, -rec.updated_at))
-        return [rec.summary(now, live_execution=self._live_execution_for(rec)) for rec in items]
-
-    def workflow_snapshot(self) -> list[JsonValue]:
-        now = time.time()
-        items = sorted(self.workflows.values(), key=lambda wf: (not wf.active, -wf.updated_at))
-        return [wf.summary(self.records, now) for wf in items]
+        return self._sorted_summaries(lambda _r: True)
 
     async def _trim(self) -> None:
-        protected_ids: set[str] = {
-            sid
-            for wf in self.workflows.values()
-            if wf.active
-            for sid in wf.key_to_id.values()
-        }
-        for rec in self.records.values():
-            if rec.active:
-                protected_ids.update(rec.depends_on_ids)
-        while len(self.workflows) > self.max_retained_workflows:
-            victim_wf_id = next((k for k, wf in self.workflows.items() if not wf.active), None)
-            if victim_wf_id is None:
-                break
-            self.workflows.pop(victim_wf_id, None)
-
-        while (
-            len(self.records) > self.max_retained
-            or sum(rec.retained_bytes for rec in self.records.values()) > self.max_retained_bytes
-        ):
-            victim_id = next(
-                (
-                    k
-                    for k, rec in self.records.items()
-                    if not rec.active and k not in protected_ids
-                ),
-                None,
-            )
-            if victim_id is None:
-                return
-            victim = self.records.pop(victim_id)
-            if victim.model is not None:
+        """按已完成记录条数上限淘汰最早的终态记录，零序列化开销。"""
+        finished = [k for k, r in self.records.items() if not r.active]
+        for victim_id in finished[: max(0, len(finished) - self.max_retained)]:
+            victim = self.records.pop(victim_id, None)
+            if victim is not None and victim.model is not None:
                 await victim.model.close()
                 victim.model = None
 
     async def clear_scope(self, scope_key: str) -> None:
-        scope_wfs = [wf for wf in self.workflows.values() if wf.scope.key == scope_key]
-        for wf in scope_wfs:
-            wf.cancel_requested = True
-            wf.state = "cancelled"
-        targets = [rec for rec in self.records.values() if rec.scope.key == scope_key]
-        await asyncio.gather(
-            *(
-                self.cancel(
-                    rec.id, source="system", suppress_wake=True, trigger_progression=False
-                )
-                for rec in targets
-                if rec.active
-            )
-        )
-        for rec in targets:
-            self.records.pop(rec.id, None)
-            if rec.model is not None:
-                await rec.model.close()
-                rec.model = None
-        for wf in scope_wfs:
-            self.workflows.pop(wf.id, None)
-        self.scope_blackboards.pop(scope_key, None)
-        self._schedule()
+        targets = [r for r in self.records.values() if r.scope.key == scope_key]
+        for r in targets:
+            if r.active:
+                r.cancel_requested = r.suppress_wake = True
+        await asyncio.gather(*(self.cancel(r.id, source="system", suppress_wake=True) for r in targets if r.active))
+        for r in targets:
+            self.records.pop(r.id, None)
+            if r.model is not None:
+                await r.model.close()
+                r.model = None
+        self.schedule()
 
     async def close(self) -> None:
         self.closed = True
-        for wf in self.workflows.values():
-            wf.cancel_requested = True
-        active_ids = [rec.id for rec in self.records.values() if rec.active]
-        await asyncio.gather(
-            *(
-                self.cancel(
-                    sub_id, source="system", suppress_wake=True, trigger_progression=False
-                )
-                for sub_id in active_ids
-            )
-        )
-        if self._bg_tasks:
-            pending_bg = list(self._bg_tasks)
-            for bg in pending_bg:
-                bg.cancel()
-            await asyncio.gather(*pending_bg, return_exceptions=True)
-            self._bg_tasks.clear()
+        active_ids = [r.id for r in self.records.values() if r.active]
+        await asyncio.gather(*(self.cancel(sid, source="system", suppress_wake=True) for sid in active_ids))
         records, self.records = list(self.records.values()), OrderedDict()
-        self.workflows.clear()
-        self.scope_blackboards.clear()
-        await asyncio.gather(*(rec.model.close() for rec in records if rec.model is not None))
+        await asyncio.gather(*(r.model.close() for r in records if r.model is not None))

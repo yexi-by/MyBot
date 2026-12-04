@@ -1,11 +1,13 @@
-"""异步子智能体（Subagent）完整回归：后台非阻塞、挂起与 @ 插队、监管纠偏/续跑、看门狗/收尾、工作区隔离与控制台 API。"""
+"""精简后异步子代理（Subagent）核心回归测试。"""
 
 import asyncio
 import base64
 import json
 import time
+from collections import OrderedDict
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -19,6 +21,7 @@ from qq_agent_harness.contracts import (
     ConversationScope,
     GeneratedMedia,
     JsonObject,
+    JsonValue,
     Message,
     Model,
     ToolContext,
@@ -29,19 +32,23 @@ from qq_agent_harness.contracts import (
     remember_generated,
     schema,
 )
-from qq_agent_harness.prompts import SILENT_RESPONSE
 from qq_agent_harness.providers import ModelSession
 from qq_agent_harness.registry import ToolRegistry
 from qq_agent_harness.runtime import AgentRuntime, SessionBusy
 from qq_agent_harness.settings import WorkspaceSettings
 from qq_agent_harness.skills import build_tools as skill_tools
+from qq_agent_harness.spill import OutputSpillStore
 from qq_agent_harness.subagent import (
+    DEFAULT_REPORT_LIMIT,
     SpawnSubagentInput,
     SubagentManager,
 )
 from qq_agent_harness.subagent import (
     build_tools as subagent_tools,
 )
+from qq_agent_harness.subagent.models import format_wakeup
+from qq_agent_harness.timers import TimerManager
+from qq_agent_harness.timers import build_tools as timer_tools
 from qq_agent_harness.web import create_app
 from qq_agent_harness.workspace import WorkspaceService
 from qq_agent_harness.workspace import build_tools as workspace_tools
@@ -51,27 +58,52 @@ PNG_BYTES = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3ioAAAAASUVORK5CYII="
 )
 
+REMOVED_SUMMARY_KEYS = {
+    "profile",
+    "workflow_id",
+    "node_key",
+    "depends_on",
+    "check_in_seconds",
+    "retained_bytes",
+    "progress",
+    "artifacts",
+}
 
-def _chat_tool_call(
-    call_id: str, name: str, args: JsonObject, *, reasoning: str = ""
-) -> JsonObject:
-    msg: JsonObject = {
-        "role": "assistant",
-        "content": None,
-        "tool_calls": [
+
+def _chat_tool_calls(*calls: tuple[str, str, JsonObject]) -> JsonObject:
+    return {
+        "choices": [
             {
-                "id": call_id,
-                "type": "function",
-                "function": {
-                    "name": name,
-                    "arguments": json.dumps(args, ensure_ascii=False),
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": cid,
+                            "type": "function",
+                            "function": {
+                                "name": name,
+                                "arguments": json.dumps(args, ensure_ascii=False),
+                            },
+                        }
+                        for cid, name, args in calls
+                    ],
                 },
             }
-        ],
+        ]
     }
-    if reasoning:
-        msg["reasoning_content"] = reasoning
-    return {"choices": [{"finish_reason": "tool_calls", "message": msg}]}
+
+
+def _tool_names(body: JsonObject) -> list[str]:
+    tools_raw = body.get("tools")
+    if not isinstance(tools_raw, list):
+        return []
+    return [
+        str(fn["name"])
+        for item in tools_raw
+        if isinstance(item, dict) and isinstance(fn := item.get("function"), dict)
+    ]
 
 
 class _TagArg(Model):
@@ -82,7 +114,7 @@ class _StepArg(Model):
     n: int
 
 
-async def _wait_until(predicate, *, timeout: float = 3.0) -> None:
+async def _wait_until(predicate: Any, *, timeout: float = 3.0) -> None:
     deadline = time.monotonic() + timeout
     while not predicate():
         if time.monotonic() >= deadline:
@@ -95,9 +127,6 @@ async def test_async_spawn_suspend_interrupt_by_at_and_auto_wake(tmp_path: Path)
     store.settings.providers["test"].protocol = "chat_completions"
     store.settings.providers["test"].stream = False
     store.settings.groups["a"].policy.categories["subagent"] = True
-    store.settings.groups["a"].context.idle_compaction.enabled = True
-    store.settings.groups["a"].context.idle_compaction.after_minutes = 1
-    store.settings.groups["a"].context.idle_compaction.min_tokens = 1
 
     registry = ToolRegistry(lambda: store.settings)
     sub_entered = asyncio.Event()
@@ -115,90 +144,82 @@ async def test_async_spawn_suspend_interrupt_by_at_and_auto_wake(tmp_path: Path)
         sub_entered.set()
         await release_sub.wait()
         remember_generated(ctx.generated_media, GeneratedMedia("gen-sub-1", PNG_BYTES, "image/png"))
-        return ToolResult.success(
-            {"finding": "LinguaGacha 使用 VLM + 掩码擦除", "generated_id": "gen-sub-1"}
-        )
+        return ToolResult.success({"finding": "检索结论", "generated_id": "gen-sub-1"})
 
     registry.add(
         ToolDefinition("qq__send_message", "发送", "messages", model_binding(_TagArg, send_msg))
     )
     registry.add(
         ToolDefinition(
-            "work__analyze", "慢分析", "messages", json_binding(schema(Empty), slow_work)
+            "slow_research",
+            "慢查询",
+            "messages",
+            json_binding(schema(Empty), slow_work),
+            concurrency_safe=True,
         )
     )
 
-    main_requests: list[str] = []
-    sub_steps = 0
-    main_steps = 0
+    main_turn = 0
+    sub_step = 0
+    wakes_seen: list[str] = []
 
     def transport_fn(request: httpx.Request) -> httpx.Response:
-        nonlocal main_steps, sub_steps
+        nonlocal main_turn, sub_step
         body = json.loads(request.content)
         sys_text = str(body["messages"][0]["content"])
-        if "主会话派生的后台子代理" in sys_text:
-            sub_steps += 1
-            if sub_steps == 1:
-                return httpx.Response(200, json=_chat_tool_call("sub-c1", "work__analyze", {}))
+        if "你是后台子代理" in sys_text:
+            sub_step += 1
+            if sub_step == 1:
+                return httpx.Response(200, json=_chat_tool_calls(("sr-1", "slow_research", {})))
+            return httpx.Response(200, json=answer("chat_completions", "最终调研报告：已完成核验"))
+        text = json.dumps(body, ensure_ascii=False)
+        if "[子代理回执]" in text:
+            wakes_seen.append(text)
+            if "sent-final" not in text:
+                return httpx.Response(
+                    200, json=_chat_tool_calls(("m-final", "qq__send_message", {"tag": "sent-final"}))
+                )
+            return httpx.Response(200, json=answer("chat_completions", "done"))
+        if "插队问候" in text and "sent-pong" not in text:
             return httpx.Response(
-                200, json=answer("chat_completions", "源码调研结论：VLM 识别 + 传统擦除")
+                200, json=_chat_tool_calls(("m-pong", "qq__send_message", {"tag": "sent-pong"}))
             )
-
-        main_steps += 1
-        serialized = json.dumps(body, ensure_ascii=False)
-        main_requests.append(serialized)
-        if main_steps == 1:
+        main_turn += 1
+        if main_turn == 1:
             return httpx.Response(
                 200,
-                json=_chat_tool_call(
-                    "m-spawn",
-                    "subagent__spawn",
-                    {"title": "分析 LinguaGacha", "task": "分析漫画翻译源码"},
+                json=_chat_tool_calls(
+                    ("m-spawn", "subagent__spawn", {"title": "后台调研", "task": "做慢查询"})
                 ),
             )
-        if main_steps == 2:
-            # 派发后先告诉群友一声，然后结束本轮挂起
-            return httpx.Response(
-                200, json=_chat_tool_call("m-ack", "qq__send_message", {"tag": "已开始后台分析"})
-            )
-        if main_steps == 3:
-            return httpx.Response(200, json=answer("chat_completions", "已挂起等待子代理。"))
-        if main_steps == 4:
-            # 挂起期间被另一个人 @ 唤醒：先回复对方
-            return httpx.Response(
-                200, json=_chat_tool_call("m-at", "qq__send_message", {"tag": "先回复插队的人"})
-            )
-        if main_steps == 5:
-            return httpx.Response(
-                200, json=answer("chat_completions", "已回复插队群友，继续挂起。")
-            )
-        if main_steps == 6:
-            # 子代理完成后自动唤醒主代理
-            return httpx.Response(
-                200, json=_chat_tool_call("m-final", "qq__send_message", {"tag": "调研完成汇报"})
-            )
-        return httpx.Response(200, json=answer("chat_completions", "已汇报最终结果。"))
+        return httpx.Response(200, json=answer("chat_completions", "done"))
 
     scope = ConversationScope(bot_id="bot", kind="group", peer_id="a")
     async with httpx.AsyncClient(transport=httpx.MockTransport(transport_fn)) as client:
         runtime = AgentRuntime(
-            store,
-            registry,
-            FakeHub(),
-            session_factory=lambda *args: ModelSession(*args, client=client),
+            store, registry, FakeHub(), session_factory=lambda *a: ModelSession(*a, client=client)
         )
         manager = SubagentManager(
             lambda: store,
             registry,
-            session_factory=lambda *args: ModelSession(*args, client=client),
+            session_factory=lambda *a: ModelSession(*a, client=client),
             on_wake=runtime.wake_subagent,
             on_record=runtime.record,
             on_media=runtime.attach_generated_media,
             get_parent_session_id=runtime.session_id_for,
         )
         runtime.subagents = manager
-        for tool in subagent_tools(manager):
-            registry.add(tool)
+        defs = subagent_tools(manager)
+        assert [d.name for d in defs] == [
+            "subagent__spawn",
+            "subagent__list",
+            "subagent__inspect",
+            "subagent__send",
+            "subagent__cancel",
+        ]
+        for t in defs:
+            registry.add(t)
+
         try:
             await runtime.receive(
                 Message(
@@ -207,20 +228,15 @@ async def test_async_spawn_suspend_interrupt_by_at_and_auto_wake(tmp_path: Path)
                     sender_id="u1",
                     segments=[
                         {"type": "at", "data": {"qq": "bot"}},
-                        {"type": "text", "data": {"text": "查源码"}},
+                        {"type": "text", "data": {"text": "帮我后台调研"}},
                     ],
                 )
             )
             await asyncio.wait_for(sub_entered.wait(), 2.0)
-            # 主代理第 1 轮很快结束挂起，释放 worker，但子代理仍在后台活着！
             await _wait_until(lambda: scope.key not in runtime.workers)
-            assert manager.has_active(scope.key) is True
-            assert sent_texts == ["已开始后台分析"]
+            assert manager.has_active(scope.key)
 
-            # 挂起等子代理期间不能触发闲时压缩！
-            assert runtime.compact_idle_sessions(now=time.time() + 3600) == []
-
-            # 挂起期间另一个人 @ 机器人，主代理立即响应且 action_state 中可见活跃子代理！
+            # 子代理运行期间主会话可立即响应 @ 插队消息
             await runtime.receive(
                 Message(
                     scope=scope,
@@ -228,27 +244,30 @@ async def test_async_spawn_suspend_interrupt_by_at_and_auto_wake(tmp_path: Path)
                     sender_id="u2",
                     segments=[
                         {"type": "at", "data": {"qq": "bot"}},
-                        {"type": "text", "data": {"text": "帮我看看别的"}},
+                        {"type": "text", "data": {"text": "插队问候"}},
                     ],
                 )
             )
-            await _wait_until(lambda: len(sent_texts) == 2 and scope.key not in runtime.workers)
-            assert sent_texts == ["已开始后台分析", "先回复插队的人"]
-            assert "active_subagents" in main_requests[3]
-            assert "分析 LinguaGacha" in main_requests[3]
-            assert manager.has_active(scope.key) is True
+            await _wait_until(lambda: "sent-pong" in sent_texts)
 
-            # 停止主会话单轮（若在忙或已空闲）绝不会杀死后台运行中的子代理！
-            await runtime.cancel(scope.key)
-            assert manager.has_active(scope.key) is True
-
-            # 释放子代理完成 -> 主动唤醒主代理并回传报告与生成媒体！
+            # 放行子代理并验证自动唤醒与媒体同步
             release_sub.set()
-            await _wait_until(lambda: len(sent_texts) == 3 and scope.key not in runtime.workers)
-            assert not manager.has_active(scope.key)
-            assert "源码调研结论：VLM 识别 + 传统擦除" in main_requests[5]
+            await _wait_until(lambda: "sent-final" in sent_texts)
+            assert wakes_seen and "最终调研报告：已完成核验" in wakes_seen[0]
+            assert "提示：可用" not in wakes_seen[0]
             assert "gen-sub-1" in runtime.sessions[scope.key].generated_media
+
+            summary = manager.list_for_scope(scope.key)[0]
+            assert isinstance(summary, dict)
+            assert summary["parent_subagent_id"] == ""
+            assert summary["depth"] == 0
+            assert REMOVED_SUMMARY_KEYS.isdisjoint(summary.keys())
+
+            detail = manager.inspect_detail(str(summary["subagent_id"]))
+            assert detail is not None
+            assert "checkpoints" not in detail and "blackboard" not in detail
         finally:
+            release_sub.set()
             await manager.close()
             await runtime.close()
 
@@ -258,413 +277,627 @@ async def test_subagent_completion_merges_mid_turn_when_main_is_busy(tmp_path: P
     store.settings.providers["test"].protocol = "chat_completions"
     store.settings.providers["test"].stream = False
     store.settings.groups["a"].policy.categories["subagent"] = True
+
     registry = ToolRegistry(lambda: store.settings)
-
-    main_tool_entered = asyncio.Event()
-    release_main_tool = asyncio.Event()
-    sub_entered = asyncio.Event()
+    main_in_tool = asyncio.Event()
+    release_main = asyncio.Event()
     release_sub = asyncio.Event()
+    sub_report_seen = asyncio.Event()
 
-    async def main_slow(_ctx: ToolContext, _args: JsonObject) -> ToolResult:
-        main_tool_entered.set()
-        await release_main_tool.wait()
+    async def main_hold(_ctx: ToolContext, _args: JsonObject) -> ToolResult:
+        main_in_tool.set()
+        await release_main.wait()
+        return ToolResult.success({"held": True})
+
+    async def sub_hold(_ctx: ToolContext, _args: JsonObject) -> ToolResult:
+        await release_sub.wait()
         return ToolResult.success({"done": True})
 
-    async def sub_slow(_ctx: ToolContext, _args: JsonObject) -> ToolResult:
-        sub_entered.set()
-        await release_sub.wait()
-        return ToolResult.success({"ok": True})
-
+    registry.add(ToolDefinition("main_hold", "占位", "messages", json_binding(schema(Empty), main_hold)))
     registry.add(
         ToolDefinition(
-            "qq__main_slow", "主慢工具", "messages", json_binding(schema(Empty), main_slow)
-        )
-    )
-    registry.add(
-        ToolDefinition(
-            "work__sub_slow", "子慢工具", "messages", json_binding(schema(Empty), sub_slow)
+            "sub_hold",
+            "子占位",
+            "messages",
+            json_binding(schema(Empty), sub_hold),
+            concurrency_safe=True,
         )
     )
 
-    main_payloads: list[str] = []
     main_step = 0
     sub_step = 0
 
     def transport_fn(request: httpx.Request) -> httpx.Response:
         nonlocal main_step, sub_step
         body = json.loads(request.content)
-        if "主会话派生的后台子代理" in str(body["messages"][0]["content"]):
+        if "你是后台子代理" in str(body["messages"][0]["content"]):
             sub_step += 1
             if sub_step == 1:
-                return httpx.Response(200, json=_chat_tool_call("sc1", "work__sub_slow", {}))
-            return httpx.Response(200, json=answer("chat_completions", "MID_TURN_SUBAGENT_REPORT"))
+                return httpx.Response(200, json=_chat_tool_calls(("sh-1", "sub_hold", {})))
+            return httpx.Response(200, json=answer("chat_completions", "子代理中途回执内容"))
+        text = json.dumps(body, ensure_ascii=False)
+        if "子代理中途回执内容" in text:
+            sub_report_seen.set()
+            return httpx.Response(200, json=answer("chat_completions", "done"))
         main_step += 1
-        main_payloads.append(json.dumps(body, ensure_ascii=False))
         if main_step == 1:
             return httpx.Response(
                 200,
-                json=_chat_tool_call(
-                    "m1", "subagent__spawn", {"title": "后台调研", "task": "做调研"}
+                json=_chat_tool_calls(
+                    ("sp-1", "subagent__spawn", {"title": "并发子任务", "task": "等待完成"}),
+                    ("mh-1", "main_hold", {}),
                 ),
             )
-        if main_step == 2:
-            # 派发后继续处理主工具（模拟主代理正在干别的事）
-            return httpx.Response(200, json=_chat_tool_call("m2", "qq__main_slow", {}))
-        return httpx.Response(200, json=answer("chat_completions", SILENT_RESPONSE))
+        return httpx.Response(200, json=answer("chat_completions", "done"))
 
     scope = ConversationScope(bot_id="bot", kind="group", peer_id="a")
     async with httpx.AsyncClient(transport=httpx.MockTransport(transport_fn)) as client:
         runtime = AgentRuntime(
-            store,
-            registry,
-            FakeHub(),
-            session_factory=lambda *args: ModelSession(*args, client=client),
+            store, registry, FakeHub(), session_factory=lambda *a: ModelSession(*a, client=client)
         )
         manager = SubagentManager(
             lambda: store,
             registry,
-            session_factory=lambda *args: ModelSession(*args, client=client),
+            session_factory=lambda *a: ModelSession(*a, client=client),
             on_wake=runtime.wake_subagent,
-            on_record=runtime.record,
             get_parent_session_id=runtime.session_id_for,
         )
         runtime.subagents = manager
-        for tool in subagent_tools(manager):
-            registry.add(tool)
+        for t in subagent_tools(manager):
+            registry.add(t)
         try:
             await runtime.receive(
                 Message(
                     scope=scope,
-                    message_id="m-busy",
+                    message_id="mb-1",
                     sender_id="u1",
                     segments=[
                         {"type": "at", "data": {"qq": "bot"}},
-                        {"type": "text", "data": {"text": "开干"}},
+                        {"type": "text", "data": {"text": "并行干活"}},
                     ],
                 )
             )
-            await asyncio.wait_for(
-                asyncio.gather(main_tool_entered.wait(), sub_entered.wait()), 2.0
-            )
-            # 在主代理忙着跑 qq__main_slow 时，子代理完成！
+            await asyncio.wait_for(main_in_tool.wait(), 2.0)
             release_sub.set()
             await _wait_until(lambda: not manager.has_active(scope.key))
-            # 释放主工具，主代理同轮下一步应立即看到实时并入的子代理回执！
-            release_main_tool.set()
-            await _wait_until(lambda: scope.key not in runtime.workers)
-            assert len(main_payloads) == 3
-            assert "MID_TURN_SUBAGENT_REPORT" in main_payloads[2]
+            release_main.set()
+            await asyncio.wait_for(sub_report_seen.wait(), 2.0)
         finally:
+            release_sub.set()
+            release_main.set()
             await manager.close()
             await runtime.close()
 
 
-async def test_subagent_steer_resume_inspect_and_scope_isolation(tmp_path: Path) -> None:
+async def test_tool_filter_nested_depth_parent_inbox_and_cancel_boundary(tmp_path: Path) -> None:
     store = make_store(tmp_path)
     store.settings.providers["test"].protocol = "chat_completions"
     store.settings.providers["test"].stream = False
     store.settings.groups["a"].policy.categories["subagent"] = True
-    store.settings.groups["b"] = store.settings.groups["a"].model_copy(deep=True)
+    store.settings.groups["a"].policy.categories["timer"] = True
 
     registry = ToolRegistry(lambda: store.settings)
-    step1_entered = asyncio.Event()
-    release_step1 = asyncio.Event()
 
-    async def probe(_ctx: ToolContext, _args: JsonObject) -> ToolResult:
-        step1_entered.set()
-        await release_step1.wait()
-        return ToolResult.success({"raw": "base64://SECRET_INLINE_DATA_1234567890", "ok": True})
+    async def noop(_ctx: ToolContext, _args: JsonObject) -> ToolResult:
+        return ToolResult.success({"ok": True})
 
+    registry.add(ToolDefinition("qq__send_message", "发送", "messages", json_binding(schema(Empty), noop)))
     registry.add(
-        ToolDefinition("work__probe", "探测", "messages", json_binding(schema(Empty), probe))
+        ToolDefinition("qq__set_group_ban", "禁言", "messages", json_binding(schema(Empty), noop), concurrency_safe=False)
+    )
+    registry.add(
+        ToolDefinition(
+            "qq__save_media_to_workspace", "保存媒体", "messages", json_binding(schema(Empty), noop), concurrency_safe=False
+        )
+    )
+    registry.add(
+        ToolDefinition("qq__get_msg", "查消息", "messages", json_binding(schema(Empty), noop), concurrency_safe=True)
     )
 
-    seen_sub_bodies: list[str] = []
-    sub_call_count = 0
+    async def dummy_fire(_s: ConversationScope, _tid: str, _note: str) -> None:
+        return None
 
-    def sub_transport(request: httpx.Request) -> httpx.Response:
-        nonlocal sub_call_count
-        sub_call_count += 1
-        seen_sub_bodies.append(request.content.decode("utf-8"))
-        if sub_call_count == 1:
-            return httpx.Response(
-                200, json=_chat_tool_call("c1", "work__probe", {}, reasoning="HIDDEN_REASONING")
-            )
-        if sub_call_count == 2:
-            return httpx.Response(200, json=answer("chat_completions", "第一轮结论_" + ("A" * 40)))
-        return httpx.Response(200, json=answer("chat_completions", "续跑第二轮结论：已按追问补充"))
+    timers = TimerManager(dummy_fire)
+    for t in timer_tools(timers):
+        registry.add(t)
 
-    wakes: list[tuple[str, str]] = []
+    tools_by_task: dict[str, list[str]] = {}
+    release_l0 = asyncio.Event()
+    release_l1 = asyncio.Event()
+    child_done_inbox_seen = asyncio.Event()
+    main_wakes: list[tuple[str, str]] = []
+
+    async def wait_l0(_ctx: ToolContext, _args: JsonObject) -> ToolResult:
+        await release_l0.wait()
+        return ToolResult.success({"waited": "l0"})
+
+    async def wait_l1(_ctx: ToolContext, _args: JsonObject) -> ToolResult:
+        await release_l1.wait()
+        return ToolResult.success({"waited": "l1"})
+
+    registry.add(
+        ToolDefinition("wait_l0", "等待L0", "messages", json_binding(schema(Empty), wait_l0), concurrency_safe=True)
+    )
+    registry.add(
+        ToolDefinition("wait_l1", "等待L1", "messages", json_binding(schema(Empty), wait_l1), concurrency_safe=True)
+    )
+
+    def transport_fn(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        text = json.dumps(body, ensure_ascii=False)
+        exposed = _tool_names(body)
+        if "TASK_L0" in text:
+            tools_by_task.setdefault("L0", exposed)
+            if "L1结果汇报" in text:
+                child_done_inbox_seen.set()
+                return httpx.Response(200, json=answer("chat_completions", "L0汇总完成"))
+            if "sp-l1" not in text:
+                return httpx.Response(
+                    200, json=_chat_tool_calls(("sp-l1", "subagent__spawn", {"title": "L1", "task": "TASK_L1"}))
+                )
+            return httpx.Response(200, json=_chat_tool_calls(("wp-1", "wait_l0", {})))
+        if "TASK_L1" in text:
+            tools_by_task.setdefault("L1", exposed)
+            if "L2叶节点完成" in text:
+                return httpx.Response(200, json=answer("chat_completions", "L1结果汇报"))
+            if "sp-l2" not in text:
+                return httpx.Response(
+                    200, json=_chat_tool_calls(("sp-l2", "subagent__spawn", {"title": "L2", "task": "TASK_L2"}))
+                )
+            return httpx.Response(200, json=_chat_tool_calls(("wp-2", "wait_l1", {})))
+        if "TASK_L2" in text:
+            tools_by_task.setdefault("L2", exposed)
+            return httpx.Response(200, json=answer("chat_completions", "L2叶节点完成"))
+        return httpx.Response(200, json=answer("chat_completions", "HOLD_OK"))
 
     async def on_wake(
-        _scope: ConversationScope,
-        _sid: str,
-        _eid: str,
-        etype: str,
-        _title: str,
-        text: str,
+        _scope: ConversationScope, _sid: str, _eid: str, event_type: str, title: str, text: str
     ) -> bool:
-        wakes.append((etype, text))
+        main_wakes.append((title, text))
         return True
 
-    scope_a = ConversationScope(bot_id="bot", kind="group", peer_id="a")
-    scope_b = ConversationScope(bot_id="bot", kind="group", peer_id="b")
-    ctx_a = ToolContext(scope=scope_a, turn_id="t-a", napcat=Bot())
-    ctx_b = ToolContext(scope=scope_b, turn_id="t-b", napcat=Bot())
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(sub_transport)) as client:
+    scope = ConversationScope(bot_id="bot", kind="group", peer_id="a")
+    root_media: OrderedDict[str, GeneratedMedia] = OrderedDict()
+    root_ctx = ToolContext(scope=scope, turn_id="t0", napcat=Bot(), generated_media=root_media)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport_fn)) as client:
         manager = SubagentManager(
             lambda: store,
             registry,
-            session_factory=lambda *args: ModelSession(*args, client=client),
+            session_factory=lambda *a: ModelSession(*a, client=client),
             on_wake=on_wake,
+            max_depth=2,
         )
-        for tool in subagent_tools(manager):
-            registry.add(tool)
+        for t in subagent_tools(manager):
+            registry.add(t)
         try:
-            spawned = await registry.execute(
-                ctx_a,
-                "subagent__spawn",
-                {"title": "源码检查", "task": "检查项目结构"},
-            )
-            assert spawned.status == "ok" and isinstance(spawned.data, dict)
-            sub_id = str(spawned.data["subagent_id"])
-            await asyncio.wait_for(step1_entered.wait(), 2.0)
+            r0 = manager.spawn(root_ctx, SpawnSubagentInput(title="L0", task="TASK_L0"))
+            await _wait_until(lambda: "L2" in tools_by_task)
+            recs = list(manager.records.values())
+            r1 = next(r for r in recs if r.title == "L1")
+            r2 = next(r for r in recs if r.title == "L2")
+            assert (r0.depth, r1.depth, r2.depth) == (0, 1, 2)
+            assert r1.parent_subagent_id == r0.id and r2.parent_subagent_id == r1.id
+            # 嵌套子代理继承顶层 fallback_generated_media
+            assert r2.fallback_generated_media is root_media
 
-            # 跨群隔离：群 B 看不到也碰不到群 A 的子代理
-            list_b = await registry.execute(ctx_b, "subagent__list", {})
-            assert (
-                list_b.status == "ok"
-                and isinstance(list_b.data, dict)
-                and list_b.data["total"] == 0
-            )
-            assert (
-                await registry.execute(ctx_b, "subagent__inspect", {"subagent_id": sub_id})
-            ).error_type == "SubagentNotFound"
-            assert (
-                await registry.execute(
-                    ctx_b, "subagent__send", {"subagent_id": sub_id, "message": "干扰"}
-                )
-            ).error_type == "SubagentNotFound"
-            assert (
-                await registry.execute(ctx_b, "subagent__cancel", {"subagent_id": sub_id})
-            ).error_type == "SubagentNotFound"
+            # 工具过滤边界
+            for lvl in ("L0", "L1", "L2"):
+                ex = tools_by_task[lvl]
+                assert "qq__send_message" not in ex
+                assert "qq__set_group_ban" not in ex
+                assert "qq__save_media_to_workspace" in ex
+                assert "qq__get_msg" in ex
+                assert "timer__list" in ex
+                assert "timer__schedule" not in ex and "timer__cancel" not in ex
+                assert {"subagent__list", "subagent__inspect", "subagent__send", "subagent__cancel"} <= set(ex)
+            assert "subagent__spawn" in tools_by_task["L0"]
+            assert "subagent__spawn" in tools_by_task["L1"]
+            assert "subagent__spawn" not in tools_by_task["L2"]
 
-            # 运行中发送纠偏指令
+            # L2 直接调用 spawn 被深度上限拒绝
+            l2_ctx = ToolContext(scope=scope, turn_id=r2.id, napcat=Bot(), is_subagent=True, subagent_id=r2.id)
+            with pytest.raises(ValueError, match="嵌套深度"):
+                manager.spawn(l2_ctx, SpawnSubagentInput(task="over-depth"))
+
+            # 等待 L2 完成 -> 投递进活跃父任务 L1 的 inbox，不唤醒主会话
+            await _wait_until(lambda: r2.state == "completed")
+            assert main_wakes == []
+
+            # cancel 权限边界：L1 不可取消父任务 L0，也不可给自己 send
+            l1_ctx = ToolContext(scope=scope, turn_id=r1.id, napcat=Bot(), is_subagent=True, subagent_id=r1.id)
+            deny_cancel = await registry.execute(l1_ctx, "subagent__cancel", {"subagent_id": r0.id})
+            assert deny_cancel.status == "error" and deny_cancel.error_type == "PermissionDenied"
+            self_send = await registry.execute(l1_ctx, "subagent__send", {"subagent_id": r1.id, "message": "self"})
+            assert self_send.status == "error" and self_send.error_type == "InvalidArguments"
+            assert manager.is_descendant(r2.id, r0.id) is True
+            assert manager.is_descendant(r0.id, r2.id) is False
+
+            # 先放行 L1 消费 L2 汇报并投递给 L0，再放行 L0，最终仅 L0 唤醒主会话
+            release_l1.set()
+            await _wait_until(lambda: r1.state == "completed")
+            assert main_wakes == []
+            release_l0.set()
+            await asyncio.wait_for(child_done_inbox_seen.wait(), 2.0)
+            await _wait_until(lambda: r0.state == "completed")
+            assert len(main_wakes) == 1 and main_wakes[0][0] == "L0"
+
+            # 父任务已结束时，子任务完成回退唤醒主会话
+            orphan_parent_ctx = ToolContext(
+                scope=scope, turn_id=r0.id, napcat=Bot(), is_subagent=True, subagent_id=r0.id
+            )
+            orphan = manager.spawn(orphan_parent_ctx, SpawnSubagentInput(title="ORPHAN", task="TASK_L2"))
+            await _wait_until(lambda: orphan.state == "completed")
+            assert len(main_wakes) == 2 and f"父任务：{r0.id}" in main_wakes[1][1]
+        finally:
+            release_l1.set()
+            release_l0.set()
+            await manager.close()
+            await timers.close()
+
+
+async def test_subagent_can_cancel_own_descendant_only(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    store.settings.providers["test"].protocol = "chat_completions"
+    store.settings.providers["test"].stream = False
+    store.settings.groups["a"].policy.categories["subagent"] = True
+    registry = ToolRegistry(lambda: store.settings)
+    block = asyncio.Event()
+
+    async def hold(_ctx: ToolContext, _args: JsonObject) -> ToolResult:
+        await block.wait()
+        return ToolResult.success({"ok": True})
+
+    registry.add(ToolDefinition("hold", "阻塞", "messages", json_binding(schema(Empty), hold)))
+
+    def transport_fn(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_chat_tool_calls(("h1", "hold", {})))
+
+    scope = ConversationScope(bot_id="bot", kind="group", peer_id="a")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport_fn)) as client:
+        manager = SubagentManager(
+            lambda: store, registry, session_factory=lambda *a: ModelSession(*a, client=client), max_depth=2
+        )
+        for t in subagent_tools(manager):
+            registry.add(t)
+        try:
+            root = ToolContext(scope=scope, turn_id="t", napcat=Bot())
+            a = manager.spawn(root, SpawnSubagentInput(title="A", task="A"))
+            b = manager.spawn(root, SpawnSubagentInput(title="B", task="B"))
+            a_ctx = ToolContext(scope=scope, turn_id=a.id, napcat=Bot(), is_subagent=True, subagent_id=a.id)
+            a_child = manager.spawn(a_ctx, SpawnSubagentInput(title="A1", task="A1"))
+            a1_ctx = ToolContext(scope=scope, turn_id=a_child.id, napcat=Bot(), is_subagent=True, subagent_id=a_child.id)
+            a_grand = manager.spawn(a1_ctx, SpawnSubagentInput(title="A2", task="A2"))
+
+            # A 不能取消同伴 B
+            peer_res = await registry.execute(a_ctx, "subagent__cancel", {"subagent_id": b.id})
+            assert peer_res.status == "error" and peer_res.error_type == "PermissionDenied"
+            # A 可以取消自己的孙任务 A2
+            ok_res = await registry.execute(a_ctx, "subagent__cancel", {"subagent_id": a_grand.id})
+            assert ok_res.status == "ok" and a_grand.state == "cancelled"
+        finally:
+            block.set()
+            await manager.close()
+
+
+async def test_steer_completes_current_batch_and_resume_inherits_default_max_steps(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    store.settings.providers["test"].protocol = "chat_completions"
+    store.settings.providers["test"].stream = False
+    store.settings.groups["a"].policy.categories["subagent"] = True
+    store.settings.groups["b"].policy.categories["subagent"] = True
+    store.settings.groups["a"].subagent.default_max_steps = 73
+
+    registry = ToolRegistry(lambda: store.settings)
+    step1_started = asyncio.Event()
+    release_step1 = asyncio.Event()
+    executed_steps: list[int] = []
+
+    async def write_step(_ctx: ToolContext, args: _StepArg) -> ToolResult:
+        executed_steps.append(args.n)
+        if args.n == 1:
+            step1_started.set()
+            await release_step1.wait()
+        return ToolResult.success({"n": args.n})
+
+    registry.add(
+        ToolDefinition("write_step", "顺序工具", "messages", model_binding(_StepArg, write_step), concurrency_safe=False)
+    )
+
+    seen_bodies: list[JsonObject] = []
+    req_no = 0
+
+    def transport_fn(request: httpx.Request) -> httpx.Response:
+        nonlocal req_no
+        req_no += 1
+        body = json.loads(request.content)
+        seen_bodies.append(body)
+        if req_no == 1:
+            # 同一批两个顺序独占工具：steer 在第一个运行期间到达，第二个不应被取消
+            return httpx.Response(
+                200,
+                json=_chat_tool_calls(
+                    ("c1", "write_step", {"n": 1}),
+                    ("c2", "write_step", {"n": 2}),
+                ),
+            )
+        if req_no == 2:
+            return httpx.Response(200, json=answer("chat_completions", "初轮含插话完成"))
+        return httpx.Response(200, json=answer("chat_completions", "续跑完成"))
+
+    current_sid = "sess-1"
+    scope_a = ConversationScope(bot_id="bot", kind="group", peer_id="a")
+    scope_b = ConversationScope(bot_id="bot", kind="group", peer_id="b")
+    ctx_a = ToolContext(scope=scope_a, turn_id="ta", napcat=Bot())
+    ctx_b = ToolContext(scope=scope_b, turn_id="tb", napcat=Bot())
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport_fn)) as client:
+        manager = SubagentManager(
+            lambda: store,
+            registry,
+            session_factory=lambda *a: ModelSession(*a, client=client),
+            get_parent_session_id=lambda _k: current_sid,
+        )
+        for t in subagent_tools(manager):
+            registry.add(t)
+        try:
+            rec = manager.spawn(ctx_a, SpawnSubagentInput(title="批处理任务", task="跑两步"))
+            await asyncio.wait_for(step1_started.wait(), 2.0)
+
+            # 同伴子代理发送运行中插话
+            peer_ctx = ToolContext(
+                scope=scope_a, turn_id="peer", napcat=Bot(), is_subagent=True, subagent_id="sub_peer01"
+            )
             steered = await registry.execute(
-                ctx_a,
-                "subagent__send",
-                {"subagent_id": sub_id, "message": "别看测试目录，重点看核心模块"},
+                peer_ctx, "subagent__send", {"subagent_id": rec.id, "message": "顺便核对第三项"}
             )
             assert steered.status == "ok" and isinstance(steered.data, dict)
-            assert steered.data["mode"] == "steered"
+            assert steered.data["mode"] == "steered" and "notice" not in steered.data
+
             release_step1.set()
-            await _wait_until(lambda: not manager.has_active(scope_a.key))
+            await _wait_until(lambda: rec.state == "completed")
+            # 关键断言：同批两个工具全部执行，未取消 step 2
+            assert executed_steps == [1, 2]
+            second_text = json.dumps(seen_bodies[1], ensure_ascii=False)
+            assert "顺便核对第三项" in second_text and "子代理(sub_peer01)" in second_text
 
-            # 第 2 次模型请求中收到了实时注入的纠偏指令
-            assert "别看测试目录，重点看核心模块" in seen_sub_bodies[1]
-            assert wakes[-1][0] == "completed"
+            # 跨会话隔离
+            cross = await registry.execute(ctx_b, "subagent__inspect", {"subagent_id": rec.id})
+            assert cross.status == "error" and cross.error_type == "SubagentNotFound"
 
-            # inspect 脱敏且隐藏推理与 base64，并支持 report_offset
-            inspected = await registry.execute(
-                ctx_a, "subagent__inspect", {"subagent_id": sub_id, "report_offset": 6}
-            )
-            assert inspected.status == "ok" and isinstance(inspected.data, dict)
-            dumped = json.dumps(inspected.data, ensure_ascii=False)
-            assert "HIDDEN_REASONING" not in dumped
-            assert "SECRET_INLINE_DATA" not in dumped
-            assert "base64://[内嵌数据已省略]" in dumped
-            assert str(inspected.data["report_chunk"]).startswith("A" * 10)
-
-            # 已结束后通过 subagent__send 原上下文续跑
+            # 续跑未传 extra_steps：继承会话 default_max_steps (73)，而非硬编码 40
             resumed = await registry.execute(
-                ctx_a,
-                "subagent__send",
-                {"subagent_id": sub_id, "message": "再补充确认下边界条件", "extra_steps": 10},
+                ctx_a, "subagent__send", {"subagent_id": rec.id, "message": "继续补充"}
             )
             assert resumed.status == "ok" and isinstance(resumed.data, dict)
-            assert resumed.data["mode"] == "resumed"
-            await _wait_until(lambda: not manager.has_active(scope_a.key))
-            assert "再补充确认下边界条件" in seen_sub_bodies[2]
-            assert "第一轮结论_" in seen_sub_bodies[2]
-            assert wakes[-1][0] == "completed"
-            assert "续跑第二轮结论" in wakes[-1][1]
+            assert resumed.data["mode"] == "resumed" and resumed.data["max_steps"] == 73
+            await _wait_until(lambda: rec.state == "completed")
+            assert rec.report == "续跑完成"
+
+            # 主会话重置后拒绝续跑
+            current_sid = "sess-2"
+            denied = await registry.execute(
+                ctx_a, "subagent__send", {"subagent_id": rec.id, "message": "旧会话续跑"}
+            )
+            assert denied.status == "error" and denied.error_type == "SubagentBusy"
+        finally:
+            release_step1.set()
+            await manager.close()
+
+
+async def test_step_limit_keeps_reasoning_effort_hard_timeout_and_error_only_loop_guard(
+    tmp_path: Path,
+) -> None:
+    store = make_store(tmp_path)
+    store.settings.providers["test"].protocol = "responses"
+    store.settings.providers["test"].stream = False
+    store.settings.groups["a"].policy.categories["subagent"] = True
+
+    registry = ToolRegistry(lambda: store.settings)
+
+    async def ok_poll(_ctx: ToolContext, _args: JsonObject) -> ToolResult:
+        return ToolResult.success({"status": "running"})
+
+    async def fail_op(_ctx: ToolContext, _args: JsonObject) -> ToolResult:
+        return ToolResult.failure("boom", "BoomError")
+
+    async def slow_op(_ctx: ToolContext, _args: JsonObject) -> ToolResult:
+        await asyncio.sleep(5.0)
+        return ToolResult.success({"never": True})
+
+    registry.add(ToolDefinition("ok_poll", "轮询", "messages", json_binding(schema(Empty), ok_poll), concurrency_safe=True))
+    registry.add(ToolDefinition("fail_op", "必败", "messages", json_binding(schema(Empty), fail_op)))
+    registry.add(ToolDefinition("slow_op", "超时", "messages", json_binding(schema(Empty), slow_op)))
+
+    bodies: list[JsonObject] = []
+    mode = "ok_loop"
+    call_idx = 0
+
+    def transport_fn(request: httpx.Request) -> httpx.Response:
+        nonlocal call_idx
+        call_idx += 1
+        body = json.loads(request.content)
+        bodies.append(body)
+        if mode == "ok_loop":
+            # 第 7 次为无工具收尾请求（max_steps=6）
+            if not body.get("tools"):
+                return httpx.Response(200, json=answer("responses", "收尾汇总"))
+            return httpx.Response(
+                200,
+                json={
+                    "output": [
+                        {
+                            "type": "function_call",
+                            "call_id": f"ok-{call_idx}",
+                            "name": "ok_poll",
+                            "arguments": "{}",
+                        }
+                    ]
+                },
+            )
+        if mode == "unlimited":
+            if call_idx <= 3:
+                return httpx.Response(
+                    200,
+                    json={
+                        "output": [
+                            {"type": "function_call", "call_id": f"u-{call_idx}", "name": "ok_poll", "arguments": "{}"}
+                        ]
+                    },
+                )
+            return httpx.Response(200, json=answer("responses", "不限步数完成"))
+        if mode == "err_loop":
+            if call_idx <= 11:
+                return httpx.Response(
+                    200,
+                    json={
+                        "output": [
+                            {"type": "function_call", "call_id": f"e-{call_idx}", "name": "fail_op", "arguments": "{}"}
+                        ]
+                    },
+                )
+            return httpx.Response(200, json=answer("responses", "失败拦截后结束"))
+        return httpx.Response(
+            200,
+            json={"output": [{"type": "function_call", "call_id": "sl-1", "name": "slow_op", "arguments": "{}"}]},
+        )
+
+    scope = ConversationScope(bot_id="bot", kind="group", peer_id="a")
+    ctx = ToolContext(scope=scope, turn_id="t1", napcat=Bot())
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport_fn)) as client:
+        manager = SubagentManager(
+            lambda: store, registry, session_factory=lambda *a: ModelSession(*a, client=client)
+        )
+        try:
+            # 1. 达步数上限：不剥离 reasoning_effort、无步数催促、无成功调用 LoopGuard 训斥
+            rec = manager.spawn(ctx, SpawnSubagentInput(task="轮询", max_steps=6, reasoning_effort="high"))
+            await _wait_until(lambda: rec.state == "step_limit")
+            assert rec.report == "收尾汇总"
+            assert bodies[-1].get("reasoning") == {"effort": "high"}
+            all_text = json.dumps(bodies, ensure_ascii=False)
+            assert "循环提醒" not in all_text and "循环警告" not in all_text
+            assert "步数提醒" not in all_text
+            # 精简 action_state（仅保留 3 个核心字段，无 14 字段冗余）
+            assert rec.model is not None
+            assert rec.model.action_state == {
+                "subagent_id": rec.id,
+                "step": 6,
+                "max_steps": 6,
+            }
+            assert "remaining_steps" not in all_text
+
+            # 2. max_steps=0 不限步数
+            mode, call_idx = "unlimited", 0
+            rec_u = manager.spawn(ctx, SpawnSubagentInput(task="不限步", max_steps=0))
+            await _wait_until(lambda: rec_u.state == "completed")
+            assert rec_u.steps == 4 and rec_u.report == "不限步数完成"
+
+            # 3. 连续 10 次相同失败调用触发熔断拦截
+            mode, call_idx = "err_loop", 0
+            bodies.clear()
+            rec_e = manager.spawn(ctx, SpawnSubagentInput(task="连续失败", max_steps=20))
+            await _wait_until(lambda: rec_e.state == "completed")
+            assert "RepeatedToolCallBlocked" in json.dumps(bodies[-1], ensure_ascii=False)
+
+            # 4. asyncio.timeout 硬超时
+            mode, call_idx = "timeout", 0
+            store.settings.groups["a"].subagent.default_timeout_seconds = 30.0
+            rec_t = manager.spawn(ctx, SpawnSubagentInput(task="慢命令"))
+            # 改为短超时以秒级验证硬超时
+            assert rec_t.task_handle is not None
+            await manager.cancel(rec_t.id)
+            rec_t2 = manager.spawn(ctx, SpawnSubagentInput(task="慢命令2"))
+            rec_t2.timeout_seconds = 0.08
+            # 重新以 0.08s 超时启动
+            if rec_t2.task_handle is not None:
+                rec_t2.task_handle.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await rec_t2.task_handle
+            rec_t2.cancel_requested = False
+            rec_t2.state = "queued"
+            rec_t2.run_generation += 1
+            manager.schedule()
+            await _wait_until(lambda: rec_t2.state == "timeout")
+            assert "超时" in rec_t2.error or "上限" in rec_t2.error
         finally:
             await manager.close()
 
 
-async def test_subagent_step_limit_wrapup_readonly_loop_guard_and_watchdog(tmp_path: Path) -> None:
+async def test_lossless_report_pagination_spill_and_finished_count_trim(tmp_path: Path) -> None:
     store = make_store(tmp_path)
     store.settings.providers["test"].protocol = "chat_completions"
     store.settings.providers["test"].stream = False
     store.settings.groups["a"].policy.categories["subagent"] = True
     registry = ToolRegistry(lambda: store.settings)
 
-    async def step_read(_ctx: ToolContext, args: _StepArg) -> ToolResult:
-        return ToolResult.success({"val": args.n})
+    long_task = "T" * 4_500
+    long_report = "".join(f"[{i:05d}]" for i in range(10_000))  # 70,000 chars
 
-    stall_entered = asyncio.Event()
-    never_finish = asyncio.Event()
-
-    async def hang_tool(_ctx: ToolContext, _args: JsonObject) -> ToolResult:
-        stall_entered.set()
-        await never_finish.wait()
-        return ToolResult.success()
-
-    registry.add(
-        ToolDefinition(
-            "work__read",
-            "只读查询",
-            "messages",
-            model_binding(_StepArg, step_read),
-            concurrency_safe=True,
-        )
-    )
-    registry.add(
-        ToolDefinition("work__hang", "阻塞工具", "messages", json_binding(schema(Empty), hang_tool))
-    )
+    def transport_fn(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=answer("chat_completions", long_report))
 
     scope = ConversationScope(bot_id="bot", kind="group", peer_id="a")
-    ctx = ToolContext(scope=scope, turn_id="t1", napcat=Bot())
+    spill = OutputSpillStore()
+    ctx = ToolContext(scope=scope, turn_id="t-rep", napcat=Bot(), spill_store=spill)
 
-    # 1. 步数耗尽时强制无工具收尾（不丢弃已有调研）
-    wrap_bodies: list[JsonObject] = []
-    wrap_step = 0
-
-    def wrap_transport(request: httpx.Request) -> httpx.Response:
-        nonlocal wrap_step
-        wrap_step += 1
-        body = json.loads(request.content)
-        wrap_bodies.append(body)
-        if wrap_step <= 5:
-            return httpx.Response(
-                200, json=_chat_tool_call(f"w{wrap_step}", "work__read", {"n": wrap_step})
-            )
-        # 第 6 次强制收尾调用不允许再带 tools
-        assert body.get("tools") == []
-        return httpx.Response(200, json=answer("chat_completions", "阶段性汇总：已查完前 5 项"))
-
-    wakes: list[tuple[str, str]] = []
-
-    async def on_wake(
-        _s: ConversationScope, _sid: str, _eid: str, etype: str, _t: str, text: str
-    ) -> bool:
-        wakes.append((etype, text))
-        return True
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(wrap_transport)) as client:
-        mgr = SubagentManager(
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport_fn)) as client:
+        manager = SubagentManager(
             lambda: store,
             registry,
-            session_factory=lambda *args: ModelSession(*args, client=client),
-            on_wake=on_wake,
+            session_factory=lambda *a: ModelSession(*a, client=client),
+            max_retained=2,
         )
-        for tool in subagent_tools(mgr):
-            registry.add(tool)
+        for t in subagent_tools(manager):
+            registry.add(t)
         try:
-            res = await registry.execute(
-                ctx, "subagent__spawn", {"task": "多步探索", "max_steps": 5}
-            )
-            assert res.status == "ok" and isinstance(res.data, dict)
-            sub_id = str(res.data["subagent_id"])
-            await _wait_until(lambda: not mgr.has_active(scope.key))
-            rec = mgr.records[sub_id]
-            assert rec.state == "step_limit"
-            assert rec.report == "阶段性汇总：已查完前 5 项"
-            assert wakes[-1][0] == "step_limit"
-            assert "阶段性汇总：已查完前 5 项" in wakes[-1][1]
+            rec = manager.spawn(ctx, SpawnSubagentInput(title="长报告", task=long_task))
+            await _wait_until(lambda: rec.state == "completed")
+            assert not hasattr(rec, "measure")
+
+            # format_wakeup 在 completed 与 timeout 下均使用完整 DEFAULT_REPORT_LIMIT 并带续读 offset
+            wake_ok = format_wakeup(rec, "completed")
+            wake_to = format_wakeup(rec, "timeout")
+            assert f"report_offset={DEFAULT_REPORT_LIMIT}" in wake_ok
+            assert f"report_offset={DEFAULT_REPORT_LIMIT}" in wake_to
+            assert long_report[:DEFAULT_REPORT_LIMIT] in wake_to
+
+            # subagent__inspect 返回完整 task，支持 report_offset + report_limit 完整拼回，并产出 report_spill_id
+            assembled = []
+            offset = 0
+            first_spill_id = ""
+            while True:
+                res = await registry.execute(
+                    ctx,
+                    "subagent__inspect",
+                    {"subagent_id": rec.id, "report_offset": offset, "report_limit": 25_000},
+                )
+                assert res.status == "ok" and isinstance(res.data, dict)
+                assert res.data["task"] == long_task
+                assembled.append(str(res.data["report_chunk"]))
+                if offset == 0:
+                    first_spill_id = str(res.data.get("report_spill_id") or "")
+                if not res.data["report_has_more"]:
+                    assert res.data["report_next_offset"] is None
+                    break
+                next_off = res.data["report_next_offset"]
+                assert isinstance(next_off, int)
+                offset = next_off
+            assert "".join(assembled) == long_report
+            assert first_spill_id
+            sp_entry = spill.get(first_spill_id)
+            assert sp_entry is not None and sp_entry.content == long_report
+
+            # 已完成记录条数上限淘汰（max_retained=2）
+            r2 = manager.spawn(ctx, SpawnSubagentInput(title="二号", task="t2"))
+            await _wait_until(lambda: r2.state == "completed")
+            r3 = manager.spawn(ctx, SpawnSubagentInput(title="三号", task="t3"))
+            await _wait_until(lambda: r3.state == "completed")
+            assert rec.id not in manager.records
+            assert set(manager.records.keys()) == {r2.id, r3.id}
         finally:
-            await mgr.close()
-
-    # 2. 连续重复失败会触发循环熔断拦截（同时允许正常成功轮询仅收到提醒不硬杀）
-    async def step_fail(_ctx: ToolContext, _req: _StepArg) -> ToolResult:
-        return ToolResult.failure("持续故障", "FixedError")
-
-    registry2 = ToolRegistry(lambda: store.settings)
-    registry2.add(
-        ToolDefinition(
-            "work__fail",
-            "重复失败查询",
-            "messages",
-            model_binding(_StepArg, step_fail),
-            concurrency_safe=True,
-        )
-    )
-    loop_step = 0
-    loop_payloads: list[str] = []
-
-    def loop_transport(request: httpx.Request) -> httpx.Response:
-        nonlocal loop_step
-        loop_step += 1
-        loop_payloads.append(request.content.decode("utf-8"))
-        if loop_step <= 10:
-            return httpx.Response(
-                200, json=_chat_tool_call(f"lp{loop_step}", "work__fail", {"n": 1})
-            )
-        return httpx.Response(200, json=answer("chat_completions", "已停止重复调用"))
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(loop_transport)) as client:
-        mgr2 = SubagentManager(
-            lambda: store,
-            registry2,
-            session_factory=lambda *args: ModelSession(*args, client=client),
-        )
-        for tool in subagent_tools(mgr2):
-            registry2.add(tool)
-        try:
-            res = await registry2.execute(
-                ctx, "subagent__spawn", {"task": "重复失败测试", "max_steps": 15}
-            )
-            assert res.status == "ok" and isinstance(res.data, dict)
-            await _wait_until(lambda: not mgr2.has_active(scope.key))
-            assert "RepeatedToolCallBlocked" in loop_payloads[-1]
-        finally:
-            await mgr2.close()
-
-    # 3. 看门狗停滞告警 + 总时长硬超时
-    watch_wakes: list[tuple[str, str]] = []
-
-    async def on_watch_wake(
-        _s: ConversationScope, _sid: str, _eid: str, etype: str, _t: str, text: str
-    ) -> bool:
-        watch_wakes.append((etype, text))
-        return True
-
-    def hang_transport(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json=_chat_tool_call("h1", "work__hang", {}))
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(hang_transport)) as client:
-        mgr3 = SubagentManager(
-            lambda: store,
-            registry,
-            session_factory=lambda *args: ModelSession(*args, client=client),
-            on_wake=on_watch_wake,
-            stall_notice_seconds=0.05,
-            watchdog_poll_seconds=0.02,
-        )
-        try:
-            req = SpawnSubagentInput.model_construct(
-                task="会卡死的任务",
-                title="卡死测试",
-                context_hint="",
-                max_steps=10,
-                timeout_seconds=0.16,
-                check_in_seconds=None,
-            )
-            rec = mgr3.spawn(ctx, req)
-            await asyncio.wait_for(stall_entered.wait(), 1.0)
-            await _wait_until(lambda: not mgr3.has_active(scope.key), timeout=2.0)
-            assert rec.state == "timeout"
-            event_types = [ev[0] for ev in watch_wakes]
-            assert "stall_warning" in event_types
-            assert event_types[-1] == "timeout"
-        finally:
-            await mgr3.close()
+            await manager.close()
 
 
-async def test_parallel_subagent_workspace_cancel_isolation_and_reset_cleanup(
-    tmp_path: Path,
-) -> None:
+async def test_parallel_workspace_cancel_live_napcat_and_reset_cleanup(tmp_path: Path) -> None:
     work_dir = tmp_path / "ws"
     work_dir.mkdir()
     store = make_store(tmp_path)
@@ -722,30 +955,55 @@ async def test_parallel_subagent_workspace_cancel_isolation_and_reset_cleanup(
     for t in workspace_tools(ws_service):
         registry.add(t)
 
+    # 验证 _LiveNapCat 动态解析新连接
+    calls_log: list[str] = []
+
+    class TaggedBot:
+        def __init__(self, label: str) -> None:
+            self.label = label
+
+        async def call(
+            self, action: str, params: JsonObject, *, timeout: float | None = None
+        ) -> JsonValue:
+            calls_log.append(f"{self.label}:{action}")
+            return {"ok": True}
+
+    active_bot = TaggedBot("old")
+
+    async def ping_napcat(ctx: ToolContext, _args: JsonObject) -> ToolResult:
+        await ctx.napcat.call("get_status", {})
+        return ToolResult.success({"ok": True})
+
+    registry.add(
+        ToolDefinition("qq__ping_status", "ping", "messages", json_binding(schema(Empty), ping_napcat), concurrency_safe=True)
+    )
+
     def transport_fn(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
-        if "主会话派生的后台子代理" not in str(body["messages"][0]["content"]):
-            return httpx.Response(200, json=answer("chat_completions", SILENT_RESPONSE))
+        if "你是后台子代理" not in str(body["messages"][0]["content"]):
+            return httpx.Response(200, json=answer("chat_completions", "done"))
         text = json.dumps(body, ensure_ascii=False)
+        if "PING_TEST" in text:
+            if len(body["messages"]) <= 3:
+                return httpx.Response(200, json=_chat_tool_calls(("p1", "qq__ping_status", {})))
+            return httpx.Response(200, json=answer("chat_completions", "ping ok"))
         if len(body["messages"]) <= 3:
             cmd = "cmd_a" if "TASK_A" in text else "cmd_b"
             return httpx.Response(
-                200, json=_chat_tool_call(f"exec-{cmd}", "workspace__exec", {"command": cmd})
+                200, json=_chat_tool_calls((f"exec-{cmd}", "workspace__exec", {"command": cmd}))
             )
         return httpx.Response(200, json=answer("chat_completions", "命令执行完毕"))
 
     scope = ConversationScope(bot_id="bot", kind="group", peer_id="a")
     async with httpx.AsyncClient(transport=httpx.MockTransport(transport_fn)) as client:
         runtime = AgentRuntime(
-            store,
-            registry,
-            FakeHub(),
-            session_factory=lambda *args: ModelSession(*args, client=client),
+            store, registry, FakeHub(), session_factory=lambda *a: ModelSession(*a, client=client)
         )
         manager = SubagentManager(
             lambda: store,
             registry,
-            session_factory=lambda *args: ModelSession(*args, client=client),
+            session_factory=lambda *a: ModelSession(*a, client=client),
+            get_napcat=lambda _bot_id: active_bot,
             on_wake=runtime.wake_subagent,
             on_record=runtime.record,
             get_parent_session_id=runtime.session_id_for,
@@ -754,7 +1012,6 @@ async def test_parallel_subagent_workspace_cancel_isolation_and_reset_cleanup(
         for t in subagent_tools(manager):
             registry.add(t)
 
-        # 建立主会话对象以测试 reset 行为
         await runtime.receive(
             Message(
                 scope=scope,
@@ -767,29 +1024,27 @@ async def test_parallel_subagent_workspace_cancel_isolation_and_reset_cleanup(
             )
         )
         await _wait_until(lambda: scope.key not in runtime.workers)
-        ctx = ToolContext(scope=scope, turn_id="t-parent", napcat=Bot())
+        ctx = ToolContext(scope=scope, turn_id="t-parent", napcat=active_bot)
         try:
-            r_a = await registry.execute(
-                ctx, "subagent__spawn", {"title": "任务A", "task": "TASK_A"}
-            )
-            r_b = await registry.execute(
-                ctx, "subagent__spawn", {"title": "任务B", "task": "TASK_B"}
-            )
+            # 切换连接后应走新连接
+            active_bot = TaggedBot("reconnected")
+            p_rec = manager.spawn(ctx, SpawnSubagentInput(title="Ping", task="PING_TEST"))
+            await _wait_until(lambda: p_rec.state == "completed")
+            assert calls_log == ["reconnected:get_status"]
+
+            r_a = await registry.execute(ctx, "subagent__spawn", {"title": "任务A", "task": "TASK_A"})
+            r_b = await registry.execute(ctx, "subagent__spawn", {"title": "任务B", "task": "TASK_B"})
             assert r_a.status == "ok" and isinstance(r_a.data, dict)
             assert r_b.status == "ok" and isinstance(r_b.data, dict)
             id_a, id_b = str(r_a.data["subagent_id"]), str(r_b.data["subagent_id"])
             await asyncio.wait_for(both_started.wait(), 2.0)
 
-            # 取消子代理 A 只终止 cmd_a，绝不误杀子代理 B 的 cmd_b！
             cancel_a = await registry.execute(
                 ctx, "subagent__cancel", {"subagent_id": id_a, "reason": "跑偏"}
             )
-            assert cancel_a.status == "ok"
-            assert manager.records[id_a].state == "cancelled"
-            assert set(terminated) == {"cmd_a"} and "cmd_b" not in terminated
-            assert manager.records[id_b].active is True
+            assert cancel_a.status == "ok" and manager.records[id_a].state == "cancelled"
+            assert set(terminated) == {"cmd_a"} and manager.records[id_b].active
 
-            # 有活跃子代理时 reset(stop=False) 应拒绝；reset(stop=True) 应清理全部子代理
             with pytest.raises(SessionBusy):
                 await runtime.reset(scope.key, stop=False)
             await runtime.reset(scope.key, stop=True)
@@ -802,7 +1057,7 @@ async def test_parallel_subagent_workspace_cancel_isolation_and_reset_cleanup(
             await ws_service.close()
 
 
-async def test_subagent_skills_catalog_and_deferred_readonly_tool_search(tmp_path: Path) -> None:
+async def test_subagent_skills_catalog_and_readonly_deferred_tool_isolation(tmp_path: Path) -> None:
     store = make_store(tmp_path)
     store.settings.providers["test"].protocol = "chat_completions"
     store.settings.providers["test"].stream = False
@@ -810,7 +1065,7 @@ async def test_subagent_skills_catalog_and_deferred_readonly_tool_search(tmp_pat
     store.settings.groups["a"].policy.categories["subagent"] = True
     store.save_file(
         "skills/repo-audit.md",
-        "---\nname: repo-audit\ndescription: 仓库源码审计规范\n---\n先查分支再读核心入口。\n",
+        "---\nname: repo-audit\ndescription: 仓库源码审计规范\n---\n先查分支再读入口。\n",
         expected_sha=None,
     )
 
@@ -850,43 +1105,35 @@ async def test_subagent_skills_catalog_and_deferred_readonly_tool_search(tmp_pat
         step += 1
         body = json.loads(request.content)
         seen_bodies.append(body)
-        if step == 1:
-            return httpx.Response(200, json=_chat_tool_call("s1", "qq__search_tools", {}))
+        if step == 1 and "qq__search_tools" in _tool_names(body):
+            return httpx.Response(200, json=_chat_tool_calls(("s1", "qq__search_tools", {})))
         return httpx.Response(200, json=answer("chat_completions", "检索完成"))
 
     scope = ConversationScope(bot_id="bot", kind="group", peer_id="a")
     ctx = ToolContext(scope=scope, turn_id="t1", napcat=Bot())
     async with httpx.AsyncClient(transport=httpx.MockTransport(transport_fn)) as client:
         manager = SubagentManager(
-            lambda: store,
-            registry,
-            session_factory=lambda *args: ModelSession(*args, client=client),
+            lambda: store, registry, session_factory=lambda *a: ModelSession(*a, client=client)
         )
         for t in subagent_tools(manager):
             registry.add(t)
         try:
-            res = await registry.execute(ctx, "subagent__spawn", {"task": "查找可用工具和技能"})
+            res = await registry.execute(ctx, "subagent__spawn", {"task": "查工具和技能"})
             assert res.status == "ok"
             await _wait_until(lambda: not manager.has_active(scope.key))
-            first_json = json.dumps(seen_bodies[0], ensure_ascii=False)
-            assert "可用技能目录" in first_json and "repo-audit" in first_json
-            tools_raw = seen_bodies[0].get("tools")
-            assert isinstance(tools_raw, list)
-            first_tools = [
-                fn["name"]
-                for item in tools_raw
-                if isinstance(item, dict) and isinstance(fn := item.get("function"), dict)
-            ]
-            assert "qq__search_tools" in first_tools
-            # 第二步结果中只解锁只读扩展工具，绝不暴露群管写入工具
-            second_json = json.dumps(seen_bodies[1], ensure_ascii=False)
-            assert "qq__get_extra_info" in second_json
-            assert "qq__ban_extra_user" not in second_json
+            assert "可用技能目录" in json.dumps(seen_bodies[0], ensure_ascii=False)
+            assert "repo-audit" in json.dumps(seen_bodies[0], ensure_ascii=False)
+            first_tools = _tool_names(seen_bodies[0])
+            assert "qq__ban_extra_user" not in first_tools
+            if "qq__get_extra_info" not in first_tools:
+                second_json = json.dumps(seen_bodies[1], ensure_ascii=False)
+                assert "qq__get_extra_info" in second_json
+                assert "qq__ban_extra_user" not in second_json
         finally:
             await manager.close()
 
 
-def test_subagent_web_api_detail_version_steer_resume_and_cancel(tmp_path: Path) -> None:
+def test_subagent_web_api_detail_version_send_and_cancel(tmp_path: Path) -> None:
     store = make_store(tmp_path)
     store.settings.providers["test"].protocol = "chat_completions"
     store.settings.providers["test"].stream = False
@@ -899,29 +1146,22 @@ def test_subagent_web_api_detail_version_steer_resume_and_cancel(tmp_path: Path)
 
     app = create_app(store.path, connect_mcp=False)
     scope = ConversationScope(bot_id="bot", kind="group", peer_id="a")
-
     step_no = 0
-    seen_texts: list[str] = []
 
-    def transport_fn(request: httpx.Request) -> httpx.Response:
+    def transport_fn(_request: httpx.Request) -> httpx.Response:
         nonlocal step_no
         step_no += 1
-        seen_texts.append(request.content.decode("utf-8"))
-        if step_no == 1:
-            return httpx.Response(200, json=answer("chat_completions", "控制台可见的初轮结论"))
-        return httpx.Response(200, json=answer("chat_completions", "管理员续跑后的补充结论"))
+        text = "初轮结论" if step_no == 1 else "管理员续跑结论"
+        return httpx.Response(200, json=answer("chat_completions", text))
 
     with TestClient(app) as client:
         mock_http = httpx.AsyncClient(transport=httpx.MockTransport(transport_fn))
-        app.state.runtime.session_factory = lambda *args: ModelSession(*args, client=mock_http)
-
-        # 启动一个子代理并等待其完成
+        app.state.runtime.session_factory = lambda *a: ModelSession(*a, client=mock_http)
         sub_ctx = ToolContext(scope=scope, turn_id="t-web", napcat=Bot())
 
         async def _spawn_and_wait() -> str:
             rec = app.state.subagents.spawn(
-                sub_ctx,
-                SpawnSubagentInput(title="控制台观测测试", task="测试 WebUI 子代理接口"),
+                sub_ctx, SpawnSubagentInput(title="控制台观测", task="测试 WebUI 接口")
             )
             if rec.task_handle is not None:
                 await rec.task_handle
@@ -929,33 +1169,27 @@ def test_subagent_web_api_detail_version_steer_resume_and_cancel(tmp_path: Path)
 
         sub_id = client.portal.call(_spawn_and_wait) if client.portal else ""
         assert sub_id.startswith("sub_")
+        assert any(item["subagent_id"] == sub_id for item in app.state.subagents.snapshot())
 
-        # 1. /api/runtime 包含 subagents 列表
-        rt = client.get("/api/runtime").json()
-        assert any(item["subagent_id"] == sub_id for item in rt["subagents"])
-
-        # 2. /api/subagents/detail 返回投影条目（含 task 与 assistant）且支持 since 增量缓存
         detail = client.get("/api/subagents/detail", params={"id": sub_id}).json()
         assert detail["subagent_id"] == sub_id
-        assert detail["state"] == "completed"
-        assert detail["report"] == "控制台可见的初轮结论"
+        assert detail["parent_subagent_id"] == "" and detail["depth"] == 0
+        assert detail["state"] == "completed" and detail["report"] == "初轮结论"
+        assert REMOVED_SUMMARY_KEYS.isdisjoint(detail.keys())
+        assert "checkpoints" not in detail and "blackboard" not in detail
         kinds = [entry["kind"] for entry in detail["entries"]]
-        assert (
-            "system" in kinds and "task" in kinds and "assistant" in kinds and "boundary" in kinds
-        )
+        assert {"system", "task", "assistant"} <= set(kinds)
 
         cached = client.get(
             "/api/subagents/detail", params={"id": sub_id, "since": detail["version"]}
         ).json()
         assert cached["entries"] is None
 
-        # 3. 管理员通过 /api/subagents/send 续跑子代理
         resumed = client.post(
             "/api/subagents/send",
-            json={"subagent_id": sub_id, "message": "请再核对一下细节", "extra_steps": 8},
+            json={"subagent_id": sub_id, "message": "核对细节", "extra_steps": 8},
         )
-        assert resumed.status_code == 200
-        assert resumed.json()["mode"] == "resumed"
+        assert resumed.status_code == 200 and resumed.json()["mode"] == "resumed"
 
         async def _wait_resumed() -> None:
             rec = app.state.subagents.records[sub_id]
@@ -966,13 +1200,9 @@ def test_subagent_web_api_detail_version_steer_resume_and_cancel(tmp_path: Path)
             client.portal.call(_wait_resumed)
 
         after = client.get("/api/subagents/detail", params={"id": sub_id}).json()
-        assert after["state"] == "completed"
-        assert after["report"] == "管理员续跑后的补充结论"
-        assert any(
-            entry["kind"] == "steer" and entry.get("resume") is True for entry in after["entries"]
-        )
+        assert after["state"] == "completed" and after["report"] == "管理员续跑结论"
+        assert any(e["kind"] == "steer" and e.get("resume") is True for e in after["entries"])
 
-        # 4. 不存在的子代理返回 404
         assert client.get("/api/subagents/detail", params={"id": "sub_missing"}).status_code == 404
         assert (
             client.post("/api/subagents/cancel", json={"subagent_id": "sub_missing"}).status_code
