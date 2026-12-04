@@ -1,4 +1,4 @@
-"""只输出诊断元信息，不转储聊天、工具正文或推理内容。"""
+"""诊断日志与上游错误摘要脱敏：保留真实报错原因，剥离密钥、凭据与内嵌数据。"""
 
 import json
 import logging
@@ -9,48 +9,78 @@ from pathlib import Path
 
 from .contracts import JsonObject
 
+_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}"), r"\1 [REDACTED]"),
+    (
+        re.compile(r"\b(?:sk-[A-Za-z0-9_-]{12,}|AIza[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{12,})"),
+        "[REDACTED]",
+    ),
+    (
+        re.compile(
+            r"(?i)([?&](?:api[_-]?key|apikey|key|token|access[_-]?token|secret|password)=)[^&\s\"'<>]+"
+        ),
+        r"\1[REDACTED]",
+    ),
+    (re.compile(r"(https?://)([^:@/\s]+:[^@/\s]+)@"), r"\1[REDACTED]@"),
+    (
+        re.compile(
+            r"(?i)\b((?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|authorization|x-goog-api-key|x-api-key)\s*[:=]\s*[\"']?)[A-Za-z0-9._~+/=-]{8,}"
+        ),
+        r"\1[REDACTED]",
+    ),
+    (
+        re.compile(r"(data:[\w.+-]+/[\w.+-]+;base64,)[A-Za-z0-9+/=_-]{24,}"),
+        r"\1[REDACTED]",
+    ),
+)
+_SAFE_CODE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+_SAFE_PARAM_RE = re.compile(r"^[A-Za-z0-9_.\[\]-]{1,100}$")
+_ERROR_MESSAGE_MAX_CHARS = 300
 
-def remote_error_metadata(data: JsonObject) -> str:
-    """仅提取协议错误类别与已知请求字段，不回显服务端正文或参数值。"""
+
+def sanitize_error_message(text: str, *, max_chars: int = _ERROR_MESSAGE_MAX_CHARS) -> str:
+    """脱敏上游错误文本中的密钥/Token/内嵌 base64 并做长度收口。"""
+    cleaned = " ".join(text.split())
+    if not cleaned:
+        return ""
+    for pattern, repl in _SECRET_PATTERNS:
+        cleaned = pattern.sub(repl, cleaned)
+    if max_chars > 0 and len(cleaned) > max_chars:
+        return cleaned[:max_chars].rstrip() + "…"
+    return cleaned
+
+
+def remote_error_metadata(data: JsonObject, *, max_message_chars: int = _ERROR_MESSAGE_MAX_CHARS) -> str:
+    """提取协议错误码、字段名及脱敏后的 error.message 摘要，供排障日志与模型决策使用。"""
     error = data.get("error")
+    if isinstance(error, str):
+        return sanitize_error_message(error, max_chars=max_message_chars)
     if not isinstance(error, dict):
         return ""
-    codes = {
-        "invalid_request_error",
-        "invalid_request",
-        "invalid_argument",
-        "invalid_value",
-        "authentication_error",
-        "unauthenticated",
-        "permission_error",
-        "permission_denied",
-        "rate_limit_exceeded",
-        "rate_limited",
-        "too_many_requests",
-        "resource_exhausted",
-        "insufficient_quota",
-        "quota_exceeded",
-        "daily_limit_exceeded",
-        "billing_hard_limit_reached",
-        "model_not_found",
-        "unsupported_parameter",
-        "content_filter",
-        "content_policy_violation",
-        "server_error",
-        "overloaded_error",
-    }
-    parts = [
-        lowered
-        for key in ("code", "type")
-        if isinstance(value := error.get(key), str) and (lowered := value.strip().lower()) in codes
-    ]
+    parts: list[str] = []
+    seen_lower: set[str] = set()
+    for key in ("code", "type"):
+        value = error.get(key)
+        if isinstance(value, str):
+            stripped = value.strip()
+            lowered = stripped.lower()
+            if (
+                stripped
+                and lowered not in ("error", "failed")
+                and _SAFE_CODE_RE.fullmatch(stripped)
+                and lowered not in seen_lower
+            ):
+                seen_lower.add(lowered)
+                parts.append(lowered)
     param = error.get("param")
-    if isinstance(param, str) and re.fullmatch(
-        r"(?:model|messages|input|tools|reasoning|reasoning_effort|store)(?:[.\[\]A-Za-z0-9_]{0,100})",
-        param,
-    ):
-        parts.append("字段 " + param)
-    return "；".join(dict.fromkeys(parts))
+    if isinstance(param, str) and _SAFE_PARAM_RE.fullmatch(param.strip()):
+        parts.append("字段 " + param.strip())
+    raw_message = error.get("message")
+    if isinstance(raw_message, str):
+        summary = sanitize_error_message(raw_message, max_chars=max_message_chars)
+        if summary and summary.lower() not in seen_lower:
+            parts.append(summary)
+    return "；".join(parts)
 
 
 FIELDS = (
@@ -76,8 +106,6 @@ FIELDS = (
     "status",
     "duration_ms",
     "subagent_id",
-    "workflow_id",
-    "profile",
 )
 
 

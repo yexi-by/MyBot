@@ -168,7 +168,10 @@ async def test_same_group_reuses_history_and_tool_results_but_resets_turn_limits
                 )
             )
             field = "messages" if protocol == "chat_completions" else "input"
-            assert '"send_attempts": 0' in bodies[2][field][-1]["content"]
+            # 新轮次开始时已重置本轮发送状态且不再注入空状态/executed_calls，也不落库本轮结束记录。
+            assert "send_attempts" not in bodies[2][field][-1]["content"]
+            assert "executed_calls" not in resumed
+            assert "本轮结束记录" not in resumed
             # 当前时间只追加在每次请求最末尾的运行器状态项中，不写入固定前缀，保证跨步与跨轮缓存命中。
             for body in bodies[:4]:
                 assert "当前时间：2026-11-01 00:2" in body[field][-1]["content"]
@@ -572,7 +575,7 @@ async def test_previous_turn_input_is_compactable_and_summary_survives_next_wake
         session = ModelSession(
             ModelEndpoint(protocol=protocol, model="test", max_context_tokens=4096),
             "SYSTEM",
-            "FIRST_INPUT_" * 500,
+            "FIRST_INPUT_" * 550,
             client=client,
         )
         await session.step([])

@@ -1,4 +1,4 @@
-"""有界内存对话循环；支持同批只读并发、轮中新消息实时注入、无进展循环防卫与按需技能目录。"""
+"""有界内存对话循环；支持同批只读并发、轮中新消息实时注入、重复报错熔断与按需技能/工具目录。"""
 
 import asyncio
 import base64
@@ -54,12 +54,9 @@ logger = logging.getLogger(__name__)
 
 # 空闲会话只按容量回收，不因等待下一条消息而超时销毁。
 MAX_MESSAGE_IDS = 2048
-# 闲时压缩按固定间隔检查；同时进行的压缩数量有上限，不占用会话并发名额。
-IDLE_SCAN_SECONDS = 15
-MAX_IDLE_COMPACTIONS = 4
 MAX_PARALLEL_READ_TOOLS = 16
-REPEAT_REMINDER_THRESHOLDS = (4, 7, 10)
 REPEAT_ERROR_BLOCK_THRESHOLD = 10
+MAX_EMPTY_TRUNCATION_CONTINUES = 1
 
 
 class SessionBusy(RuntimeError):
@@ -79,15 +76,10 @@ class ConversationSession:
     knowledge: list[tuple[str, str]] = field(default_factory=list)
     skills_catalog: list[tuple[str, str]] = field(default_factory=list)
     deferred_mcp_catalog: list[tuple[str, int]] = field(default_factory=list)
+    deferred_builtin_catalog: list[tuple[str, list[str]]] = field(default_factory=list)
     updated_at: float = 0
     outcome: str = ""
     retained_bytes: int = 0
-    # 闲置维护状态机：按轮次幂等记录冷瘦身与深度压缩，失败时走退避而非永久锁死。
-    idle_trimmed_turn: int = 0
-    idle_compacted_turn: int = 0
-    idle_failures: int = 0
-    idle_retry_after: float = 0.0
-    idle_tokens: int = 0
 
     def remember(self, identifiers: list[str], *, wake: bool = False) -> None:
         for values in (self.message_ids, self.wake_ids) if wake else (self.message_ids,):
@@ -98,23 +90,17 @@ class ConversationSession:
                 values.popitem(last=False)
 
     def measure(self) -> int:
-        return (
-            len(
-                json.dumps(
-                    {
-                        "items": self.model.items if self.model else [],
-                        "knowledge": self.knowledge,
-                        "skills": self.skills_catalog,
-                    },
-                    ensure_ascii=False,
-                ).encode("utf-8")
-            )
-            + self.spill_store.total_bytes
-            + sum(
-                len(item.content) + len(item.id) + len(item.mime_type)
-                for item in self.generated_media.values()
-            )
+        """基于账本条目增量估算的轻量内存计量，避免每次全量 json.dumps(items)。"""
+        model_bytes = self.model.ledger.approx_bytes() if self.model else 0
+        meta_bytes = sum(len(p.encode("utf-8")) + len(t.encode("utf-8")) for p, t in self.knowledge)
+        meta_bytes += sum(
+            len(n.encode("utf-8")) + len(d.encode("utf-8")) for n, d in self.skills_catalog
         )
+        media_bytes = sum(
+            len(item.content) + len(item.id) + len(item.mime_type)
+            for item in self.generated_media.values()
+        )
+        return model_bytes + meta_bytes + self.spill_store.total_bytes + media_bytes
 
 
 class Hub(Protocol):
@@ -129,10 +115,6 @@ class SubagentHost(Protocol):
     def list_for_scope(
         self, scope_key: str, *, include_finished: bool = True
     ) -> list[JsonValue]: ...
-    def list_workflows_for_scope(
-        self, scope_key: str, *, include_finished: bool = True
-    ) -> list[JsonValue]: ...
-    def blackboard_for_scope(self, scope_key: str) -> JsonObject | None: ...
     async def clear_scope(self, scope_key: str) -> None: ...
 
 
@@ -162,11 +144,7 @@ class AgentRuntime:
         self.stopping: set[str] = set()
         self.seen: OrderedDict[tuple[str, str], float] = OrderedDict()
         self.sessions: OrderedDict[str, ConversationSession] = OrderedDict()
-        self.compacting: set[str] = set()
-        self.started_workers: set[str] = set()
-        self.idle_interrupts: set[str] = set()
         self.rejected_messages = 0
-        self.idle_task: asyncio.Task[None] | None = None
         self.closing = False
         self.subagents: SubagentHost | None = None
         self.read_workspace: Callable[[str], Awaitable[bytes]] | None = None
@@ -174,6 +152,12 @@ class AgentRuntime:
         self.read_media: (
             Callable[[list[JsonObject], NapCatConnection], Awaitable[MediaBatch]] | None
         ) = None
+
+    def start(self) -> None:
+        """应用生命周期兼容钩子（无后台轮询任务）。"""
+
+    def on_config_updated(self) -> None:
+        """配置热重载兼容钩子。"""
 
     def record(self, scope_key: str, kind: str, message: str, **extra: str | int) -> None:
         self.activity.append(
@@ -191,7 +175,7 @@ class AgentRuntime:
             **{
                 k: v
                 for k, v in extra.items()
-                if k in ("tool", "status", "duration_ms", "subagent_id", "workflow_id", "profile")
+                if k in ("tool", "status", "duration_ms", "subagent_id")
             },
         }
         details = " ".join(
@@ -199,7 +183,6 @@ class AgentRuntime:
             for k, v in (
                 ("tool", extra.get("tool")),
                 ("subagent", extra.get("subagent_id")),
-                ("workflow", extra.get("workflow_id")),
                 ("ms", extra.get("duration_ms")),
             )
             if v not in (None, "")
@@ -220,7 +203,6 @@ class AgentRuntime:
             "model": "模型请求",
             "subagent": "子代理模型请求",
             "compaction": "轮内压缩请求",
-            "idle_compaction": "闲时压缩请求",
         }.get(str(kind), "模型请求")
         level = (
             logging.ERROR
@@ -235,7 +217,7 @@ class AgentRuntime:
                 "retrying" if phase == "retry" else "running" if kind == "model" else "compacting"
             )
             retained = self.sessions.get(key)
-            if kind != "idle_compaction" and retained and retained.model:
+            if retained and retained.model:
                 turn["rounds"] = retained.model.request_count
         if phase == "retry":
             self.record(
@@ -294,7 +276,7 @@ class AgentRuntime:
             self.seen.popitem(last=False)
         identity = (key, message.message_id)
         retained = self.sessions.get(key)
-        if identity in self.seen or retained and message.message_id in retained.wake_ids:
+        if identity in self.seen or (retained and message.message_id in retained.wake_ids):
             return False
         if key not in self.workers and len(self.workers) >= settings.max_pending_conversations:
             self.rejected_messages += 1
@@ -309,10 +291,6 @@ class AgentRuntime:
             return False
         queue.append(message)
         self.seen[identity] = now
-        if key in self.compacting and key not in self.idle_interrupts:
-            self.idle_interrupts.add(key)
-            if key in self.started_workers:
-                self.workers[key].cancel()
         if key not in self.workers:
             self.stopping.discard(key)
             self.turns[key] = {"scope_key": key, "state": "queued", "started_at": time.time()}
@@ -380,14 +358,11 @@ class AgentRuntime:
             retained is None or retained.model is None or retained.session_id != parent_session_id
         ):
             return False
-        sender_name = (
-            "[子代理巡检]" if event_type in ("check_in", "stall_warning") else "[子代理回执]"
-        )
         sub_msg = Message(
             scope=scope,
             message_id=f"subagent:{event_id}",
             sender_id=scope.bot_id,
-            sender_name=sender_name,
+            sender_name="[子代理回执]",
             time=int(time.time()),
             segments=[{"type": "text", "data": {"text": text}}],
         )
@@ -397,68 +372,30 @@ class AgentRuntime:
                 "step_limit": "达步数上限并唤醒主会话",
                 "timeout": "超时停止并唤醒主会话",
                 "failed": "失败并唤醒主会话",
-                "skipped": "因前置依赖失败已跳过并通知主会话",
-                "check_in": "定时巡检通知主会话",
-                "stall_warning": "停滞告警唤醒主会话",
             }.get(event_type, "事件唤醒主会话")
-            subject = title if title.startswith("工作流：") else f"子代理「{title}」"
-            self.record(scope.key, "wake", f"{subject}{label}", status="ok")
+            self.record(scope.key, "wake", f"子代理「{title}」{label}", status="ok")
             return True
         return False
-
-    def _interrupt_idle(self, key: str) -> None:
-        self.idle_interrupts.discard(key)
-        self.compacting.discard(key)
-        self.record(
-            key,
-            "compaction",
-            "新消息到达，已中断闲时压缩并保留原上下文",
-            status="cancelled",
-        )
 
     async def _cleanup_worker(self, key: str) -> None:
         self.turns.pop(key, None)
         self.workers.pop(key, None)
-        self.started_workers.discard(key)
         self.stopping.discard(key)
-        self.compacting.discard(key)
-        self.idle_interrupts.discard(key)
         if self.closing:
             self.pending.pop(key, None)
         elif self.pending.get(key):
-            # 在 cancel() 退出或异常收敛间隙新到达的消息保留队列并拉起新 worker 接续，避免吞消息。
-            self.turns[key] = {
-                "scope_key": key,
-                "state": "queued",
-                "started_at": time.time(),
-            }
+            self.turns[key] = {"scope_key": key, "state": "queued", "started_at": time.time()}
             self.workers[key] = asyncio.create_task(self._worker(key))
             return
         else:
             self.pending.pop(key, None)
         await self._trim_sessions()
 
-    async def _worker(self, key: str, *, idle: bool = False) -> None:
-        # 闲时压缩占用处理位置；新唤醒只中断一次压缩，保留原文后接入排队消息。
-        compacting = idle
-        self.started_workers.add(key)
+    async def _worker(self, key: str) -> None:
         try:
-            if idle:
-                if key in self.idle_interrupts and key not in self.stopping and not self.closing:
-                    self._interrupt_idle(key)
-                else:
-                    try:
-                        await self._compact_idle(key)
-                    except asyncio.CancelledError:
-                        if key not in self.idle_interrupts or key in self.stopping or self.closing:
-                            raise
-                        if task := asyncio.current_task():
-                            task.uncancel()
-                        self._interrupt_idle(key)
-            compacting = False
             while self.pending.get(key):
                 turn = self.turns.get(key)
-                if turn is None or turn.get("idle") or turn.get("state") != "queued":
+                if turn is None or turn.get("state") != "queued":
                     self.turns[key] = {
                         "scope_key": key,
                         "state": "queued",
@@ -469,10 +406,7 @@ class AgentRuntime:
                     if batch:
                         await self._turn(batch)
         except asyncio.CancelledError:
-            if compacting:
-                self.record(key, "compaction", "闲时压缩已停止，原上下文保留", status="cancelled")
-            else:
-                self.record(key, "turn", "本轮已手动停止", status="cancelled")
+            self.record(key, "turn", "本轮已手动停止", status="cancelled")
         except Exception as exc:
             self.record(key, "error", f"会话连接或运行失败：{type(exc).__name__}", status="error")
             logger.error(
@@ -502,98 +436,6 @@ class AgentRuntime:
                 await retained.model.close()
             self.record(idle, "session", "内存容量达到上限，已回收最久未使用的空闲会话")
 
-    def start(self) -> None:
-        """启动闲时压缩检查；由应用生命周期调用。"""
-        if self.idle_task is None:
-            self.idle_task = asyncio.create_task(self._idle_loop())
-
-    async def _idle_loop(self) -> None:
-        while True:
-            await asyncio.sleep(IDLE_SCAN_SECONDS)
-            try:
-                self.compact_idle_sessions()
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.error("idle_loop_scan_failed", exc_info=True)
-
-    def compact_idle_sessions(self, now: float | None = None) -> list[str]:
-        """两阶段闲置维护：先执行零模型开销的冷缓存瘦身，满足条件时再启动闲时深度摘要。"""
-        if self.closing:
-            return []
-        now = time.time() if now is None else now
-        mono_now = time.monotonic()
-        started: list[str] = []
-        for key, retained in self.sessions.items():
-            if (
-                key in self.workers
-                or retained.model is None
-                or self._has_active_subagents(key)
-                or retained.model.ledger.has_incomplete_groups()
-                or (retained.model.turn <= 1 and retained.outcome not in ("completed", "silent"))
-            ):
-                continue
-
-            ctx_cfg = self.store.settings.conversation(retained.scope).context
-            idle_cfg = ctx_cfg.idle_compaction
-            idle_elapsed = now - retained.updated_at
-
-            # 阶段 1：冷缓存零开销无损瘦身（不发任何模型请求，保留全部人机对话原文）。
-            if (
-                ctx_cfg.cache_cold_seconds > 0
-                and idle_elapsed >= ctx_cfg.cache_cold_seconds
-                and retained.idle_trimmed_turn < retained.model.turn
-            ):
-                changed, before, after = retained.model.cold_trim(idle=True)
-                retained.idle_trimmed_turn = retained.model.turn
-                retained.idle_tokens = retained.model.idle_compactable_tokens(
-                    keep_recent_turns=idle_cfg.keep_recent_turns
-                )
-                retained.retained_bytes = retained.measure()
-                if changed:
-                    self.record(
-                        key,
-                        "compaction",
-                        f"冷缓存无损瘦身完成：{before} → {after} token",
-                        status="completed",
-                    )
-
-            # 阶段 2：闲时深度摘要压缩（闲置满 after_minutes 且可压缩对话达门槛时启动）。
-            if len(self.compacting) >= MAX_IDLE_COMPACTIONS:
-                continue
-            if (
-                not idle_cfg.enabled
-                or idle_elapsed < idle_cfg.after_minutes * 60
-                or retained.idle_compacted_turn >= retained.model.turn
-                or mono_now < retained.idle_retry_after
-            ):
-                continue
-
-            compactable = retained.model.idle_compactable_tokens(
-                keep_recent_turns=idle_cfg.keep_recent_turns
-            )
-            retained.idle_tokens = compactable
-            if compactable <= 0 or compactable < idle_cfg.min_tokens:
-                continue
-
-            compaction_endpoints = self.store.settings.compaction_endpoints(retained.scope)
-            if not compaction_endpoints or not any(
-                self.provider_coordinator.is_available(ep) for ep in compaction_endpoints
-            ):
-                continue
-
-            self.compacting.add(key)
-            self.turns[key] = {
-                "scope_key": key,
-                "state": "compacting",
-                "started_at": time.time(),
-                "idle": True,
-                "context": retained.model.context_state,
-            }
-            self.workers[key] = asyncio.create_task(self._worker(key, idle=True))
-            started.append(key)
-        return started
-
     def reset_provider_health(
         self,
         *,
@@ -602,7 +444,7 @@ class AgentRuntime:
         protocol: str = "",
         model: str = "",
     ) -> int:
-        """手动清除匹配或全部模型的熔断与失败计数，并解除受阻会话的闲时压缩退避。"""
+        """手动清除匹配或全部模型的冷却与失败计数。"""
         cleared = self.provider_coordinator.reset_circuit(
             provider=provider,
             endpoint=endpoint,
@@ -610,9 +452,6 @@ class AgentRuntime:
             model=model,
         )
         if cleared > 0:
-            for retained in self.sessions.values():
-                retained.idle_failures = 0
-                retained.idle_retry_after = 0.0
             target_parts = [part for part in (provider.strip(), model.strip()) if part]
             target_label = " / ".join(target_parts) or endpoint.strip() or "全部模型"
             self.record(
@@ -621,128 +460,7 @@ class AgentRuntime:
                 f"已手动清除模型异常状态（{target_label}，共 {cleared} 条路由）",
                 status="completed",
             )
-            self.compact_idle_sessions()
         return cleared
-
-    def on_config_updated(self) -> None:
-        """配置热重载后刷新闲时压缩退避并立即复检一次，使新的闲置时长或门槛即时生效。"""
-        for retained in self.sessions.values():
-            retained.idle_retry_after = 0.0
-        self.compact_idle_sessions()
-
-    def compact_now(self, key: str) -> bool:
-        """手动立即触发指定空闲会话的深度摘要压缩，跳过闲置等待与 token 门槛。"""
-        if self.closing:
-            raise SessionBusy("服务正在关闭，不能发起压缩")
-        retained = self.sessions.get(key)
-        if retained is None or retained.model is None:
-            raise KeyError(key)
-        if key in self.workers:
-            raise SessionBusy("会话正在处理或压缩中，请稍后再试")
-        if self._has_active_subagents(key):
-            raise SessionBusy("会话仍有后台子代理运行，请等待结束后再压缩")
-        if retained.model.ledger.has_incomplete_groups():
-            raise SessionBusy("会话存在未闭合工具调用，暂不能压缩")
-        idle_cfg = self.store.settings.conversation(retained.scope).context.idle_compaction
-        compactable = retained.model.idle_compactable_tokens(
-            keep_recent_turns=idle_cfg.keep_recent_turns
-        )
-        retained.idle_tokens = compactable
-        if compactable <= 0:
-            raise ValueError("当前没有可压缩的历史对话（可调小“保留近期完整轮次”后再试）")
-        endpoints = self.store.settings.compaction_endpoints(retained.scope)
-        if not endpoints:
-            raise ValueError("当前会话未配置有效的压缩模型")
-        if not any(self.provider_coordinator.is_available(ep) for ep in endpoints):
-            raise SessionBusy("压缩模型当前处于熔断或限流冷却期，请先清除异常状态后再试")
-        retained.idle_failures = 0
-        retained.idle_retry_after = 0.0
-        self.compacting.add(key)
-        self.turns[key] = {
-            "scope_key": key,
-            "state": "compacting",
-            "started_at": time.time(),
-            "idle": True,
-            "context": retained.model.context_state,
-        }
-        self.workers[key] = asyncio.create_task(self._worker(key, idle=True))
-        return True
-
-    async def _compact_idle(self, key: str) -> None:
-        """闲时深度压缩：失败或超时保留原上下文并按指数退避延后重试，绝不永久锁死。"""
-        retained = self.sessions.get(key)
-        session: ModelSession | None = None
-        try:
-            if retained is None or (session := retained.model) is None:
-                return
-            config = self.store.settings
-            idle_cfg = config.conversation(retained.scope).context.idle_compaction
-            endpoints = config.compaction_endpoints(retained.scope)
-            if not endpoints:
-                self.record(key, "compaction", "未配置有效模型，跳过闲时压缩", status="error")
-                return
-            healthy = [ep for ep in endpoints if self.provider_coordinator.is_available(ep)]
-            if not healthy:
-                self.record(
-                    key,
-                    "compaction",
-                    "压缩模型链均处于熔断或限流冷却期，已延后本次闲时压缩",
-                    status="warning",
-                )
-                return
-            session.coordinator = self.provider_coordinator
-            self.record(
-                key,
-                "compaction",
-                f"会话已闲置，正在用 {healthy[0].model} 压缩上下文",
-                status="running",
-            )
-            session.on_request_event = lambda event: self._model_request_event(key, event)
-            try:
-                before, after, used_model = await session.compact_idle(
-                    healthy, keep_recent_turns=idle_cfg.keep_recent_turns
-                )
-            except ProviderError as exc:
-                retained.idle_failures += 1
-                backoff = min(600.0, 30.0 * (2 ** (retained.idle_failures - 1)))
-                retained.idle_retry_after = time.monotonic() + backoff
-                self.record(key, "compaction", f"闲时压缩失败，原上下文保留：{exc}", status="error")
-                return
-            except Exception as exc:
-                retained.idle_failures += 1
-                backoff = min(600.0, 30.0 * (2 ** (retained.idle_failures - 1)))
-                retained.idle_retry_after = time.monotonic() + backoff
-                self.record(
-                    key,
-                    "compaction",
-                    f"闲时压缩发生 {type(exc).__name__}，原上下文保留",
-                    status="error",
-                )
-                logger.error(
-                    "idle_compaction_failed scope=%s error_type=%s", key, type(exc).__name__
-                )
-                return
-            if retained.knowledge and not session.contains("knowledge"):
-                retained.knowledge = []
-            retained.skills_catalog = []
-            retained.deferred_mcp_catalog = []
-            retained.idle_compacted_turn = session.turn
-            retained.idle_failures = 0
-            retained.idle_retry_after = 0.0
-            retained.idle_tokens = session.idle_compactable_tokens(
-                keep_recent_turns=idle_cfg.keep_recent_turns
-            )
-            retained.retained_bytes = retained.measure()
-            self.record(
-                key,
-                "compaction",
-                f"闲时压缩完成（{used_model}）：{before} → {after} token",
-                status="completed",
-            )
-        finally:
-            if session is not None:
-                session.on_request_event = None
-            self.compacting.discard(key)
 
     async def _turn(self, batch: list[Message]) -> None:
         current = batch[-1]
@@ -776,7 +494,7 @@ class AgentRuntime:
         outcome = "error"
         interrupted_call: str | None = None
         loop_guard = LoopGuard(
-            reminder_thresholds=REPEAT_REMINDER_THRESHOLDS,
+            reminder_thresholds=(),
             block_threshold=REPEAT_ERROR_BLOCK_THRESHOLD,
             block_errors_only=True,
             role_label="主会话",
@@ -786,7 +504,7 @@ class AgentRuntime:
             assert session is not None
             session.result(call, result)
             eff_name, _ = resolve_call_target(call)
-            # 严禁覆写既有幂等记录（如 DuplicateCall），亦不把未执行的 cancelled 调用写入已执行映射。
+            # 保留同轮 call_id 幂等映射；不覆写 DuplicateCall，也不记录未执行的 cancelled 调用。
             if (
                 call.id not in executed
                 and result.error_type != "DuplicateCall"
@@ -829,6 +547,7 @@ class AgentRuntime:
         )
 
         turn_started = False
+        truncation_continues = 0
         try:
             history, history_error = await self._load_history(scope, config)
             wake_payload: JsonObject = {"来源会话": scope.model_dump()}
@@ -907,7 +626,7 @@ class AgentRuntime:
 
                 round_number += 1
                 definitions = self.registry.definitions(context)
-                self._update_actions(session, context, executed)
+                self._update_actions(session, context)
                 self.turns[key]["rounds"] = max(session.request_count, round_number)
                 session.fallback_endpoints = self.store.settings.session_endpoints(scope)
                 session.on_fallback = on_fallback
@@ -915,26 +634,34 @@ class AgentRuntime:
                 self.turns[key]["context"] = session.context_state
                 self.turns[key]["rounds"] = session.request_count
                 if not reply.calls:
+                    if (
+                        reply.truncated
+                        and not reply.text.strip()
+                        and truncation_continues < MAX_EMPTY_TRUNCATION_CONTINUES
+                    ):
+                        truncation_continues += 1
+                        session.add_notice(
+                            "上一条输出达到单次长度上限而被截断且无可见正文，请精简回复后继续。"
+                        )
+                        continue
                     if not context.cancelled() and self.pending.get(key):
-                        # 收尾瞬间若恰好有新消息抵达，直接衔接进同一轮，避免漏看最新发言。
                         continue
                     outcome = "completed" if context.sent_messages else "silent"
+                    trimmed = reply.text.strip()
                     ending = (
                         "本轮结束"
                         if context.sent_messages
                         else "模型明确选择本轮不发言"
-                        if reply.text.strip() == SILENT_RESPONSE
+                        if trimmed == SILENT_RESPONSE
+                        else "模型选择本轮不发言"
+                        if not trimmed
                         else "本轮结束（未发送消息）"
                     )
-                    self.record(
-                        key,
-                        "turn",
-                        ending,
-                        status=outcome,
-                    )
+                    if reply.truncated:
+                        ending += "（输出达长度上限已截断）"
+                    self.record(key, "turn", ending, status=outcome)
                     return
 
-                # 每个调用完整回填一次：连续的纯只读工具并发执行并按原序回填，副作用工具独占执行。
                 reminders = await execute_tool_calls(
                     reply.calls,
                     registry=self.registry,
@@ -944,6 +671,10 @@ class AgentRuntime:
                     max_parallel=MAX_PARALLEL_READ_TOOLS,
                     executed=executed,
                 )
+                if reply.truncated:
+                    session.add_notice(
+                        "上一条输出达到单次长度上限被截断，若末尾工具参数不完整请精简或分段重试。"
+                    )
                 for reminder in reminders:
                     session.add_notice(reminder)
         except ContextLimitError as exc:
@@ -952,31 +683,21 @@ class AgentRuntime:
         except CompactionError as exc:
             self.record(key, "compaction", str(exc), status="error")
         except ProviderError as exc:
-            # ProviderError 的消息由协议层生成固定脱敏文本，不携带上游响应正文。
             self.record(key, "error", str(exc), status="error")
         except asyncio.CancelledError:
             outcome = "cancelled"
             raise
         except Exception as exc:
-            # 只记录异常类型，避免将模型正文、密钥、工具原始结果写入日志。
             self.record(key, "error", f"本轮发生 {type(exc).__name__}，已停止", status="error")
             logger.error(
                 "turn_failed scope=%s error_type=%s", key, type(exc).__name__, exc_info=True
             )
         finally:
             if turn_started and session is not None and retained is not None:
-                self._update_actions(session, context, executed)
                 session.end_turn(outcome, interrupted_call)
                 retained.updated_at = time.time()
                 retained.outcome = outcome
                 retained.retained_bytes = retained.measure()
-                idle_cfg = self.store.settings.conversation(scope).context.idle_compaction
-                retained.idle_tokens = session.idle_compactable_tokens(
-                    keep_recent_turns=idle_cfg.keep_recent_turns
-                )
-                if outcome in ("completed", "silent"):
-                    retained.idle_failures = 0
-                    retained.idle_retry_after = 0.0
                 self.sessions.move_to_end(key)
 
     def _tool_context(self, scope: ConversationScope, turn_id: str) -> ToolContext:
@@ -1027,29 +748,23 @@ class AgentRuntime:
             write_workspace=write_workspace,
         )
 
-    def _update_actions(
-        self, session: ModelSession, context: ToolContext, executed: ExecutedCalls
-    ) -> None:
-        receipts: list[JsonValue] = []
-        for receipt in context.sent_messages:
-            safe_receipt = {"action": receipt.get("action"), "status": receipt.get("status")}
-            if isinstance(data := receipt.get("data"), dict):
-                for name in ("message_id", "res_id", "file_id"):
-                    if isinstance(identifier := data.get(name), (str, int)):
-                        safe_receipt[name] = str(identifier)
-            receipts.append(safe_receipt)
-        action_state: JsonObject = {
-            "sent_receipts": receipts,
-            "send_attempts": context.send_attempts,
-            "executed_calls": [
-                {
-                    "call_id": call_id,
-                    "tool": resolve_call_target(ToolCall(call_id, name, arguments))[0],
-                    "status": result.status,
+    def _update_actions(self, session: ModelSession, context: ToolContext) -> None:
+        """仅在存在发送回执或活跃子代理时附带精简动态状态，不再重复注入 executed_calls 清单。"""
+        action_state: JsonObject = {}
+        if context.sent_messages or context.send_attempts:
+            receipts: list[JsonValue] = []
+            for receipt in context.sent_messages:
+                safe_receipt: JsonObject = {
+                    "action": receipt.get("action"),
+                    "status": receipt.get("status"),
                 }
-                for call_id, (name, arguments, result) in executed.items()
-            ],
-        }
+                if isinstance(data := receipt.get("data"), dict):
+                    for name in ("message_id", "res_id", "file_id"):
+                        if isinstance(identifier := data.get(name), (str, int)):
+                            safe_receipt[name] = str(identifier)
+                receipts.append(safe_receipt)
+            action_state["sent_receipts"] = receipts
+            action_state["send_attempts"] = context.send_attempts
         if self.subagents is not None:
             active_subs = self.subagents.action_summary(context.scope)
             if active_subs:
@@ -1059,7 +774,6 @@ class AgentRuntime:
     def _context_event(self, key: str, session: ModelSession, event: JsonObject) -> None:
         phase = event.get("phase")
         self.turns[key]["state"] = "compacting" if phase == "compacting" else "running"
-        # 请求及重试发出时原地递增计数；等待响应期间 UI 也能看到真实次数。
         self.turns[key]["context"] = session.context_state
         if isinstance(count := event.get("request_count"), int):
             self.turns[key]["rounds"] = count
@@ -1076,6 +790,7 @@ class AgentRuntime:
             if retained := self.sessions.get(key):
                 retained.skills_catalog = []
                 retained.deferred_mcp_catalog = []
+                retained.deferred_builtin_catalog = []
                 if retained.knowledge and not session.contains("knowledge"):
                     retained.knowledge = []
             self.record(
@@ -1119,7 +834,6 @@ class AgentRuntime:
     ) -> None:
         scope = retained.scope
         key = scope.key
-        # 资料与当前输入分开：旧历史和知识可以压缩，当前消息及安全规则保持完整。
         knowledge = [
             (path, self.store.resolve_file(path).read_text(encoding="utf-8"))
             for path in config.conversation(scope).knowledge_files
@@ -1152,6 +866,28 @@ class AgentRuntime:
                     "background",
                 )
                 retained.skills_catalog = skills
+
+        builtin_summary_fn = getattr(self.registry, "deferred_builtin_summary", None)
+        if callable(builtin_summary_fn):
+            deferred_builtin = builtin_summary_fn(scope)
+            if (
+                isinstance(deferred_builtin, list)
+                and deferred_builtin
+                and deferred_builtin != retained.deferred_builtin_catalog
+            ):
+                session.add_background(
+                    json.dumps(
+                        {
+                            "按需内置工具目录": [
+                                {"分类": cat, "工具": names} for cat, names in deferred_builtin
+                            ],
+                            "说明": "调用 qq__search_tools 查看定义，再用 qq__call_tool 调用。",
+                        },
+                        ensure_ascii=False,
+                    ),
+                    "background",
+                )
+                retained.deferred_builtin_catalog = deferred_builtin
 
         deferred_mcp = self.registry.deferred_mcp_summary(scope)
         if deferred_mcp and deferred_mcp != retained.deferred_mcp_catalog:
@@ -1207,6 +943,9 @@ class AgentRuntime:
         tool = self.registry.tools.get("qq__read_media")
         if self.read_media is None or tool is None or not self.registry.permitted(scope, tool)[0]:
             return
+        allowed_types = {"image", "record", "video"}
+        if "file" in session.settings.modalities:
+            allowed_types.add("file")
         segments = [
             segment
             for message in batch
@@ -1218,18 +957,27 @@ class AgentRuntime:
                 ),
             )
             for segment in message.segments
-            if segment.get("type") in ("image", "record", "video")
+            if segment.get("type") in allowed_types
         ]
         result = await self.read_media(segments, context.napcat)
-        media = [
-            MediaInput(
-                "audio" if asset.type == "record" else asset.type,
-                asset.mime_type,
-                base64.b64encode(asset.content).decode("ascii"),
+        media: list[MediaInput] = []
+        for idx, asset in result.media:
+            if asset.type == "file" and "file" not in session.settings.modalities:
+                continue
+            seg_data = segments[idx].get("data") if 0 <= idx < len(segments) else None
+            seg_name = ""
+            if isinstance(seg_data, dict):
+                raw_name = seg_data.get("name") or seg_data.get("file") or ""
+                if isinstance(raw_name, str):
+                    seg_name = raw_name
+            media.append(
+                MediaInput(
+                    "audio" if asset.type == "record" else asset.type,
+                    asset.mime_type,
+                    base64.b64encode(asset.content).decode("ascii"),
+                    filename=str(getattr(asset, "filename", "") or seg_name),
+                )
             )
-            for _, asset in result.media
-            if asset.type != "file"
-        ]
         errors = session.add_media(media)
         if errors or result.errors:
             session.add_notice(
@@ -1243,18 +991,13 @@ class AgentRuntime:
         task = self.workers.get(key)
         if task is None:
             return False
-        was_compacting = key in self.compacting
         self.stopping.add(key)
         self.pending.pop(key, None)
         task.cancel()
         with suppress(asyncio.CancelledError):
             await task
-        # 任务在进入协程体前就被取消时，try/finally 不会执行，需在此兜底清理。
         if self.workers.get(key) is task:
-            if was_compacting:
-                self.record(key, "compaction", "闲时压缩已停止，原上下文保留", status="cancelled")
-            else:
-                self.record(key, "turn", "本轮已手动停止", status="cancelled")
+            self.record(key, "turn", "本轮已手动停止", status="cancelled")
             await self._cleanup_worker(key)
         return True
 
@@ -1277,7 +1020,6 @@ class AgentRuntime:
                 await self.subagents.clear_scope(key)
         elif self.subagents is not None:
             await self.subagents.clear_scope(key)
-        # 所有 await 完成后统一重检，防止 clear_scope 让出事件循环期间被并发唤醒或淘汰。
         if self.sessions.get(key) is not retained:
             raise KeyError(key)
         if key in self.workers or self._has_active_subagents(key):
@@ -1287,14 +1029,9 @@ class AgentRuntime:
         retained.knowledge = []
         retained.skills_catalog = []
         retained.deferred_mcp_catalog = []
+        retained.deferred_builtin_catalog = []
         retained.generated_media.clear()
         retained.spill_store.clear()
-        retained.idle_trimmed_turn = 0
-        retained.idle_compacted_turn = 0
-        retained.idle_failures = 0
-        retained.idle_retry_after = 0.0
-        retained.idle_tokens = 0
-        # 清空已读历史，下次唤醒像新会话一样补入近期 QQ 历史。
         retained.message_ids.clear()
         retained.outcome = "reset"
         retained.updated_at = time.time()
@@ -1306,10 +1043,6 @@ class AgentRuntime:
 
     async def close(self) -> None:
         self.closing = True
-        if self.idle_task is not None:
-            self.idle_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await self.idle_task
         await asyncio.gather(*(self.cancel(key) for key in list(self.workers)))
         sessions, self.sessions = self.sessions, OrderedDict()
         await asyncio.gather(
@@ -1322,60 +1055,6 @@ class AgentRuntime:
             return str(turn.get("state", "queued"))
         return "queued" if key in self.workers else "idle"
 
-    def _idle_compaction_status(self, key: str, retained: ConversationSession) -> JsonObject:
-        idle_cfg = self.store.settings.conversation(retained.scope).context.idle_compaction
-        model = retained.model
-        compactable = (
-            model.idle_compactable_tokens(keep_recent_turns=idle_cfg.keep_recent_turns)
-            if model is not None
-            else 0
-        )
-        retained.idle_tokens = compactable
-        now = time.time()
-        mono_now = time.monotonic()
-        idle_elapsed = max(0.0, now - retained.updated_at) if retained.updated_at > 0 else 0.0
-        target_seconds = idle_cfg.after_minutes * 60
-        due_in = max(0, int(round(target_seconds - idle_elapsed)))
-        retry_in = max(0, int(round(retained.idle_retry_after - mono_now)))
-
-        if key in self.compacting:
-            status = "compacting"
-        elif not idle_cfg.enabled:
-            status = "disabled"
-        elif model is None:
-            status = "disabled"
-        elif key in self.workers or self._has_active_subagents(key):
-            status = "busy"
-        elif model.turn <= 1 and retained.outcome not in ("completed", "silent"):
-            status = "unsettled"
-        elif retained.idle_compacted_turn >= model.turn:
-            status = "already_compacted"
-        elif compactable <= 0 or compactable < idle_cfg.min_tokens:
-            status = "below_threshold"
-        elif retry_in > 0:
-            status = "backoff"
-        elif due_in > 0:
-            status = "waiting"
-        else:
-            endpoints = self.store.settings.compaction_endpoints(retained.scope)
-            if not endpoints or not any(
-                self.provider_coordinator.is_available(ep) for ep in endpoints
-            ):
-                status = "model_unavailable"
-            else:
-                status = "ready"
-
-        return {
-            "enabled": idle_cfg.enabled,
-            "after_minutes": idle_cfg.after_minutes,
-            "min_tokens": idle_cfg.min_tokens,
-            "keep_recent_turns": idle_cfg.keep_recent_turns,
-            "compactable_tokens": compactable,
-            "status": status,
-            "due_in_seconds": due_in if status == "waiting" else 0,
-            "retry_in_seconds": retry_in if status == "backoff" else 0,
-        }
-
     def _summary(self, key: str, retained: ConversationSession) -> JsonObject:
         model = retained.model
         return {
@@ -1384,12 +1063,10 @@ class AgentRuntime:
             "turns": model.turn if model else 0,
             "updated_at": retained.updated_at,
             "state": self._state(key),
-            "idle": bool((turn := self.turns.get(key)) and turn.get("idle")),
             "pending": len(self.pending.get(key, [])),
             "active_subagents": self.subagents.active_count(key) if self.subagents else 0,
             "last_outcome": retained.outcome,
             "context": model.context_state if model else {},
-            "idle_compaction": self._idle_compaction_status(key, retained),
             "retained_bytes": retained.retained_bytes,
             "cleared": model is None,
             "model": model.settings.model if model else "",
@@ -1402,12 +1079,11 @@ class AgentRuntime:
             return None
         model = retained.model
         entries: JsonValue = None
-        # 客户端已持有同一会话的同一版本时只返回摘要字段，避免轮询时重复传输全部条目。
         if model is None:
             entries = []
         elif session_id != retained.session_id or since != model.version:
             entries = [entry for entry in project(model)]
-        detail: JsonObject = {
+        return {
             **self._summary(key, retained),
             "version": model.version if model else 0,
             "pending_messages": [
@@ -1415,12 +1091,9 @@ class AgentRuntime:
                 for message in self.pending.get(key, [])
             ],
             "subagents": self.subagents.list_for_scope(key) if self.subagents else [],
-            "workflows": self.subagents.list_workflows_for_scope(key) if self.subagents else [],
-            "blackboard": self.subagents.blackboard_for_scope(key) if self.subagents else None,
             "available_tools": [name for name in self.registry.available(retained.scope)],
             "entries": entries,
         }
-        return detail
 
     def snapshot(self) -> JsonObject:
         return {

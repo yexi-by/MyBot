@@ -11,7 +11,7 @@ from test_harness_core import Empty, FakeHub, make_store
 from test_provider_context import answer, call_answer
 from test_runtime_sessions import message, wake
 
-from qq_agent_harness.contracts import JsonObject, ToolDefinition, ToolResult, json_binding, schema
+from qq_agent_harness.contracts import ToolDefinition, ToolResult, json_binding, schema
 from qq_agent_harness.diagnostics import DiagnosticFormatter
 from qq_agent_harness.prompts import SILENT_RESPONSE
 from qq_agent_harness.providers import ModelSession, ProviderError
@@ -39,12 +39,6 @@ def immediate_backoff(monkeypatch):
         "read_timeout",
         "connection",
         "broken_response",
-        "empty",
-        "null",
-        "whitespace",
-        "empty_parts",
-        "reasoning_only",
-        "no_output",
     ],
 )
 async def test_transient_failure_retries_same_request_and_recovers(
@@ -58,43 +52,23 @@ async def test_transient_failure_retries_same_request_and_recovers(
         if len(bodies) > 1:
             return httpx.Response(200, json=answer(protocol, "RECOVERED"))
         if isinstance(failure, int):
-            return httpx.Response(failure, json={"error": {"message": "PRIVATE_ERROR"}})
+            return httpx.Response(
+                failure,
+                json={"error": {"message": "upstream overloaded sk-secretkey1234567890"}},
+            )
         if failure == "failed":
             return httpx.Response(
                 200,
                 json={
                     **call_answer(protocol, "must-not-run"),
                     "status": "failed",
-                    "error": {"message": "PRIVATE_ERROR"},
+                    "error": {"message": "stream failed Bearer tok_secret_9876543210"},
                 },
             )
         if failure == "missing":
             return httpx.Response(200, json={"upstream_message": "PRIVATE_ERROR"})
         if failure == "json":
             return httpx.Response(200, text="PRIVATE_ERROR")
-        if failure in ("empty", "null", "whitespace", "empty_parts", "reasoning_only", "no_output"):
-            data = answer(protocol, " \n\t" if failure == "whitespace" else "")
-            if protocol == "chat_completions":
-                message = data["choices"][0]["message"]
-                if failure == "null":
-                    message["content"] = None
-                elif failure == "empty_parts":
-                    message["content"] = []
-                elif failure == "reasoning_only":
-                    message.update(content=None, reasoning_content="PRIVATE_REASONING")
-                elif failure == "no_output":
-                    del message["content"]
-            elif failure == "null":
-                data["output"][0]["content"][0]["text"] = None
-            elif failure == "empty_parts":
-                data["output"][0]["content"] = []
-            elif failure == "reasoning_only":
-                data["output"] = [
-                    {"type": "reasoning", "encrypted_content": "PRIVATE_REASONING", "summary": []}
-                ]
-            elif failure == "no_output":
-                data["output"] = []
-            return httpx.Response(200, json=data)
         if failure == "read_timeout":
             raise httpx.ReadTimeout("PRIVATE_ERROR")
         if failure == "connection":
@@ -115,60 +89,78 @@ async def test_transient_failure_retries_same_request_and_recovers(
         assert session.model_request_count == 1 and session.request_count == 2
         assert session.context_state["retry_count"] == 1
         assert [event["phase"] for event in events] == ["retry", "attempt", "recovered"]
-        assert "PRIVATE_ERROR" not in json.dumps(events)
+        serialized_events = json.dumps(events)
+        assert "sk-secretkey1234567890" not in serialized_events
+        assert "tok_secret_9876543210" not in serialized_events
+        assert "PRIVATE_ERROR" not in serialized_events
         assert "must-not-run" not in json.dumps(session.items)
-        assert "PRIVATE_REASONING" not in json.dumps(session.items)
 
 
 @pytest.mark.parametrize("protocol", ["chat_completions", "responses"])
-@pytest.mark.parametrize("recover", [False, True])
-async def test_empty_reply_after_search_recovers_or_fails_without_repeating_search(
-    tmp_path, protocol, recover, immediate_backoff
+@pytest.mark.parametrize(
+    "shape", ["empty", "null", "whitespace", "empty_parts", "reasoning_only", "no_output"]
+)
+async def test_legal_empty_completion_finishes_without_retry(protocol, shape):
+    """正常结束（stop/completed）的空响应视为合法沉默/收尾，不触发重试或熔断。"""
+    bodies = []
+
+    def respond(request):
+        bodies.append(json.loads(request.content))
+        data = answer(protocol, " \n\t" if shape == "whitespace" else "")
+        if protocol == "chat_completions":
+            msg = data["choices"][0]["message"]
+            if shape == "null":
+                msg["content"] = None
+            elif shape == "empty_parts":
+                msg["content"] = []
+            elif shape == "reasoning_only":
+                msg.update(content=None, reasoning_content="internal")
+            elif shape == "no_output":
+                del msg["content"]
+        elif shape == "null":
+            data["output"][0]["content"][0]["text"] = None
+        elif shape == "empty_parts":
+            data["output"][0]["content"] = []
+        elif shape == "reasoning_only":
+            data["output"] = [{"type": "reasoning", "encrypted_content": "enc", "summary": []}]
+        elif shape == "no_output":
+            data["output"] = []
+        return httpx.Response(200, json=data)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        session = ModelSession(
+            ModelEndpoint(protocol=protocol, model="test", max_retries=6),
+            "SYSTEM",
+            "INPUT",
+            client=client,
+        )
+        result = await session.step([])
+        assert result.calls == [] and not result.text.strip()
+        assert len(bodies) == 1
+        assert session.request_count == 1 and session.retry_count == 0
+
+
+@pytest.mark.parametrize("protocol", ["chat_completions", "responses"])
+async def test_empty_reply_after_search_finishes_silently_without_retrying_or_repeating_search(
+    tmp_path, protocol
 ):
     store = make_store(tmp_path)
     store.settings.providers["test"].protocol = protocol
-    store.settings.providers["test"].max_retries = 1
+    store.settings.providers["test"].max_retries = 3
     registry = ToolRegistry(lambda: store.settings)
-    searched, sent, bodies = [], [], []
+    searched, bodies = [], []
 
     async def lookup(context, _arguments):
         searched.append(context.turn_id)
         return ToolResult.success({"url": "https://example.com/FOUND_RESULT"})
 
-    async def send(context, _arguments):
-        sent.append(context.turn_id)
-        receipt: JsonObject = {"message_id": "sent-once"}
-        context.sent_messages.append({"action": "send_msg", "status": "ok", "data": receipt})
-        return ToolResult.success(receipt)
-
     registry.add(ToolDefinition("lookup", "搜索", "messages", json_binding(schema(Empty), lookup)))
-    registry.add(
-        ToolDefinition(
-            "qq__send_message",
-            "发送",
-            "messages",
-            json_binding(schema(Empty), send),
-        )
-    )
 
     def respond(request):
         bodies.append(json.loads(request.content))
-        number = len(bodies)
-        if number == 1:
-            data = call_answer(protocol, "search")
-        elif number == 2 or not recover:
-            data = answer(protocol, "")
-        elif number == 3:
-            data = call_answer(protocol, "send")
-            if protocol == "chat_completions":
-                data["choices"][0]["message"]["tool_calls"][0]["function"]["name"] = (
-                    "qq__send_message"
-                )
-            else:
-                data["output"][1]["name"] = "qq__send_message"
-        else:
-            data = answer(protocol, "完成")
-        return httpx.Response(200, json=data)
+        return httpx.Response(
+            200, json=call_answer(protocol, "search") if len(bodies) == 1 else answer(protocol, "")
+        )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         runtime = AgentRuntime(
@@ -180,15 +172,11 @@ async def test_empty_reply_after_search_recovers_or_fails_without_repeating_sear
         try:
             await wake(runtime, message("search-request"))
             retained = runtime.sessions["bot:private:person"]
-            assert len(searched) == 1 and len(sent) == int(recover)
-            assert len(bodies) == (4 if recover else 3)
-            assert bodies[1] == bodies[2] and "FOUND_RESULT" in json.dumps(bodies[2])
-            assert retained.outcome == ("completed" if recover else "error")
-            assert retained.model is not None and retained.model.retry_count == 1
+            assert len(searched) == 1
+            assert len(bodies) == 2
+            assert retained.outcome == "silent"
+            assert retained.model is not None and retained.model.retry_count == 0
             assert "FOUND_RESULT" in json.dumps(retained.model.items)
-            if not recover:
-                assert runtime.activity[-1]["kind"] == "error"
-                assert not any(event.get("status") == "silent" for event in runtime.activity)
         finally:
             await runtime.close()
 
@@ -242,9 +230,8 @@ async def test_explicit_refusal_is_visible_and_not_retried(protocol):
 
 
 @pytest.mark.parametrize("protocol", ["chat_completions", "responses"])
-@pytest.mark.parametrize("idle", [False, True])
 async def test_empty_summary_retries_atomically_with_its_selected_protocol(
-    protocol, idle, immediate_backoff
+    protocol, immediate_backoff
 ):
     normal = 0
     summaries = 0
@@ -266,7 +253,7 @@ async def test_empty_summary_retries_atomically_with_its_selected_protocol(
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         session = ModelSession(
             ModelEndpoint(
-                protocol="chat_completions" if idle else protocol,
+                protocol=protocol,
                 model="test",
                 max_context_tokens=4096,
                 max_retries=1,
@@ -277,20 +264,12 @@ async def test_empty_summary_retries_atomically_with_its_selected_protocol(
         )
         session.add_background("历史资料" * 300)
         session.on_request_event = events.append
-        if idle:
-            before, after, _model = await session.compact_idle(
-                ModelEndpoint(
-                    protocol=protocol, model="summary", max_context_tokens=4096, max_retries=1
-                ),
-            )
-            assert after < before and normal == 0
-        else:
-            assert (await session.step([])).text == "完成"
-            assert session.model_request_count == 2 and session.compaction_request_count == 1
+        assert (await session.step([])).text == "完成"
+        assert session.model_request_count == 2 and session.compaction_request_count == 1
         assert summaries == 2 and "保留的背景事实" in json.dumps(session.items, ensure_ascii=False)
         assert events[0]["error_type"] == "empty_response"
         assert events[-1]["phase"] == "recovered"
-        assert events[0]["request_kind"] == ("idle_compaction" if idle else "compaction")
+        assert events[0]["request_kind"] == "compaction"
 
 
 @pytest.mark.parametrize("recover", [True, False])

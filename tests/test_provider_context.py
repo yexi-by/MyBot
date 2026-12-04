@@ -347,7 +347,10 @@ async def test_explicit_overflow_compacts_once_and_never_replays_tools(protocol)
         return httpx.Response(
             400,
             json={
-                "error": {"code": "context_length_exceeded", "message": "secret upstream content"}
+                "error": {
+                    "code": "context_length_exceeded",
+                    "message": "prompt too long for Bearer tok_secret_1234567890",
+                }
             },
         )
 
@@ -360,14 +363,15 @@ async def test_explicit_overflow_compacts_once_and_never_replays_tools(protocol)
         )
         reply = await session.step([])
         session.result(reply.calls[0], ToolResult.success({"value": "x" * 2000}))
-        session.action_state = {"executed_calls": [{"call_id": "done", "status": "success"}]}
+        session.action_state = {"sent_receipts": [{"action": "send_msg", "status": "ok"}]}
         with pytest.raises(ContextWindowExceeded, match="输入上下文") as error:
             await session.step([])
-        assert "secret" not in str(error.value)
+        assert "tok_secret_1234567890" not in str(error.value)
+        assert "prompt too long" in str(error.value)
         assert session.context_state["compactions"] == 1
         assert session.request_count == 4
     assert normal == 3
-    assert "executed_calls" in json.dumps(bodies[-1])
+    assert "sent_receipts" in json.dumps(bodies[-1])
 
 
 @pytest.mark.parametrize(
@@ -378,7 +382,6 @@ async def test_explicit_overflow_compacts_once_and_never_replays_tools(protocol)
         (400, "invalid_value", "max_tokens exceeds output limit"),
         (401, "context_length_exceeded", "maximum context length"),
         (429, "context_length_exceeded", "maximum context length"),
-        pytest.param(400, "context_length_exceeded", "x" * 70_000, id="oversized-error-body"),
     ],
 )
 async def test_unrelated_errors_do_not_trigger_compaction(status, code, message):
@@ -496,7 +499,6 @@ async def test_high_fixed_occupancy_can_summarize_recent_group_as_a_whole():
 @pytest.mark.parametrize(
     "protocol,reason",
     [
-        ("chat_completions", "length"),
         ("chat_completions", "content_filter"),
         ("responses", "incomplete"),
         ("responses", "failed"),
@@ -693,7 +695,7 @@ async def test_session_id_header_stability_rotation_and_override():
 
         # 同轮多步与跨轮热续聊保持同一规范小写 UUID
         reply = await session.step([])
-        session.result(reply.calls[0], ToolResult.success({"payload": "大段资料" * 600}))
+        session.result(reply.calls[0], ToolResult.success({"payload": "大段资料" * 1000}))
         await session.step([])
         session.end_turn("completed")
         session.begin_turn("第二轮")
@@ -705,16 +707,16 @@ async def test_session_id_header_stability_rotation_and_override():
         assert warm_ids == [warm_ids[0], warm_ids[0], warm_ids[0]]
 
         # cold_trim 改写历史后自动轮换 Session-Id
-        changed, _, _ = session.cold_trim(idle=False)
+        changed, _, _ = session.cold_trim()
         assert changed
         await session.step([])
         post_trim_id = seen_headers[-1][1]
         assert post_trim_id is not None and post_trim_id != warm_ids[0]
 
-        # 闲时摘要请求不带 Session-Id，压缩切换 epoch 后再次轮换
-        session.end_turn("completed")
-        await session.compact_idle(ep, keep_recent_turns=0)
+        # 轮内摘要请求不带 Session-Id，压缩切换 epoch 后再次轮换
+        await session._compact([], force=True)
         assert seen_headers[-1] == (True, None)
+        session.end_turn("completed")
         session.begin_turn("第三轮")
         await session.step([])
         post_compact_id = seen_headers[-1][1]

@@ -828,7 +828,8 @@ async def test_compaction_keeps_action_receipts_and_does_not_replay_unknown_send
             content = json.dumps(body, ensure_ascii=False)
             assert "CURRENT_TRIGGER_SENTINEL" in content
             assert "sent_receipts" in content
-            assert "send-1" in content and "unknown" in content
+            assert "unknown" in content
+            assert "executed_calls" not in content
             calls = [
                 call("send-1", "qq__send_message", {}),
                 call("send-2", "qq__send_message", {}),

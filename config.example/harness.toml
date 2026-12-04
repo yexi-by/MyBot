@@ -13,6 +13,8 @@ media_timeout = 180.0
 media_max_bytes = 100000000
 media_concurrency = 8
 event_queue_size = 256
+proxy = ""
+allow_private_media_urls = false
 
 [runtime]
 concurrent_conversations = 8
@@ -47,7 +49,7 @@ enabled = false
 keywords = []
 persona_file = "persona.md"
 knowledge_files = ["knowledge.md"]
-# 可选：主模型配额耗尽或熔断时按顺序自动回落的备用模型链。
+# 可选：主模型配额耗尽或冷却时按顺序自动回落的备用模型链（单项可配 modalities 覆写主会话）。
 fallback_models = []
 
 # 会话模型；未填写模型名称时该会话不回复。
@@ -59,31 +61,19 @@ name = ""
 max_context_tokens = 400000
 modalities = ["text", "image"]
 
-# 上下文工具入库溢写与冷缓存无损瘦身策略（轮内压缩内置 80% 触发并压至约 20%）。
+# 上下文工具入库溢写、冷缓存无损瘦身与轮内压缩比例策略。
 [private.context]
-tool_output_max_chars = 20000
+tool_output_max_chars = 100000
 cache_cold_seconds = 3600
+trigger_percent = 80
+target_percent = 35
 
-# 闲时深度压缩：连续无活跃达到 after_minutes 且可压缩对话 >= min_tokens 时自动触发。
-[private.context.idle_compaction]
-enabled = false
-after_minutes = 75
-min_tokens = 120000
-keep_recent_turns = 2
-fallback_models = []
-
-# 压缩模型；provider 留空时沿用会话模型链并自动降思考。
-[private.context.idle_compaction.model]
-provider = ""
-name = ""
-max_context_tokens = 400000
-
-# 后台子代理与多节点编排默认参数；model 留空时继承当前会话模型链。
+# 后台子代理默认参数；model 留空时继承当前会话模型链，default_max_steps = 0 表示不限步数。
 [private.subagent]
 max_active = 8
-default_max_steps = 50
+default_max_steps = 80
 default_timeout_seconds = 1800.0
-stall_notice_seconds = 300.0
+max_depth = 2
 fallback_models = []
 
 [private.subagent.model]
@@ -104,7 +94,7 @@ members = true
 
 [private.policy.parameters]
 
-# 外部 MCP 服务；可选配置 defer_threshold（默认 12，超过自动折叠为静态代理）与 eager_tools（常驻工具名列表）。
+# 外部 MCP 服务；可选配置 defer_threshold（默认 40，超过自动折叠为静态代理）、eager_tools 与 proxy。
 [mcp]
 
 [workspace]

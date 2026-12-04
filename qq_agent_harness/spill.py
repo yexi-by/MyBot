@@ -12,8 +12,9 @@ from .contracts import JsonObject, JsonValue, ToolResult
 
 DEFAULT_SPILL_MAX_ENTRIES = 128
 DEFAULT_SPILL_MAX_BYTES = 32 * 1024 * 1024
-DEFAULT_SPILL_READ_LIMIT = 12_000
-MAX_SPILL_READ_LIMIT = 64_000
+DEFAULT_SPILL_READ_LIMIT = 32_000
+MAX_SPILL_READ_LIMIT = 128_000
+MESSAGE_PREVIEW_MAX_CHARS = 2_000
 
 EXEMPT_OUTPUT_GATE_TOOLS = frozenset(
     {"qq__read_spill", "qq__search_tools", "skill__load", "subagent__inspect"}
@@ -21,11 +22,14 @@ EXEMPT_OUTPUT_GATE_TOOLS = frozenset(
 _ALLOWED_MEDIA_KEYS = frozenset(
     {
         "type",
+        "kind",
         "mime_type",
         "base64",
         "url",
         "name",
+        "filename",
         "size",
+        "size_bytes",
         "generated_id",
         "index",
         "source",
@@ -64,7 +68,8 @@ def _is_standard_media_list(value: JsonValue) -> bool:
             return False
         if not set(item).issubset(_ALLOWED_MEDIA_KEYS):
             return False
-        if not isinstance(item.get("type"), str) or not isinstance(item.get("mime_type"), str):
+        media_type = item.get("type") if isinstance(item.get("type"), str) else item.get("kind")
+        if not isinstance(media_type, str) or not isinstance(item.get("mime_type"), str):
             return False
         has_media_identity = (
             isinstance(item.get("base64"), str)
@@ -72,6 +77,10 @@ def _is_standard_media_list(value: JsonValue) -> bool:
             or isinstance(item.get("generated_id"), str)
             or isinstance(item.get("notice"), str)
             or (isinstance(item.get("size"), int) and not isinstance(item.get("size"), bool))
+            or (
+                isinstance(item.get("size_bytes"), int)
+                and not isinstance(item.get("size_bytes"), bool)
+            )
         )
         if not has_media_identity:
             return False
@@ -229,13 +238,16 @@ def gate_tool_output(
         if isinstance(payload_for_text, str)
         else json.dumps(payload_for_text, ensure_ascii=False)
     )
-    msg_over = len(result.message) > max(512, max_chars // 2)
+    msg_over = len(result.message) > max(MESSAGE_PREVIEW_MAX_CHARS, max_chars // 2)
     if len(raw_text) <= max_chars and not msg_over:
         return result, None
 
     if len(raw_text) <= max_chars and msg_over:
         spill_id = store.put(tool_name, result.message).spill_id if store is not None else None
-        clipped_msg = result.message[:512] + f"…（已省略其余 {len(result.message) - 512} 字符）"
+        clipped_msg = (
+            result.message[:MESSAGE_PREVIEW_MAX_CHARS]
+            + f"…（已省略其余 {len(result.message) - MESSAGE_PREVIEW_MAX_CHARS} 字符）"
+        )
         if spill_id:
             clipped_msg += f" [spill_id={spill_id}]"
         return (
@@ -270,8 +282,8 @@ def gate_tool_output(
         gated_data["media"] = preserved_media
 
     safe_message = result.message or "工具输出超长，已保留首尾预览并转存完整原文"
-    if len(safe_message) > 512:
-        safe_message = safe_message[:512] + "…"
+    if len(safe_message) > MESSAGE_PREVIEW_MAX_CHARS:
+        safe_message = safe_message[:MESSAGE_PREVIEW_MAX_CHARS] + "…"
 
     gated_result = ToolResult(
         status=result.status,

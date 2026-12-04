@@ -1,7 +1,6 @@
 """统一智能体工具执行引擎与无进展循环防卫，供主会话与后台子代理共用。"""
 
 import asyncio
-import hashlib
 import json
 import time
 from collections.abc import Awaitable, Callable
@@ -30,14 +29,14 @@ def resolve_call_target(call: ToolCall) -> tuple[str, JsonObject]:
 
 
 class LoopGuard:
-    """基于「工具名 + 规范化参数 + 结果指纹」的无进展重复调用检测器。"""
+    """连续相同报错熔断器；对成功返回的合法轮询不注入提示、不拦截。"""
 
     def __init__(
         self,
         *,
-        reminder_thresholds: tuple[int, ...],
-        block_threshold: int,
-        block_errors_only: bool,
+        reminder_thresholds: tuple[int, ...] = (),
+        block_threshold: int = 10,
+        block_errors_only: bool = True,
         role_label: str = "智能体",
         ignored_tools: frozenset[str] = frozenset({"qq__search_tools"}),
     ) -> None:
@@ -58,13 +57,11 @@ class LoopGuard:
         self._count = 0
 
     def is_blocked(self, call: ToolCall) -> bool:
-        eff_name, eff_args = resolve_call_target(call)
-        if self._signature is None:
+        if self.block_threshold <= 0 or self._signature is None:
             return False
         if self._count < self.block_threshold - 1:
             return False
-        if self.block_errors_only and not self._signature[2].startswith("err:"):
-            return False
+        eff_name, eff_args = resolve_call_target(call)
         canon_args = json.dumps(eff_args, sort_keys=True, ensure_ascii=False)
         return self._signature[0] == eff_name and self._signature[1] == canon_args
 
@@ -74,20 +71,13 @@ class LoopGuard:
             if self._signature is not None:
                 self._count += 1
             return None
-        eff_name, eff_args = resolve_call_target(call)
-        # 忽略工具仅在成功调用时豁免，连续报错的检索循环依然会被防卫拦截。
-        if eff_name in self.ignored_tools and result.status == "ok":
+        # 成功返回一律视为正常进展，清空错误连击，不对合法轮询注入训斥 notice。
+        if result.status == "ok":
+            self.reset()
             return None
+        eff_name, eff_args = resolve_call_target(call)
         canon_args = json.dumps(eff_args, sort_keys=True, ensure_ascii=False)
-        outcome_fp = (
-            f"err:{result.error_type}:{result.message}"
-            if result.status != "ok"
-            else "ok:"
-            + hashlib.sha256(
-                json.dumps(result.data, sort_keys=True, ensure_ascii=False).encode("utf-8")
-            ).hexdigest()[:24]
-        )
-        sig = (eff_name, canon_args, outcome_fp)
+        sig = (eff_name, canon_args, f"err:{result.error_type}:{result.message}")
         if sig == self._signature:
             self._count += 1
         else:
@@ -95,15 +85,10 @@ class LoopGuard:
             self._count = 1
         if self._count not in self.reminder_thresholds:
             return None
-        if self._count == self.reminder_thresholds[0]:
-            return (
-                "循环提醒：你已连续多次用相同参数调用同一工具且结果未变。"
-                "请检查上一条结果，调整参数、换用其他工具或直接收尾。"
-            )
         preview = canon_args if len(canon_args) <= 300 else canon_args[:300] + "…"
         return (
-            f"循环警告：{eff_name}（参数 {preview}）已连续重复调用 {self._count} 次无进展，"
-            "请立即更换方案或结束任务。"
+            f"循环提醒：{eff_name}（参数 {preview}）已连续报错 {self._count} 次"
+            f"（{result.error_type or result.status}），请检查参数或更换方案。"
         )
 
 

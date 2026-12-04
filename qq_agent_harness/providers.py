@@ -1,20 +1,27 @@
-"""Chat Completions 与 Responses 双协议会话：统一错误分类、熔断回落、入库溢写与三层压缩。"""
+"""Chat Completions 与 Responses 双协议会话：多模态输入、错误分类、冷却回落、入库溢写与轮内压缩。"""
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import codecs
 import copy
 import json
+import mimetypes
+import re
+import shutil
+import subprocess
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 from typing import Literal, Never
 
 import httpx
 
 from .context import (
+    COLD_TRIM_MIN_RATIO,
     CompactionError,
     ContextEntry,
     ContextLedger,
@@ -32,14 +39,11 @@ from .context import (
     estimate_tokens,
     is_context_overflow,
     usage_details,
-    usage_totals,
     visible_data,
 )
 from .contracts import JSON_OBJECT, JsonObject, JsonValue, ToolResult
 from .resilience import (
     COMPACTION_MAX_RETRIES,
-    IDLE_COMPACTION_MAX_RETRIES,
-    REQUEST_PRIORITY,
     CircuitOpenError,
     ClassifiedError,
     ModelRequestError,
@@ -56,8 +60,7 @@ from .spill import OutputSpillStore, gate_tool_output
 
 __all__ = [
     "COMPACTION_MAX_RETRIES",
-    "IDLE_COMPACTION_MAX_RETRIES",
-    "REQUEST_PRIORITY",
+    "DEFAULT_MEDIA_LIMIT",
     "SUMMARY_CLOSE_TAG",
     "SUMMARY_OPEN_TAG",
     "SUMMARY_PREFIX",
@@ -91,9 +94,36 @@ __all__ = [
     "retry_after_seconds",
     "retry_delay",
     "usage_details",
-    "usage_totals",
     "visible_data",
 ]
+
+DEFAULT_MEDIA_LIMIT = 100_000_000
+_ERROR_BODY_MAX_BYTES = 65_536
+
+_AUDIO_DIRECT_FORMATS: dict[str, str] = {
+    "audio/wav": "wav",
+    "audio/x-wav": "wav",
+    "audio/wave": "wav",
+    "audio/mpeg": "mp3",
+    "audio/mp3": "mp3",
+}
+_AUDIO_TRANSCODE_FALLBACK_FORMATS: dict[str, str] = {
+    "audio/ogg": "ogg",
+    "audio/opus": "opus",
+    "audio/flac": "flac",
+    "audio/x-flac": "flac",
+    "audio/aac": "aac",
+    "audio/mp4": "m4a",
+    "audio/m4a": "m4a",
+    "audio/x-m4a": "m4a",
+    "audio/webm": "webm",
+    "audio/aiff": "aiff",
+    "audio/x-aiff": "aiff",
+}
+_TRUNCATED_JSON_STR_RE = {
+    field: re.compile(rf'"{field}"\s*:\s*"((?:[^"\\]|\\.)*)"')
+    for field in ("code", "type", "status", "param", "message")
+}
 
 SUMMARY_SYSTEM = (
     "你是同一对话的上下文整理助手，只输出第一人称前情记忆正文，不调用任何工具。\n"
@@ -150,6 +180,80 @@ def _rejected_stream_options(data: JsonObject) -> bool:
         return True
     msg = error.get("message")
     return isinstance(msg, str) and "stream_options" in msg[:512]
+
+
+def _parse_error_payload(raw_err: bytes) -> JsonValue:
+    """解析上游错误体；即使响应超过 64 KB 被截断也保留关键字段，避免漏识别 context_overflow。"""
+    if not raw_err:
+        return {}
+    text = raw_err.decode("utf-8", errors="replace").strip()
+    if not text:
+        return {}
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, (dict, list)):
+        return parsed
+    # 错误体被截断或非标准 JSON：尽力抽取结构化字符串字段，并保留前段文本供溢出/脱敏摘要识别。
+    extracted: JsonObject = {}
+    sample = text[:8192]
+    for field, pattern in _TRUNCATED_JSON_STR_RE.items():
+        if match := pattern.search(sample):
+            raw_val = match.group(1)
+            try:
+                extracted[field] = json.loads(f'"{raw_val}"')
+            except ValueError:
+                extracted[field] = raw_val
+    if "message" not in extracted:
+        extracted["message"] = text[:4096]
+    return {"error": extracted}
+
+
+def _transcode_audio_to_mp3(encoded_b64: str) -> str | None:
+    """使用系统 ffmpeg 将非 wav/mp3 音频轻量转为 mp3；不可用或失败时返回 None。"""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return None
+    try:
+        raw = base64.b64decode(encoded_b64, validate=False)
+    except ValueError:
+        return None
+    if not raw:
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                ffmpeg,
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-i",
+                "pipe:0",
+                "-f",
+                "mp3",
+                "-b:a",
+                "128k",
+                "pipe:1",
+            ],
+            input=raw,
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+    except OSError, subprocess.TimeoutExpired:
+        return None
+    if proc.returncode != 0 or not proc.stdout:
+        return None
+    return base64.b64encode(proc.stdout).decode("ascii")
+
+
+def _default_filename_for_mime(mime_type: str) -> str:
+    clean = mime_type.split(";", 1)[0].strip().lower()
+    if clean == "application/pdf":
+        return "document.pdf"
+    ext = mimetypes.guess_extension(clean) or ""
+    return f"attachment{ext}"
 
 
 def output_text(content: JsonValue) -> str:
@@ -310,8 +414,8 @@ async def _consume_chat_sse(
                 raw_idx = entry.get("index", 0)
                 idx = raw_idx if isinstance(raw_idx, int) and not isinstance(raw_idx, bool) else 0
                 slot = tool_calls.setdefault(idx, {"id": "", "name": "", "arguments": ""})
-                if isinstance(cid := entry.get("id"), str) and cid:
-                    slot["id"] = slot["id"] + cid if not slot["id"] else slot["id"]
+                if isinstance(cid := entry.get("id"), str) and cid and not slot["id"]:
+                    slot["id"] = cid
                 fn = entry.get("function")
                 if isinstance(fn, dict):
                     if isinstance(fname := fn.get("name"), str) and fname:
@@ -338,16 +442,14 @@ async def _consume_chat_sse(
     if reasoning_details:
         message_obj["reasoning_details"] = reasoning_details
     if tool_calls:
-        assembled_calls: list[JsonValue] = []
-        for _, slot in sorted(tool_calls.items()):
-            assembled_calls.append(
-                {
-                    "id": slot["id"],
-                    "type": "function",
-                    "function": {"name": slot["name"], "arguments": slot["arguments"]},
-                }
-            )
-        message_obj["tool_calls"] = assembled_calls
+        message_obj["tool_calls"] = [
+            {
+                "id": slot["id"],
+                "type": "function",
+                "function": {"name": slot["name"], "arguments": slot["arguments"]},
+            }
+            for _, slot in sorted(tool_calls.items())
+        ]
 
     effective_finish = finish_reason or ("tool_calls" if tool_calls else "stop")
     payload: JsonObject = {"choices": [{"finish_reason": effective_finish, "message": message_obj}]}
@@ -468,7 +570,7 @@ class ModelSession:
         self._session_seed: str = uuid.uuid4().hex
         self.ledger = ContextLedger(system, conversation)
         self.pending_media: list[MediaInput] = []
-        self.media_limit = 50_000_000
+        self.media_limit = DEFAULT_MEDIA_LIMIT
         self.action_state: JsonObject = {}
         self.request_count = 0
         self.model_request_count = 0
@@ -524,7 +626,7 @@ class ModelSession:
         return self.ledger.contains(kind)
 
     async def configure(self, settings: ModelEndpoint, system: str) -> None:
-        """更新连接与人格；先构建新客户端再原子切换路由与状态，防止代理无效或取消时瘫痪旧会话。"""
+        """更新连接与人格；先构建新客户端再原子切换路由与状态。"""
         changed_route = settings.route_key() != self.settings.route_key()
         new_client: httpx.AsyncClient | None = None
         old_client: httpx.AsyncClient | None = None
@@ -537,6 +639,7 @@ class ModelSession:
         if changed_route:
             self.ledger.reset_for_route_change(
                 system,
+                source_protocol=self.settings.protocol,
                 target_protocol=settings.protocol,
                 target_modalities=settings.modalities,
             )
@@ -555,6 +658,7 @@ class ModelSession:
         if self.ledger.has_incomplete_groups():
             raise ProviderError("上一轮工具调用尚未闭合，不能接入新一轮")
         self.ledger.turn += 1
+        self.ledger.turn_open = True
         self.ledger.append("wake", {"role": "user", "content": conversation})
         self.request_count = 0
         self.model_request_count = 0
@@ -575,7 +679,8 @@ class ModelSession:
         self.ledger.append("wake", {"role": "user", "content": conversation})
 
     def end_turn(self, outcome: str, interrupted_call: str | None = None) -> None:
-        """无论正常结束还是取消/报错，都闭合未完成工具调用并追加轮次边界记录。"""
+        """闭合所有未完成工具调用并冲刷待发媒体，不再向账本永久写入冗余的本轮结束记录。"""
+        _ = outcome
         for group in list(self.ledger.groups.values()):
             for call in group.calls:
                 if call.id not in group.received:
@@ -592,12 +697,7 @@ class ModelSession:
                         ),
                     )
         self.flush_media()
-        boundary: JsonObject = {
-            "role": "user",
-            "content": "本轮结束记录：\n"
-            + json.dumps({"outcome": outcome, **self.action_state}, ensure_ascii=False),
-        }
-        self.ledger.append("boundary", boundary)
+        self.ledger.turn_open = False
         self.on_context_event = None
         self.on_request_event = None
         self.on_activity = None
@@ -619,6 +719,7 @@ class ModelSession:
         errors: list[str] = []
         current_bytes = self.media_bytes
         added_bytes = 0
+        is_chat = self.settings.protocol == "chat_completions"
         for item in media:
             size = len(item.base64) * 3 // 4
             if current_bytes + added_bytes + size > self.media_limit:
@@ -627,42 +728,65 @@ class ModelSession:
             if item.kind not in self.settings.modalities:
                 errors.append(f"当前模型未配置 {item.kind} 输入能力")
                 continue
-            url = f"data:{item.mime_type};base64,{item.base64}"
+            mime = item.mime_type.split(";", 1)[0].strip().lower() or "application/octet-stream"
+            url = f"data:{mime};base64,{item.base64}"
             if item.kind == "image":
                 added_bytes += size
                 content.append(
                     {"type": "image_url", "image_url": {"url": url}}
-                    if self.settings.protocol == "chat_completions"
+                    if is_chat
                     else {"type": "input_image", "image_url": url}
                 )
-            elif (
-                item.kind == "audio"
-                and self.settings.protocol == "chat_completions"
-                and item.mime_type in ("audio/wav", "audio/mpeg", "audio/mp3")
-            ):
+            elif item.kind == "audio":
+                audio_data = item.base64
+                audio_fmt = _AUDIO_DIRECT_FORMATS.get(mime)
+                if audio_fmt is None:
+                    transcoded = _transcode_audio_to_mp3(item.base64)
+                    if transcoded is not None:
+                        transcoded_size = len(transcoded) * 3 // 4
+                        if current_bytes + added_bytes + transcoded_size > self.media_limit:
+                            errors.append("音频转码后超出本轮媒体累计体积上限，未加入模型上下文")
+                            continue
+                        audio_data = transcoded
+                        audio_fmt = "mp3"
+                        size = transcoded_size
+                    else:
+                        audio_fmt = _AUDIO_TRANSCODE_FALLBACK_FORMATS.get(mime)
+                if audio_fmt is None:
+                    errors.append(
+                        f"不支持的音频格式 {item.mime_type}（且无法通过 ffmpeg 转为 mp3）"
+                    )
+                    continue
                 added_bytes += size
                 content.append(
                     {
                         "type": "input_audio",
-                        "input_audio": {
-                            "data": item.base64,
-                            "format": "wav" if item.mime_type == "audio/wav" else "mp3",
-                        },
+                        "input_audio": {"data": audio_data, "format": audio_fmt},
                     }
                 )
-            else:
-                errors.append(
-                    f"当前协议没有可用的 {item.kind}/{item.mime_type} 原生输入格式；未进行转写或抽帧"
+            elif item.kind == "file":
+                filename = item.filename.strip() or _default_filename_for_mime(mime)
+                added_bytes += size
+                content.append(
+                    {"type": "file", "file": {"filename": filename, "file_data": url}}
+                    if is_chat
+                    else {"type": "input_file", "filename": filename, "file_data": url}
                 )
+            elif item.kind == "video":
+                added_bytes += size
+                content.append(
+                    {"type": "video_url", "video_url": {"url": url}}
+                    if is_chat
+                    else {"type": "input_video", "video_url": url}
+                )
+            else:
+                errors.append(f"不支持的媒体类型 {item.kind}/{item.mime_type}")
         if content:
-            text_type = "text" if self.settings.protocol == "chat_completions" else "input_text"
+            text_type = "text" if is_chat else "input_text"
             media_item: JsonObject = {
                 "role": "user",
                 "content": [
-                    {
-                        "type": text_type,
-                        "text": "以下为本轮消息或工具返回的媒体内容：",
-                    },
+                    {"type": text_type, "text": "以下为本轮消息或工具返回的媒体内容："},
                     *content,
                 ],
             }
@@ -718,11 +842,14 @@ class ModelSession:
         return body
 
     def _action_item(self) -> JsonObject:
+        now_line = f"当前时间：{current_time_text()}"
+        if not self.action_state:
+            return {"role": "user", "content": now_line}
         return {
             "role": "user",
             "content": "本轮状态：\n"
             + json.dumps(self.action_state, ensure_ascii=False)
-            + f"\n当前时间：{current_time_text()}",
+            + f"\n{now_line}",
         }
 
     def _normal_body(
@@ -743,17 +870,11 @@ class ModelSession:
     def _action_est(self) -> int:
         return estimate_tokens(self._action_item())
 
-    def idle_pressure(self) -> int:
-        return self.ledger.total_tokens(extra_est=self._action_est())
-
-    def idle_compactable_tokens(self, *, keep_recent_turns: int = 0) -> int:
-        return self.ledger.idle_compactable_tokens(keep_recent_turns=keep_recent_turns)
-
-    def cold_trim(self, *, idle: bool = False) -> tuple[bool, int, int]:
+    def cold_trim(self) -> tuple[bool, int, int]:
         """执行 Tier 1 冷缓存零开销瘦身（不调用模型，不破坏热缓存）。"""
         changed, before, after = self.ledger.cold_trim(
             protocol=self.settings.protocol,
-            protect_turn=(self.ledger.turn + 1 if idle else self.ledger.turn),
+            protect_turn=self.ledger.turn,
             spill_store=self.spill_store,
         )
         if changed:
@@ -763,7 +884,6 @@ class ModelSession:
                 before_tokens=before,
                 after_tokens=after,
                 cold=True,
-                idle=idle,
             )
         return changed, before, after
 
@@ -789,7 +909,7 @@ class ModelSession:
             "prunes": self.ledger.prunes,
             "spill_count": self.spill_store.count,
             "usage_source": (
-                "api_calibrated" if self.ledger.calibration_ratio is not None else "estimate"
+                "api_calibrated" if self.ledger.usage_anchor is not None else "estimate"
             ),
             "request_count": self.request_count,
             "model_request_count": self.model_request_count,
@@ -849,18 +969,17 @@ class ModelSession:
         *,
         has_fallback: bool = False,
     ) -> ModelResponse:
-        if kind == "idle_compaction":
-            max_retries = min(config.max_retries, IDLE_COMPACTION_MAX_RETRIES)
-        elif kind == "compaction":
-            max_retries = min(config.max_retries, COMPACTION_MAX_RETRIES)
-        else:
-            max_retries = config.max_retries
+        max_retries = (
+            min(config.max_retries, COMPACTION_MAX_RETRIES)
+            if kind == "compaction"
+            else config.max_retries
+        )
 
         def parse_and_validate(data: JsonObject) -> ModelResponse:
             reply, output = self._parse_reply(config, data)
-            if not reply.calls and not reply.text.strip():
+            if kind == "compaction" and not reply.calls and not reply.text.strip():
                 raise ModelRequestError(
-                    "模型接口返回空响应（无可见正文且无工具调用）",
+                    "摘要接口返回空响应（无可见正文）",
                     reason="empty_response",
                     error_class="transient",
                     retryable=True,
@@ -874,7 +993,7 @@ class ModelSession:
                 details.cached_tokens,
                 details.reasoning_tokens,
             )
-            if kind in ("compaction", "idle_compaction"):
+            if kind == "compaction":
                 resp.summary = self._summary_text(config, data)
             return resp
 
@@ -882,11 +1001,10 @@ class ModelSession:
             {"Session-Id": self.cache_session_id()} if kind in ("model", "subagent") else None
         )
         for retry in range(max_retries + 1):
-            if kind != "idle_compaction":
-                self.request_count += 1
-                self.retry_count += int(retry > 0)
-                self.context_state["request_count"] = self.request_count
-                self.context_state["retry_count"] = self.retry_count
+            self.request_count += 1
+            self.retry_count += int(retry > 0)
+            self.context_state["request_count"] = self.request_count
+            self.context_state["retry_count"] = self.retry_count
             if retry:
                 self._request_event(kind, "attempt", retry, max_retries, config=config)
 
@@ -895,44 +1013,12 @@ class ModelSession:
             shared_delay = 0.0
             breaker_opened = False
             try:
-                if self.coordinator is not None:
-                    async with self.coordinator.acquire(config, kind) as lease:
-                        try:
-                            data = await self._post(
-                                client,
-                                config,
-                                body,
-                                on_activity=self.on_activity,
-                                extra_headers=session_headers,
-                            )
-                            response = parse_and_validate(data)
-                        except QuotaExhaustedError as error:
-                            lease.record_quota_exhausted(error.reset_seconds, reason=error.reason)
-                            self._request_event(
-                                kind, "failed", retry, max_retries, config=config, error=error
-                            )
-                            raise
-                        except ModelRequestError as error:
-                            base_delay = retry_delay(retry + 1, error.retry_after)
-                            trip_breaker = has_fallback or retry == max_retries
-                            if error.error_class == "rate_limit_short" and error.retryable:
-                                shared_delay = lease.record_rate_limit(
-                                    base_delay, trip_breaker=trip_breaker
-                                )
-                            elif error.error_class == "transient" and error.retryable:
-                                breaker_opened = lease.record_transient_failure(
-                                    reason=error.reason, trip_breaker=trip_breaker
-                                )
-                            retry_error = error
-                        else:
-                            # 仅在响应解析、空回复与摘要校验全部通过后才记录成功并闭合熔断器。
-                            lease.record_success()
-                            if retry:
-                                self._request_event(
-                                    kind, "recovered", retry, max_retries, config=config
-                                )
-                            return response
-                else:
+                cm = (
+                    self.coordinator.acquire(config, kind)
+                    if self.coordinator is not None
+                    else nullcontext(0.0)
+                )
+                async with cm as started_at:
                     try:
                         data = await self._post(
                             client,
@@ -943,14 +1029,30 @@ class ModelSession:
                         )
                         response = parse_and_validate(data)
                     except QuotaExhaustedError as error:
+                        if self.coordinator is not None:
+                            self.coordinator.record_quota_exhausted(
+                                config, error.reset_seconds, reason=error.reason
+                            )
                         self._request_event(
                             kind, "failed", retry, max_retries, config=config, error=error
                         )
                         raise
                     except ModelRequestError as error:
                         base_delay = retry_delay(retry + 1, error.retry_after)
+                        if self.coordinator is not None:
+                            trip_breaker = has_fallback or retry == max_retries
+                            if error.error_class == "rate_limit_short" and error.retryable:
+                                shared_delay = self.coordinator.record_rate_limit(
+                                    config, base_delay, trip_breaker=False
+                                )
+                            elif error.error_class == "transient" and error.retryable:
+                                breaker_opened = self.coordinator.record_transient_failure(
+                                    config, reason=error.reason, trip_breaker=trip_breaker
+                                )
                         retry_error = error
                     else:
+                        if self.coordinator is not None:
+                            self.coordinator.record_success(config, started_at)
                         if retry:
                             self._request_event(
                                 kind, "recovered", retry, max_retries, config=config
@@ -1031,28 +1133,26 @@ class ModelSession:
                             err_chunks: list[bytes] = []
                             err_size = 0
                             async for chunk in _iter_chunks_with_idle(response, idle_limit):
+                                remaining = _ERROR_BODY_MAX_BYTES - err_size
+                                if remaining <= 0:
+                                    break
+                                if len(chunk) > remaining:
+                                    err_chunks.append(chunk[:remaining])
+                                    err_size = _ERROR_BODY_MAX_BYTES
+                                    break
+                                err_chunks.append(chunk)
                                 err_size += len(chunk)
-                                if err_size <= 65_536:
-                                    err_chunks.append(chunk)
-                            raw_err = b"".join(err_chunks)
-                            error_payload: JsonValue = {}
-                            if err_size <= 65_536 and raw_err:
-                                try:
-                                    parsed_err = json.loads(raw_err.decode("utf-8", errors="replace"))
-                                    if isinstance(parsed_err, (dict, list)):
-                                        error_payload = parsed_err
-                                except ValueError:
-                                    error_payload = {}
-                                if (
-                                    use_stream_opts
-                                    and response.status_code in (400, 422)
-                                    and isinstance(error_payload, dict)
-                                    and _rejected_stream_options(error_payload)
-                                ):
-                                    _NO_STREAM_OPTIONS_ENDPOINTS.add(base_url)
-                                    use_stream_opts = False
-                                    wire_body = body
-                                    continue
+                            error_payload = _parse_error_payload(b"".join(err_chunks))
+                            if (
+                                use_stream_opts
+                                and response.status_code in (400, 422)
+                                and isinstance(error_payload, dict)
+                                and _rejected_stream_options(error_payload)
+                            ):
+                                _NO_STREAM_OPTIONS_ENDPOINTS.add(base_url)
+                                use_stream_opts = False
+                                wire_body = body
+                                continue
                             classified = classify_provider_error(
                                 response.status_code, resp_headers, error_payload
                             )
@@ -1083,27 +1183,12 @@ class ModelSession:
             if data.get("status") not in (None, "completed"):
                 inc_details = data.get("incomplete_details")
                 inc_reason = (
-                    inc_details.get("reason")
-                    if isinstance(inc_details, dict)
-                    else None
+                    inc_details.get("reason") if isinstance(inc_details, dict) else None
                 )
                 if inc_reason == "max_output_tokens":
-                    raw_out = data.get("output")
-                    has_calls = isinstance(raw_out, list) and any(
-                        isinstance(item, dict) and item.get("type") == "function_call"
-                        for item in raw_out
-                    )
-                    has_text = isinstance(raw_out, list) and any(
-                        isinstance(item, dict)
-                        and item.get("type") == "message"
-                        and output_text(item.get("content")).strip()
-                        for item in raw_out
-                    )
-                    if has_text and not has_calls:
-                        return data
-                    raise ProviderError("模型输出被截断或过滤，不能继续执行")
+                    return data
                 if inc_reason == "content_filter":
-                    raise ProviderError("模型输出被截断或过滤，不能继续执行")
+                    raise ProviderError("模型输出触发内容过滤，已中止本步")
                 raise ModelRequestError(
                     "模型接口未返回完整成功结果",
                     reason="incomplete_response",
@@ -1186,28 +1271,29 @@ class ModelSession:
         if self.coordinator is None or len(ordered) <= 1:
             return ordered
         available = [ep for ep in ordered if self.coordinator.is_available(ep)]
-        if available:
-            return available
-        # 全部模型都处于熔断状态时，优先交给主模型在 acquire 边界给出清晰的熔断错误，不盲等。
-        return [ordered[0]]
+        return available if available else [ordered[0]]
 
     async def step(self, tools: list[JsonObject]) -> ModelReply:
         if self.ledger.has_incomplete_groups():
             raise ProviderError("工具调用结果尚未完整回填，不能继续请求模型")
         self.flush_media()
 
-        # 仅在新轮次首步且缓存已冷时执行零开销瘦身，热缓存期严格 Append-Only。
+        # 仅在新轮次首步、缓存已冷且上下文占比超过 40% 时执行零开销瘦身；低占用与热缓存期保持完整。
         if (
             self.model_request_count == 0
             and self.ledger.turn > 1
             and self.settings.cache_cold_seconds > 0
             and self.ledger.is_cache_cold(self.settings.cache_cold_seconds)
+            and self.ledger.total_tokens() > self.settings.max_context_tokens * COLD_TRIM_MIN_RATIO
         ):
-            self.cold_trim(idle=False)
+            self.cold_trim()
 
         candidates = self._select_candidates(self.fallback_endpoints)
-        base_ledger = copy.deepcopy(self.ledger)
-        base_settings = self.settings.model_copy(deep=True)
+        need_snapshot = len(candidates) > 1 or (
+            bool(candidates) and candidates[0].route_key() != self.settings.route_key()
+        )
+        base_ledger = copy.deepcopy(self.ledger) if need_snapshot else None
+        base_settings = self.settings.model_copy(deep=True) if need_snapshot else None
         last_error: ProviderError | None = None
         data: ModelResponse | None = None
         sent_body_est = 0
@@ -1217,11 +1303,12 @@ class ModelSession:
         try:
             for idx, candidate in enumerate(candidates):
                 if candidate.route_key() != self.settings.route_key():
+                    assert base_ledger is not None
                     prev = self.settings
-                    reason = str(last_error) if last_error else "首选模型当前熔断冷却中"
+                    reason = str(last_error) if last_error else "首选模型当前冷却中"
                     if self.on_fallback is not None:
                         self.on_fallback(prev, candidate, reason)
-                    # 每次切换都从原始未嵌套的 base_ledger 出发，防止多候选失败产生多层 transfer 套娃。
+                    # 每次切换都从原始未嵌套的 base_ledger 出发，避免多候选失败产生多层转换。
                     self.ledger = copy.deepcopy(base_ledger)
                     await self.configure(candidate, base_ledger.system_prompt)
                     switched_route = True
@@ -1257,7 +1344,7 @@ class ModelSession:
                         continue
                     raise
         except Exception:
-            if switched_route:
+            if switched_route and base_ledger is not None and base_settings is not None:
                 self.ledger = base_ledger
                 if self.owns_client and base_settings.proxy != self.settings.proxy:
                     try:
@@ -1314,7 +1401,8 @@ class ModelSession:
                 )
             finish_reason = choices[0].get("finish_reason")
             if finish_reason == "content_filter":
-                raise ProviderError("模型输出被截断或过滤，不能继续执行")
+                raise ProviderError("模型输出触发内容过滤，已中止本步")
+            truncated = finish_reason == "length"
             message = choices[0].get("message")
             if not isinstance(message, dict):
                 raise ModelRequestError(
@@ -1346,24 +1434,34 @@ class ModelSession:
                         output_text(message.get("refusal")),
                     )
                     if text
-                )
+                ),
+                truncated=truncated,
             )
             calls = assistant.get("tool_calls", [])
             if not isinstance(calls, list):
                 raise ProviderError("模型工具调用格式无效")
+            kept_calls: list[JsonValue] = []
             for call in calls:
                 if not isinstance(call, dict) or not isinstance(
                     function := call.get("function"), dict
                 ):
+                    if truncated:
+                        continue
                     raise ProviderError("模型工具调用格式无效")
-                reply.calls.append(
-                    parse_call(call.get("id"), function.get("name"), function.get("arguments"))
-                )
-            if finish_reason == "length":
-                if reply.calls or not reply.text.strip():
-                    raise ProviderError("模型输出被截断或过滤，不能继续执行")
+                cid, cname, cargs = call.get("id"), function.get("name"), function.get("arguments")
+                if truncated and (not isinstance(cid, str) or not cid or not isinstance(cname, str) or not cname):
+                    continue
+                reply.calls.append(parse_call(cid, cname, cargs))
+                kept_calls.append(call)
+            if "tool_calls" in assistant:
+                if kept_calls:
+                    assistant["tool_calls"] = kept_calls
+                else:
+                    del assistant["tool_calls"]
+            if truncated and not reply.calls and reply.text.strip():
                 reply.text += "\n\n[注：本条输出已达模型单次输出长度上限而被截断]"
             return reply, [assistant]
+
         output = data.get("output")
         if not isinstance(output, list):
             raise ModelRequestError(
@@ -1372,21 +1470,25 @@ class ModelSession:
                 error_class="transient",
                 retryable=True,
             )
-        reply = ModelReply()
+        inc_details = data.get("incomplete_details")
+        inc_reason = inc_details.get("reason") if isinstance(inc_details, dict) else None
+        if data.get("status") == "incomplete" and inc_reason == "content_filter":
+            raise ProviderError("模型输出触发内容过滤，已中止本步")
+        truncated = data.get("status") == "incomplete" and inc_reason == "max_output_tokens"
+        reply = ModelReply(truncated=truncated)
         output_items: list[JsonObject] = []
         for item in output:
             if not isinstance(item, dict):
                 raise ProviderError("模型 output item 无效")
-            output_items.append(item)
             if item.get("type") == "function_call":
-                reply.calls.append(
-                    parse_call(item.get("call_id"), item.get("name"), item.get("arguments"))
-                )
+                cid, cname, cargs = item.get("call_id"), item.get("name"), item.get("arguments")
+                if truncated and (not isinstance(cid, str) or not cid or not isinstance(cname, str) or not cname):
+                    continue
+                reply.calls.append(parse_call(cid, cname, cargs))
             elif item.get("type") == "message" and isinstance(parts := item.get("content"), list):
                 reply.text += output_text(parts)
-        if data.get("status") == "incomplete":
-            if reply.calls or not reply.text.strip():
-                raise ProviderError("模型输出被截断或过滤，不能继续执行")
+            output_items.append(item)
+        if truncated and not reply.calls and reply.text.strip():
             reply.text += "\n\n[注：本条输出已达模型单次输出长度上限而被截断]"
         return reply, output_items
 
@@ -1407,8 +1509,7 @@ class ModelSession:
         if tokens < hard_limit and (self._compaction_failed or tokens < trigger):
             return
 
-        # 即将打破前缀缓存，先执行零开销瘦身；只要压回安全回落线（约 60%）以下即免去全量摘要，
-        # 既保留近期细节，又在 60%–80% 之间留出防抖区间避免连续击穿前缀缓存。
+        # 即将打破前缀缓存，先执行零开销瘦身；压回安全回落线以下即免去全量摘要。
         changed, before_trim, after_trim = self.ledger.cold_trim(
             protocol=self.settings.protocol,
             protect_turn=self.ledger.turn,
@@ -1444,64 +1545,58 @@ class ModelSession:
             None,
         )
 
-    async def _summarize_chunks(
+    async def _summarize_entries(
         self,
-        chunks: list[str],
+        entries: list[ContextEntry],
         endpoints: Sequence[ModelEndpoint],
-        kind: Literal["compaction", "idle_compaction"],
     ) -> tuple[str, ModelEndpoint]:
+        """按当前实际执行端点的上下文窗口分块摘要；遇窗口溢出时仅对该端点减半预算重试一次。"""
         if not endpoints:
             raise CompactionError("没有可用的摘要压缩模型")
-        if not chunks:
-            raise CompactionError("没有可用于生成摘要的可见内容")
         candidates = list(endpoints)
         if self.coordinator is not None and len(candidates) > 1:
             healthy = [ep for ep in candidates if self.coordinator.is_available(ep)]
             candidates = healthy if healthy else [candidates[0]]
 
+        summary_overhead = estimate_tokens(SUMMARY_SYSTEM) + 128
         last_err: ProviderError | None = None
         for idx, ep in enumerate(candidates):
             has_fallback = idx + 1 < len(candidates)
-            summaries: list[str] = []
-            failed = False
-            for chunk in chunks:
-                body = self._summary_body(ep, chunk)
-                try:
-                    resp = await self._send_with_endpoint(
-                        ep, body, kind, has_fallback=has_fallback
-                    )
-                except ContextWindowExceeded:
-                    raise
-                except ProviderError as err:
-                    last_err = err
-                    failed = True
-                    break
-                summaries.append(resp.summary)
-            if not failed:
-                return "\n\n".join(summaries), ep
+            chunk_budget = max(256, int(ep.max_context_tokens * 0.60) - summary_overhead)
+            for shrink in range(2):
+                chunks = chunk_entries_for_summary(entries, max_chunk_tokens=chunk_budget)
+                if not chunks:
+                    raise CompactionError("没有可用于生成摘要的可见内容")
+                summaries: list[str] = []
+                overflowed = False
+                failed = False
+                for chunk in chunks:
+                    body = self._summary_body(ep, chunk)
+                    try:
+                        resp = await self._send_with_endpoint(
+                            ep, body, "compaction", has_fallback=has_fallback
+                        )
+                    except ContextWindowExceeded as exc:
+                        last_err = CompactionError(f"摘要分片超出模型上下文窗口：{exc}")
+                        if shrink == 0 and chunk_budget > 256:
+                            chunk_budget = max(256, chunk_budget // 2)
+                            overflowed = True
+                            break
+                        failed = True
+                        break
+                    except ProviderError as err:
+                        last_err = err
+                        failed = True
+                        break
+                    summaries.append(resp.summary)
+                if overflowed:
+                    continue
+                if not failed:
+                    return "\n\n".join(summaries), ep
+                break
+        if isinstance(last_err, CompactionError):
+            raise last_err
         raise CompactionError(f"上下文摘要请求失败，原上下文已保留：{last_err}")
-
-    async def _summarize_entries(
-        self,
-        entries: list[ContextEntry],
-        endpoints: Sequence[ModelEndpoint],
-        kind: Literal["compaction", "idle_compaction"],
-        *,
-        scale: float,
-    ) -> tuple[str, ModelEndpoint]:
-        """按校准倍率安全分块摘要；若仍遇上游窗口溢出，减半预算重分块重试一次。"""
-        summary_overhead = estimate_tokens(SUMMARY_SYSTEM) + 128
-        raw_budget = int(min(ep.max_context_tokens for ep in endpoints) * 0.60 / max(1.0, scale))
-        chunk_budget = max(256, raw_budget - summary_overhead)
-        for shrink in range(2):
-            chunks = chunk_entries_for_summary(entries, max_chunk_tokens=chunk_budget)
-            try:
-                return await self._summarize_chunks(chunks, endpoints, kind)
-            except ContextWindowExceeded as exc:
-                if shrink == 1 or chunk_budget <= 256:
-                    raise CompactionError(f"摘要分片超出模型上下文窗口：{exc}") from None
-                chunk_budget = max(256, chunk_budget // 2)
-        raise CompactionError("上下文摘要分片未能完成")
 
     @staticmethod
     def _summary_text(config: ModelEndpoint, data: JsonObject) -> str:
@@ -1571,29 +1666,22 @@ class ModelSession:
 
         self.ledger.tools_est_tokens = self._estimate_tools(tools)
         action_est = self._action_est()
-        scale = self.ledger.scale_factor()
-        if force:
-            scale = max(scale, 1.0)
         raw_before = max(
-            1,
-            round(
-                (self.ledger.conversation_est_tokens() + self.ledger.tools_est_tokens + action_est)
-                * scale
-            ),
+            1, self.ledger.conversation_est_tokens() + self.ledger.tools_est_tokens + action_est
         )
         anchored_before = self.ledger.total_tokens(extra_est=action_est)
         before = max(raw_before, anchored_before) if force else anchored_before
         hard_limit = self.settings.max_context_tokens
         target = hard_limit * self.settings.compaction_target_percent // 100
 
-        # 固定前缀：system + 最新知识库（轮内与闲时完全统一，跨 Epoch 稳定命中缓存）。
+        # 固定前缀：system + 最新知识库，跨 Epoch 稳定命中缓存。
         system_entry = self.ledger.entries[0]
         latest_knowledge = [e for e in self.ledger.entries[1:] if e.kind == "knowledge"][-1:]
         pinned_prefix = [system_entry, *latest_knowledge]
         knowledge_ids = {e.entry_id for e in self.ledger.entries[1:] if e.kind == "knowledge"}
         body = [e for e in self.ledger.entries[1:] if e.entry_id not in knowledge_ids]
 
-        # 本轮固定保护：本轮无工具组归属的唤醒消息、用户直发媒体与运行说明（不含附属于工具组的 notice，防幽灵组）。
+        # 本轮固定保护：本轮无工具组归属的唤醒消息、用户直发媒体与运行说明。
         fixed_current = [
             e
             for e in body
@@ -1608,13 +1696,13 @@ class ModelSession:
             + self.ledger.tools_est_tokens
             + action_est
         )
-        if round(fixed_est * scale) >= hard_limit:
+        if fixed_est >= hard_limit:
             raise ContextLimitError("当前消息、系统指令、知识库或工具定义超过上下文预算")
 
-        # 仅在本轮内保留连续尾部工具组（绝不跨轮抽取上一轮工具组导致时间线倒错）。
+        # 仅在本轮内保留连续尾部工具组，防止时间线倒错。
         tail_budget = min(
-            hard_limit * 25 // 100,
-            max(0, target - round(fixed_est * scale) - hard_limit * 5 // 100),
+            hard_limit * 30 // 100,
+            max(0, target - fixed_est - hard_limit * 5 // 100),
         )
         retained_group_ids: set[str] = set()
         retained_tokens = 0
@@ -1622,7 +1710,7 @@ class ModelSession:
             if group.turn != self.ledger.turn:
                 break
             group_entries = [e for e in body if e.group_id == group.group_id]
-            group_tokens = round(sum(e.est_tokens for e in group_entries) * scale)
+            group_tokens = sum(e.est_tokens for e in group_entries)
             if retained_tokens + group_tokens > tail_budget:
                 break
             retained_group_ids.add(group.group_id)
@@ -1635,7 +1723,6 @@ class ModelSession:
 
         compactable = [e for e in body if e.entry_id not in protected_ids]
         if not compactable:
-            # 若本轮近期工具组过大导致无其他可压缩项，允许把本轮工具组一并压入摘要。
             compactable = [e for e in body if e.entry_id not in fixed_ids]
         if not compactable:
             raise ContextLimitError("没有可压缩的背景资料，当前上下文无法继续缩小")
@@ -1651,10 +1738,6 @@ class ModelSession:
             ]
         )
 
-        summary_text = ""
-        used_ep = summary_endpoints[0]
-        candidate_entries: list[ContextEntry] = []
-        after = before
         compactable_ids = {e.entry_id for e in compactable}
         last_compact_pos = max(
             idx for idx, entry in enumerate(body) if entry.entry_id in compactable_ids
@@ -1670,51 +1753,33 @@ class ModelSession:
             if idx > last_compact_pos and entry.entry_id not in compactable_ids
         ]
 
-        for attempt in range(2):
-            if attempt == 0:
-                summary_text, used_ep = await self._summarize_entries(
-                    compactable, summary_endpoints, "compaction", scale=scale
-                )
-            else:
-                re_entry = ContextEntry(
-                    entry_id=uuid.uuid4().hex[:12],
-                    kind="summary",
-                    turn=self.ledger.turn,
-                    epoch=self.ledger.epoch,
-                    at=time.time(),
-                    payload={"role": "user", "content": summary_text},
-                )
-                summary_text, used_ep = await self._summarize_entries(
-                    [re_entry], summary_endpoints, "compaction", scale=scale
-                )
-            summary_entry = ContextEntry(
-                entry_id=uuid.uuid4().hex[:12],
-                kind="summary",
-                turn=self.ledger.turn,
-                epoch=self.ledger.epoch + 1,
-                at=time.time(),
-                payload={"role": "user", "content": format_summary_content(summary_text)},
-                origin="turn",
-                model=used_ep.model,
-            )
-            candidate_entries = [
-                *pinned_prefix,
-                *pre_summary_tail,
-                summary_entry,
-                *post_summary_tail,
-            ]
-            candidate_est = (
-                sum(e.est_tokens for e in candidate_entries)
-                + self.ledger.tools_est_tokens
-                + action_est
-            )
-            after = max(1, round(candidate_est * scale))
-            if after < hard_limit and after < before and (after <= target or attempt == 1):
-                break
-        else:
+        # 单次高质量摘要：只要严格缩小并低于窗口上限即生效，不做二次摘要造成信息衰减。
+        summary_text, used_ep = await self._summarize_entries(compactable, summary_endpoints)
+        summary_entry = ContextEntry(
+            entry_id=uuid.uuid4().hex[:12],
+            kind="summary",
+            turn=self.ledger.turn,
+            epoch=self.ledger.epoch + 1,
+            at=time.time(),
+            payload={"role": "user", "content": format_summary_content(summary_text)},
+            origin="turn",
+            model=used_ep.model,
+        )
+        candidate_entries = [
+            *pinned_prefix,
+            *pre_summary_tail,
+            summary_entry,
+            *post_summary_tail,
+        ]
+        after = max(
+            1,
+            sum(e.est_tokens for e in candidate_entries)
+            + self.ledger.tools_est_tokens
+            + action_est,
+        )
+        if not (after < hard_limit and after < before):
             raise CompactionError("摘要未能缩小上下文至安全预算，原上下文已保留")
 
-        # 原子切换新 Epoch，仅保留存在真实输出/工具回执的工具组，防止幽灵组残留。
         self.ledger.entries = candidate_entries
         live_groups = {
             e.group_id
@@ -1740,71 +1805,6 @@ class ModelSession:
             model=used_ep.model,
         )
 
-    async def compact_idle(
-        self,
-        endpoints: ModelEndpoint | Sequence[ModelEndpoint],
-        *,
-        keep_recent_turns: int = 0,
-    ) -> tuple[int, int, str]:
-        """Tier 2 闲时深度压缩：保留固定前缀与近期完整轮次，按 Entry 边界统一摘要。"""
-        if self.ledger.has_incomplete_groups():
-            raise CompactionError("工具调用尚未闭合，不能压缩上下文")
-        endpoint_list = [endpoints] if isinstance(endpoints, ModelEndpoint) else list(endpoints)
-        if not endpoint_list:
-            raise CompactionError("未配置有效的压缩模型")
-
-        pinned_prefix, compactable, tail = self.ledger.idle_partition(
-            keep_recent_turns=keep_recent_turns
-        )
-        if not compactable:
-            raise CompactionError("没有可压缩的对话内容")
-
-        before = self.idle_pressure()
-        compactable_est = sum(e.est_tokens for e in compactable)
-        summary_text, used_ep = await self._summarize_entries(
-            compactable, endpoint_list, "idle_compaction", scale=self.ledger.scale_factor()
-        )
-        summary_entry = ContextEntry(
-            entry_id=uuid.uuid4().hex[:12],
-            kind="summary",
-            turn=self.ledger.turn,
-            epoch=self.ledger.epoch + 1,
-            at=time.time(),
-            payload={"role": "user", "content": format_summary_content(summary_text)},
-            origin="idle",
-            model=used_ep.model,
-        )
-        if summary_entry.est_tokens >= compactable_est:
-            raise CompactionError("摘要未能缩小上下文，原上下文已保留")
-
-        candidate_entries = [*pinned_prefix, summary_entry, *tail]
-        self.ledger.entries = candidate_entries
-        live_groups = {
-            e.group_id
-            for e in candidate_entries
-            if e.group_id is not None and e.kind in ("output", "tool_result")
-        }
-        self.ledger.groups = {
-            gid: grp for gid, grp in self.ledger.groups.items() if gid in live_groups
-        }
-        self.ledger.epoch += 1
-        self.ledger.compactions += 1
-        self.ledger.usage_anchor = None
-        self.ledger.last_usage = UsageDetails()
-        self.ledger.last_request_at = 0.0
-        self.ledger.version += 1
-        self._compaction_failed = False
-        after = self.idle_pressure()
-        self._event(
-            "compacted",
-            after,
-            before_tokens=before,
-            after_tokens=after,
-            idle=True,
-            model=used_ep.model,
-        )
-        return before, after, used_ep.model
-
     def result(self, call: ToolCall, result: ToolResult) -> None:
         group = self.ledger.find_open_group_for_call(call.id)
         if group is None or call.id in group.received:
@@ -1814,8 +1814,8 @@ class ModelSession:
         if call.name == "qq__call_tool" and isinstance(t := call.arguments.get("name"), str):
             effective_name = t.strip() or call.name
 
-        # 先从工具结果的 media 列表中提取原生多模态输入并剥离 base64，再进入入库控长闸门，
-        # 避免图片/音频 base64 被当成超长文本误截断或挤占溢写缓冲区。
+        # 从工具结果的 media 列表中提取原生多模态输入（含 image/audio/video/file），
+        # 并剥离 JSON 文本中的 base64 字段，避免被当成超长文本误截断或挤占溢写区。
         media: list[MediaInput] = []
         result_for_gate = result
         if isinstance(result.data, dict) and isinstance(raw_media := result.data.get("media"), list):
@@ -1828,19 +1828,26 @@ class ModelSession:
                 if isinstance(encoded := entry.get("base64"), str):
                     extracted_any = True
                     cleaned_entry: JsonObject = {k: v for k, v in entry.items() if k != "base64"}
-                    kind = cleaned_entry.get("type")
-                    if kind in ("image", "audio", "video"):
+                    raw_kind = cleaned_entry.get("type")
+                    if not isinstance(raw_kind, str):
+                        raw_kind = cleaned_entry.get("kind")
+                    if raw_kind == "record":
+                        raw_kind = "audio"
+                    raw_name = cleaned_entry.get("filename")
+                    if not isinstance(raw_name, str) or not raw_name:
+                        raw_name = cleaned_entry.get("name")
+                    filename = raw_name if isinstance(raw_name, str) else ""
+                    if raw_kind in ("image", "audio", "video", "file"):
                         media.append(
                             MediaInput(
-                                kind,
+                                raw_kind,
                                 str(cleaned_entry.get("mime_type", "application/octet-stream")),
                                 encoded,
+                                filename=filename,
                             )
                         )
                     else:
-                        cleaned_entry["notice"] = (
-                            "普通文件仅保留元信息；需要处理文件时使用已授权的工作区导入能力"
-                        )
+                        cleaned_entry["notice"] = f"不支持的媒体类型：{raw_kind!r}"
                     cleaned_media.append(cleaned_entry)
                 else:
                     cleaned_media.append(entry)
@@ -1849,15 +1856,13 @@ class ModelSession:
                     update={"data": {**result.data, "media": cleaned_media}}
                 )
 
-        # Tier 0 入库控长与溢写：超长文本结果写入前截断并转存，永不在热缓存期原地改写历史。
         gated, spill_id = gate_tool_output(
             effective_name,
             result_for_gate,
             max_chars=self.settings.tool_output_max_chars,
             store=self.spill_store,
         )
-        data = gated.model_dump(mode="json")
-        serialized = json.dumps(data, ensure_ascii=False)
+        serialized = json.dumps(gated.model_dump(mode="json"), ensure_ascii=False)
         payload: JsonObject = (
             {"role": "tool", "tool_call_id": call.id, "content": serialized}
             if self.settings.protocol == "chat_completions"

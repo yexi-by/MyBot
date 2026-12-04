@@ -930,7 +930,8 @@ async def test_compaction_first_person_memory_prompt_and_envelope_projection(
         )
         await session.step([])
         session.end_turn("completed")
-        await session.compact_idle(endpoint)
+        session.begin_turn("新一轮")
+        await session._compact([], force=True)
 
     assert len(summary_requests) == 1
     assert "第一人称前情记忆正文" in summary_requests[0]

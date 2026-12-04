@@ -62,7 +62,7 @@ async def test_large_tool_result_keeps_tail_and_pagination_within_context(protoc
         )
         call = (await session.step([])).calls[0]
         result = ToolResult.success(
-            {"body": "资料" * 30_000, "next_offset": 40, "tail": "COMPLETE_TAIL"}
+            {"body": "资料" * 60_000, "next_offset": 40, "tail": "COMPLETE_TAIL"}
         )
         session.result(call, result)
         await session.step([])
@@ -477,7 +477,7 @@ async def test_append_respects_existing_file_modification_policy(tmp_path: Path)
     assert (tmp_path / "keep.txt").read_text(encoding="utf-8") == "beforeafter"
 
 
-async def test_provider_error_exposes_cause_without_echoing_upstream_body():
+async def test_provider_error_exposes_sanitized_cause_and_redacts_secrets():
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(
             lambda _: httpx.Response(
@@ -486,7 +486,7 @@ async def test_provider_error_exposes_cause_without_echoing_upstream_body():
                     "error": {
                         "code": "unsupported_parameter",
                         "param": "reasoning_effort",
-                        "message": "PRIVATE_SENTINEL",
+                        "message": "Invalid reasoning_effort for key sk-supersecret1234567890",
                     }
                 },
             )
@@ -495,5 +495,8 @@ async def test_provider_error_exposes_cause_without_echoing_upstream_body():
         session = ModelSession(ModelEndpoint(model="test"), "system", "wake", client=client)
         with pytest.raises(ProviderError) as error:
             await session.step([])
-    assert "unsupported_parameter" in str(error.value) and "reasoning_effort" in str(error.value)
-    assert "PRIVATE_SENTINEL" not in str(error.value)
+    msg = str(error.value)
+    assert "unsupported_parameter" in msg and "reasoning_effort" in msg
+    assert "Invalid reasoning_effort" in msg
+    assert "sk-supersecret1234567890" not in msg
+    assert "[REDACTED]" in msg
