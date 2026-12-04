@@ -7,6 +7,7 @@ import base64
 import copy
 import json
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -351,6 +352,66 @@ def test_audio_transcode_to_mp3_with_ffmpeg(monkeypatch: pytest.MonkeyPatch) -> 
         "type": "input_audio",
         "input_audio": {"data": base64.b64encode(mp3_bytes).decode("ascii"), "format": "mp3"},
     }
+
+
+async def test_audio_transcode_offloaded_to_thread_in_async_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mp3_bytes = b"ID3-async-mp3"
+    loop_thread = threading.get_ident()
+    seen_threads: list[int] = []
+
+    def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        seen_threads.append(threading.get_ident())
+        return subprocess.CompletedProcess(cmd, 0, stdout=mp3_bytes, stderr=b"")
+
+    monkeypatch.setattr("qq_agent_harness.providers.shutil.which", lambda _: "/usr/bin/ffmpeg")
+    monkeypatch.setattr("qq_agent_harness.providers.subprocess.run", fake_run)
+
+    amr_b64 = base64.b64encode(b"amr").decode("ascii")
+    mp3_b64 = base64.b64encode(mp3_bytes).decode("ascii")
+    ep = ModelEndpoint(protocol="responses", model="m", modalities=["text", "audio"])
+
+    # 1. 事件循环内误调同步 add_media 不得同步阻塞调用 subprocess.run
+    sync_guard_session = ModelSession(ep, "sys", "wake")
+    sync_errs = sync_guard_session.add_media([MediaInput("audio", "audio/amr", amr_b64)])
+    assert len(sync_errs) == 1
+    assert seen_threads == []
+
+    # 2. add_media_async 与 step() 内的 flush_media_async 均经 asyncio.to_thread 转码
+    calls = 0
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            200,
+            json=call_answer("responses", "rm") if calls == 1 else answer("responses", "ok"),
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        session = ModelSession(ep, "sys", "wake", client=client)
+        assert await session.add_media_async([MediaInput("audio", "audio/amr", amr_b64)]) == []
+        call = (await session.step([])).calls[0]
+        session.result(
+            call,
+            ToolResult.success(
+                {"media": [{"type": "audio", "mime_type": "audio/amr", "base64": amr_b64}]}
+            ),
+        )
+        await session.step([])
+
+    assert len(seen_threads) == 2
+    assert all(tid != loop_thread for tid in seen_threads)
+    media_entries = [e for e in session.entries if e.kind == "media"]
+    assert len(media_entries) == 2
+    for entry in media_entries:
+        parts = entry.payload["content"]
+        assert isinstance(parts, list)
+        assert parts[1] == {
+            "type": "input_audio",
+            "input_audio": {"data": mp3_b64, "format": "mp3"},
+        }
 
 
 def test_audio_and_file_token_estimation() -> None:

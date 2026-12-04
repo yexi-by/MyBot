@@ -757,8 +757,8 @@ function ProviderHealthCard({ health }: { health?: ProvidersHealth }) {
   );
   if (!models.length && !activeEndpoints.length) return null;
   const openCount = models.filter((item) => item.state === "open").length;
-  const degradedCount = models.filter(
-    (item) => item.state === "half_open" || (item.state === "closed" && item.cooldown_remaining > 0),
+  const coolingCount = models.filter(
+    (item) => item.state === "closed" && item.cooldown_remaining > 0,
   ).length;
   const abnormalCount = models.filter(
     (item) =>
@@ -797,8 +797,8 @@ function ProviderHealthCard({ health }: { health?: ProvidersHealth }) {
         <div className="row">
           {openCount > 0 ? (
             <Badge tone="danger">{openCount} 个模型熔断中</Badge>
-          ) : degradedCount > 0 ? (
-            <Badge tone="warning">{degradedCount} 个模型冷却/探测中</Badge>
+          ) : coolingCount > 0 ? (
+            <Badge tone="warning">{coolingCount} 个模型冷却中</Badge>
           ) : (
             <Badge tone="success">全部健康</Badge>
           )}
@@ -827,20 +827,18 @@ function ProviderHealthCard({ health }: { health?: ProvidersHealth }) {
               const badgeTone: Tone =
                 item.state === "open"
                   ? "danger"
-                  : item.state === "half_open" || item.cooldown_remaining > 0
+                  : item.cooldown_remaining > 0
                     ? "warning"
                     : "success";
               const badgeText =
                 item.state === "open"
                   ? "已熔断"
-                  : item.state === "half_open"
-                    ? "半开探测"
-                    : item.cooldown_remaining > 0
-                      ? "短冷却"
-                      : "正常";
+                  : item.cooldown_remaining > 0
+                    ? "短冷却"
+                    : "正常";
               const ep = health?.endpoints[item.endpoint];
               const reasonLabel = circuitReason(item.reason);
-              const cooldownLabel = item.state === "open" ? "距下次探测" : "短冷却剩余";
+              const cooldownLabel = item.state === "open" ? "冷却剩余" : "短冷却剩余";
               return (
                 <li className="health-row" key={rowKey}>
                   <QQAvatar

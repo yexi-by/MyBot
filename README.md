@@ -28,7 +28,7 @@
 | 分类 / 配置段 | 核心工具 | 能力说明 |
 | :--- | :--- | :--- |
 | **QQ 基础与扩展**<br>(`messages` / `members` / `groups` 等) | 16 个常驻核心工具（`qq__send_message`、`qq__get_history`、`qq__get_message`、`qq__get_forward_messages`、`qq__read_media`、`qq__save_media_to_workspace`、`qq__get_group_info`、`qq__get_group_member_info`、`qq__get_group_member_list`、`qq__set_msg_emoji_like`、`qq__delete_msg`、`qq__get_stranger_info`、`qq__get_essence_msg_list`、`qq__get_group_notice`、`qq__get_group_root_files`、`qq__get_ai_characters`）+ 静态元工具 `qq__search_tools` / `qq__call_tool` / `qq__read_spill` | 共 85 个 QQ 工具（总允许工具数超过 32 时按需折叠）：16 个高频核心工具常驻，其余 69 个低频群管、公告、待办、相册、群文件、戳一戳、AI 语音等扩展动作延迟，通过 `qq__search_tools` 查参数并经 `qq__call_tool` 执行。完整动作映射见 WebUI「工具」页。 |
-| **共享工作区**<br>(`[workspace]`) | `workspace__read_file` / `read_media` / `write_file` / `edit_file` / `list_files` / `search_files` / `delete_path` / `cleanup` / `exec` | 单容器持久化共享目录（默认软上限 50 GB），支持 UTF-8 行号/字节分页读写、原生多模态媒体读取、精确片段替换、正则搜索及洁净环境变量子进程执行。详见 [共享工作区说明](docs/workspace.md)。 |
+| **共享工作区**<br>(`[workspace]`) | `workspace__read_file` / `read_media` / `write_file` / `edit_file` / `list_files` / `search_files` / `delete_path` / `exec` | 单容器持久化共享目录（默认软上限 50 GB），支持 UTF-8 行号/字节分页读写、原生多模态媒体读取、精确片段替换、正则搜索及洁净环境变量子进程执行。详见 [共享工作区说明](docs/workspace.md)。 |
 | **后台子代理**<br>(`subagent`) | `subagent__spawn` / `list` / `inspect` / `send` / `cancel` | 异步派生独立上下文后台协程处理长耗时分析或检索，继承当前会话策略（剥离对外发言与群管写操作），支持进度巡检、轨迹抽查、运行中实时纠偏、原上下文续跑及完成后主动唤醒主会话。 |
 | **按需技能**<br>(`skills`) | `skill__load` | 自动注入 `config/skills/` 下的技能摘要索引，按需读取领域作业规范。 |
 | **定时提醒**<br>(`timer`) | `timer__schedule` / `list` / `cancel` | 有界内存定时唤醒任务（重启清空）。 |

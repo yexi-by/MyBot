@@ -972,7 +972,7 @@ class AgentRuntime:
                     filename=str(getattr(asset, "filename", "") or seg_name),
                 )
             )
-        errors = session.add_media(media)
+        errors = await session.add_media_async(media)
         if errors or result.errors:
             session.add_notice(
                 json.dumps(

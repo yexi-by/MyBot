@@ -110,12 +110,11 @@ export interface ModelCircuitHealth {
   provider: string;
   protocol?: string;
   model: string;
-  state: "closed" | "open" | "half_open";
+  state: "closed" | "open";
   reason: string;
   cooldown_remaining: number;
   reset_at: number | null;
   consecutive_failures: number;
-  probe_in_flight: boolean;
 }
 export interface ProvidersHealth {
   endpoints: Record<string, ProviderEndpointHealth>;

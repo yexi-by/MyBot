@@ -314,8 +314,15 @@ async def test_workspace_search_early_stop_long_line_and_large_file_note(
     long_1200 = "NEEDLE_" + "y" * 1193
     ws.write("src/long.txt", (long_600 + "\n" + long_1200 + "\n").encode("utf-8"))
     ws.write("src/many.txt", ("hit line\n" * 20).encode("utf-8"))
-    ws.write("src/oversized.txt", ("hit " * 800).encode("utf-8"))
+    ws.write("src/oversized.txt", ("OVERSIZED_ONLY " + "hit " * 800).encode("utf-8"))
     ws.write("singing/venv/lib.py", b"hit inside venv\n")
+
+    if use_rg:
+
+        def _forbid_walk(*_args: object, **_kwargs: object) -> object:
+            raise AssertionError("rg 路径不应额外执行全树 os.walk")
+
+        monkeypatch.setattr(storage_mod.os, "walk", _forbid_walk)
 
     long_res = ws.search("NEEDLE_")
     matches = long_res["matches"]
@@ -323,9 +330,18 @@ async def test_workspace_search_early_stop_long_line_and_large_file_note(
     texts = sorted((str(m["text"]) for m in matches if isinstance(m, dict)), key=len)
     assert len(texts[0]) == 600
     assert len(texts[1]) == 1001 and texts[1].endswith("…")
-    assert long_res.get("skipped_large_files") == 1
-    assert "src/oversized.txt" in (long_res.get("skipped_large_samples") or [])  # type: ignore[operator]
-    assert "跳过 1 个" in str(long_res.get("note", ""))
+    if use_rg:
+        assert long_res.get("engine") == "rg"
+        assert long_res.get("max_file_bytes") == 2048
+        assert "skipped_large_files" not in long_res
+        assert "2048" in str(long_res.get("note", ""))
+    else:
+        assert long_res.get("skipped_large_files") == 1
+        assert "src/oversized.txt" in (long_res.get("skipped_large_samples") or [])  # type: ignore[operator]
+        assert "跳过 1 个" in str(long_res.get("note", ""))
+
+    # 超大文件均被跳过（rg 由 --max-filesize 控制，Python 路径由 stat 过滤）
+    assert ws.search("OVERSIZED_ONLY")["total"] == 0
 
     # 达到 max_results 立即早停并标记 truncated=True，且跳过 venv/
     capped = ws.search("hit", max_results=5)

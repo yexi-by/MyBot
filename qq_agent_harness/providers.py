@@ -210,6 +210,14 @@ def _parse_error_payload(raw_err: bytes) -> JsonValue:
     return {"error": extracted}
 
 
+def _in_running_event_loop() -> bool:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
+
+
 def _transcode_audio_to_mp3(encoded_b64: str) -> str | None:
     """使用系统 ffmpeg 将非 wav/mp3 音频轻量转为 mp3；不可用或失败时返回 None。"""
     ffmpeg = shutil.which("ffmpeg")
@@ -696,7 +704,7 @@ class ModelSession:
                             ),
                         ),
                     )
-        self.flush_media()
+        self._flush_media(allow_sync_transcode=False)
         self.ledger.turn_open = False
         self.on_context_event = None
         self.on_request_event = None
@@ -714,13 +722,57 @@ class ModelSession:
         if self.owns_client:
             await self.client.aclose()
 
+    async def _pretranscode_audio(self, media: Sequence[MediaInput]) -> dict[int, str | None]:
+        """在工作线程预先转码非 wav/mp3 音频，避免在 asyncio 事件循环中同步阻塞调用 ffmpeg。"""
+        if "audio" not in self.settings.modalities:
+            return {}
+        results: dict[int, str | None] = {}
+        running_bytes = self.media_bytes
+        for idx, item in enumerate(media):
+            size = len(item.base64) * 3 // 4
+            if running_bytes + size > self.media_limit:
+                continue
+            if item.kind not in self.settings.modalities:
+                continue
+            if item.kind != "audio":
+                running_bytes += size
+                continue
+            mime = item.mime_type.split(";", 1)[0].strip().lower() or "application/octet-stream"
+            if mime in _AUDIO_DIRECT_FORMATS:
+                running_bytes += size
+                continue
+            transcoded = await asyncio.to_thread(_transcode_audio_to_mp3, item.base64)
+            results[idx] = transcoded
+            if transcoded is not None:
+                transcoded_size = len(transcoded) * 3 // 4
+                if running_bytes + transcoded_size <= self.media_limit:
+                    running_bytes += transcoded_size
+            elif mime in _AUDIO_TRANSCODE_FALLBACK_FORMATS:
+                running_bytes += size
+        return results
+
+    async def add_media_async(self, media: list[MediaInput]) -> list[str]:
+        transcoded = await self._pretranscode_audio(media)
+        return self._add_media_impl(media, transcoded=transcoded, allow_sync_transcode=False)
+
     def add_media(self, media: list[MediaInput]) -> list[str]:
+        return self._add_media_impl(
+            media, transcoded=None, allow_sync_transcode=not _in_running_event_loop()
+        )
+
+    def _add_media_impl(
+        self,
+        media: list[MediaInput],
+        *,
+        transcoded: Mapping[int, str | None] | None,
+        allow_sync_transcode: bool,
+    ) -> list[str]:
         content: list[JsonValue] = []
         errors: list[str] = []
         current_bytes = self.media_bytes
         added_bytes = 0
         is_chat = self.settings.protocol == "chat_completions"
-        for item in media:
+        for idx, item in enumerate(media):
             size = len(item.base64) * 3 // 4
             if current_bytes + added_bytes + size > self.media_limit:
                 errors.append("本轮媒体累计体积超过配置上限，未继续加入模型上下文")
@@ -741,13 +793,19 @@ class ModelSession:
                 audio_data = item.base64
                 audio_fmt = _AUDIO_DIRECT_FORMATS.get(mime)
                 if audio_fmt is None:
-                    transcoded = _transcode_audio_to_mp3(item.base64)
-                    if transcoded is not None:
-                        transcoded_size = len(transcoded) * 3 // 4
+                    converted: str | None
+                    if transcoded is not None and idx in transcoded:
+                        converted = transcoded[idx]
+                    elif allow_sync_transcode:
+                        converted = _transcode_audio_to_mp3(item.base64)
+                    else:
+                        converted = None
+                    if converted is not None:
+                        transcoded_size = len(converted) * 3 // 4
                         if current_bytes + added_bytes + transcoded_size > self.media_limit:
                             errors.append("音频转码后超出本轮媒体累计体积上限，未加入模型上下文")
                             continue
-                        audio_data = transcoded
+                        audio_data = converted
                         audio_fmt = "mp3"
                         size = transcoded_size
                     else:
@@ -798,9 +856,29 @@ class ModelSession:
             )
         return errors
 
+    async def flush_media_async(self) -> None:
+        if not self.pending_media:
+            self._media_group_id = None
+            self._pending_group_id = None
+            return
+        transcoded = await self._pretranscode_audio(list(self.pending_media))
+        self._flush_media(transcoded=transcoded, allow_sync_transcode=False)
+
     def flush_media(self) -> None:
+        self._flush_media(transcoded=None, allow_sync_transcode=not _in_running_event_loop())
+
+    def _flush_media(
+        self,
+        *,
+        transcoded: Mapping[int, str | None] | None = None,
+        allow_sync_transcode: bool,
+    ) -> None:
         self._media_group_id = self._pending_group_id
-        media_errors = self.add_media(self.pending_media)
+        media_errors = self._add_media_impl(
+            self.pending_media,
+            transcoded=transcoded,
+            allow_sync_transcode=allow_sync_transcode,
+        )
         self.pending_media.clear()
         if media_errors:
             self.ledger.append(
@@ -1276,7 +1354,7 @@ class ModelSession:
     async def step(self, tools: list[JsonObject]) -> ModelReply:
         if self.ledger.has_incomplete_groups():
             raise ProviderError("工具调用结果尚未完整回填，不能继续请求模型")
-        self.flush_media()
+        await self.flush_media_async()
 
         # 仅在新轮次首步、缓存已冷且上下文占比超过 40% 时执行零开销瘦身；低占用与热缓存期保持完整。
         if (

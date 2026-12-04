@@ -762,19 +762,9 @@ class Workspace:
             "omitted": 0,
             "truncated": truncated,
             "engine": "rg",
+            "max_file_bytes": MAX_SEARCH_FILE_BYTES,
+            "note": f"超过 {MAX_SEARCH_FILE_BYTES} 字节的文件已由 rg 自动跳过",
         }
-        large_count, large_samples = self._find_oversized_files(
-            base,
-            pattern_text=pattern_text,
-            case_sensitive=case_sensitive,
-            include_hidden=include_hidden,
-        )
-        if large_count > 0:
-            payload["skipped_large_files"] = large_count
-            payload["skipped_large_samples"] = [s for s in large_samples]
-            payload["note"] = (
-                f"已跳过 {large_count} 个超过 {MAX_SEARCH_FILE_BYTES} 字节的超大文件"
-            )
         return JSON_OBJECT.validate_python(payload)
 
     def _matches_glob(
@@ -816,28 +806,6 @@ class Workspace:
                 rel_base = fpath.relative_to(base_resolved).as_posix()
                 if self._matches_glob(fname, rel_base, pattern_text, case_sensitive=case_sensitive):
                     yield fpath, st, fpath.relative_to(self.root).as_posix()
-
-    def _find_oversized_files(
-        self,
-        base: Path,
-        *,
-        pattern_text: str,
-        case_sensitive: bool,
-        include_hidden: bool,
-    ) -> tuple[int, list[str]]:
-        count = 0
-        samples: list[str] = []
-        for _, st, rel_root in self._iter_search_files(
-            _resolve_safe(base),
-            pattern_text=pattern_text,
-            case_sensitive=case_sensitive,
-            include_hidden=include_hidden,
-        ):
-            if st.st_size > MAX_SEARCH_FILE_BYTES:
-                count += 1
-                if len(samples) < _MAX_SKIPPED_SAMPLES:
-                    samples.append(rel_root)
-        return count, samples
 
     def _search_python(
         self,
