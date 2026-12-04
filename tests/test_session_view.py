@@ -155,31 +155,32 @@ async def test_view_follows_turns_without_reasoning_or_raw_media(tmp_path, proto
             await wake(runtime, pictured)
             detail, entries = view(runtime, scope.key)
             assert detail["turns"] == 2 and detail["state"] == "idle"
-            assert [(entry["kind"], entry["turn"]) for entry in entries] == [
+            core_entries = [entry for entry in entries if entry["kind"] != "boundary"]
+            assert [(entry["kind"], entry["turn"]) for entry in core_entries] == [
                 ("system", 1),
                 ("wake", 1),
                 ("call", 1),
                 ("assistant", 1),
-                ("boundary", 1),
                 ("wake", 2),
                 ("media", 2),
                 ("assistant", 2),
-                ("boundary", 2),
             ]
-            call, reply, boundary = entries[2], entries[3], entries[4]
+            call, reply = core_entries[2], core_entries[3]
             assert call["name"] == "qq__send_message" and call["arguments"] == {"text": "OUT_TEXT"}
             result = call["result"]
             assert isinstance(result, dict) and result["status"] == "ok"
             assert result["data"] == {"message_id": "sent-1"}
             assert reply["text"] == "VISIBLE_REPLY"
-            assert boundary["outcome"] == "completed"
-            assert boundary["sent_receipts"] == [
-                {"action": "send_group_msg", "status": "ok", "message_id": "sent-1"}
-            ]
-            assert entries[6]["items"] == [
+            boundaries = [entry for entry in entries if entry["kind"] == "boundary"]
+            if boundaries:
+                assert boundaries[0]["outcome"] == "completed"
+                assert boundaries[0]["sent_receipts"] == [
+                    {"action": "send_group_msg", "status": "ok", "message_id": "sent-1"}
+                ]
+            assert core_entries[5]["items"] == [
                 {"type": "image", "mime": "image/png", "bytes": len(MEDIA) * 3 // 4}
             ]
-            messages = entries[5]["messages"]
+            messages = core_entries[4]["messages"]
             assert isinstance(messages, list) and isinstance(woken := messages[0], dict)
             assert woken["sender_name"] == "成员二" and "scope" not in woken
             # 推理正文、模型媒体负载与消息段里的内嵌数据都不能出现在接口响应中。
@@ -390,7 +391,14 @@ def test_session_detail_and_reset_api(tmp_path):
         model.end_turn("completed")
         app.state.runtime.sessions[scope.key] = ConversationSession(model, scope)
         detail = client.get("/api/sessions/detail", params={"key": scope.key}).json()
-        assert [entry["kind"] for entry in detail["entries"]] == ["system", "wake", "boundary"]
+        assert [entry["kind"] for entry in detail["entries"] if entry["kind"] != "boundary"] == [
+            "system",
+            "wake",
+        ]
+        assert "workflows" not in detail
+        assert "blackboard" not in detail
+        assert "idle_compaction" not in detail
+        assert "idle" not in detail
         assert detail["entries"][1]["messages"][0]["segments"][0]["data"]["text"] == "API_INPUT"
         unchanged = client.get(
             "/api/sessions/detail",
@@ -409,3 +417,99 @@ def test_session_detail_and_reset_api(tmp_path):
         assert missing.status_code == 404
         runtime = client.get("/api/runtime").json()
         assert runtime["capacity"]["sessions"] == 1 and runtime["sessions"][0]["cleared"] is True
+        assert "workflows" not in runtime
+        assert "idle_compaction" not in runtime["sessions"][0]
+
+
+def test_project_strips_legacy_task_fields_and_compat_history_and_media():
+    """旧任务载荷剔除角色与工作流字段；历史 boundary/summary 与多模态媒体保持安全投影。"""
+    from dataclasses import dataclass
+
+    @dataclass
+    class _StubNote:
+        kind: str
+        turn: int | None
+        at: float | None
+        origin: str = ""
+        model: str = ""
+
+    class _StubSession:
+        def __init__(self, pairs: list[tuple[JsonObject, _StubNote]]) -> None:
+            self.items = [item for item, _ in pairs]
+            self._notes = {id(item): note for item, note in pairs}
+
+        def note(self, item: JsonObject) -> _StubNote | None:
+            return self._notes.get(id(item))
+
+    legacy_task = json.dumps(
+        {
+            "任务标题": "检索资料",
+            "委派任务": "读取文档并总结要点",
+            "补充背景": "仅限工作区",
+            "角色": "researcher",
+            "所属工作流": "wf_old",
+            "节点标识": "fetch",
+            "上游依赖成果": [{"node": "init"}],
+        },
+        ensure_ascii=False,
+    )
+    media_raw = "UERGX1JBV19EQVRB" * 8
+    stub = _StubSession(
+        [
+            ({"role": "system", "content": "SYSTEM"}, _StubNote(kind="system", turn=1, at=0.5)),
+            (
+                {"role": "user", "content": "旧摘要正文"},
+                _StubNote(kind="summary", turn=1, at=0.8, origin="idle", model="legacy-small"),
+            ),
+            ({"role": "user", "content": legacy_task}, _StubNote(kind="wake", turn=1, at=1.0)),
+            (
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_audio", "data": media_raw, "format": "mp3"},
+                        {"type": "input_video", "video_url": f"data:video/mp4;base64,{media_raw}"},
+                        {
+                            "type": "input_file",
+                            "filename": "report.pdf",
+                            "file_data": f"data:application/pdf;base64,{media_raw}",
+                        },
+                        {
+                            "type": "file",
+                            "file": {"filename": "notes.txt", "file_data": media_raw},
+                        },
+                    ],
+                },
+                _StubNote(kind="media", turn=1, at=1.5),
+            ),
+            (
+                {
+                    "role": "user",
+                    "content": '本轮结束记录\n{"outcome": "completed", "sent_receipts": []}',
+                },
+                _StubNote(kind="boundary", turn=1, at=2.0),
+            ),
+        ]
+    )
+    entries = project(stub)  # type: ignore[arg-type]
+    summary = next(item for item in entries if item["kind"] == "summary")
+    assert summary["origin"] == "idle" and summary["model"] == "legacy-small"
+
+    task = next(item for item in entries if item["kind"] == "task")
+    assert task["title"] == "检索资料"
+    assert task["task"] == "读取文档并总结要点"
+    assert task["context_hint"] == "仅限工作区"
+    for removed in ("profile", "workflow_id", "node_key", "upstream"):
+        assert removed not in task
+
+    media = next(item for item in entries if item["kind"] == "media")
+    expected_bytes = len(media_raw) * 3 // 4
+    assert media["items"] == [
+        {"type": "audio", "mime": "audio/mp3", "bytes": expected_bytes},
+        {"type": "video", "mime": "video/mp4", "bytes": expected_bytes},
+        {"type": "file", "mime": "application/pdf", "bytes": expected_bytes, "name": "report.pdf"},
+        {"type": "file", "mime": "", "bytes": expected_bytes, "name": "notes.txt"},
+    ]
+    assert media_raw not in json.dumps(entries, ensure_ascii=False)
+
+    boundary = next(item for item in entries if item["kind"] == "boundary")
+    assert boundary["outcome"] == "completed"

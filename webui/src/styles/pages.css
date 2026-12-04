@@ -589,64 +589,6 @@ a.activity-scope:hover {
 }
 
 /* ---------- 后台子代理 ---------- */
-.subagent-list {
-  display: flex;
-  flex-direction: column;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-  border: 1px solid var(--border);
-  border-radius: var(--r);
-  overflow: hidden;
-  background: var(--surface-2);
-}
-.subagent-list-row {
-  position: relative;
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 8px 12px;
-  padding: 10px 14px;
-  transition: background-color var(--dur) var(--ease);
-}
-.subagent-list-row + .subagent-list-row {
-  border-top: 1px solid var(--border);
-}
-.subagent-list-row:hover {
-  background: var(--surface-hover);
-}
-.subagent-list-main {
-  min-width: 0;
-}
-.subagent-list-title {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  font-size: var(--fs-sm);
-  font-weight: 500;
-}
-.subagent-list-title a {
-  color: var(--text);
-}
-.subagent-list-title a::after {
-  position: absolute;
-  inset: 0;
-  content: "";
-}
-.subagent-list-title a:hover {
-  text-decoration: none;
-}
-.subagent-list-row .btn {
-  position: relative;
-  z-index: 1;
-}
-.subagent-list-meta {
-  margin-top: 2px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 .subagent-inline-card {
   display: flex;
   flex-wrap: wrap;
@@ -1245,136 +1187,7 @@ button.file-name:hover {
   margin-bottom: 2px;
 }
 
-/* ---------- 多子代理工作流、检查点与工件 ---------- */
-.workflow-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.card > .workflow-list {
-  padding: 12px 16px;
-}
-.workflow-card {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 12px 14px;
-  border: 1px solid var(--border);
-  border-radius: var(--r);
-  background: var(--surface-2);
-}
-.workflow-card-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 10px 12px;
-  min-width: 0;
-}
-.workflow-card-main {
-  flex: 1 1 220px;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-.workflow-card-actions {
-  display: inline-flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-}
-.workflow-broadcast {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 10px 12px;
-  border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border));
-  border-radius: var(--r-sm);
-  background: var(--surface);
-}
-.workflow-broadcast-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 4px 10px;
-  font-weight: 500;
-}
-.workflow-detail-panel {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding-top: 10px;
-  border-top: 1px solid var(--border);
-}
-.workflow-detail-loading {
-  display: flex;
-  justify-content: center;
-  padding: 12px 0;
-}
-.workflow-dag-section {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-.workflow-dag-section h4 {
-  margin: 0;
-  font-weight: 600;
-}
-.workflow-dag-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-.workflow-dag-row {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 8px 10px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-sm);
-  background: var(--surface);
-}
-.workflow-dag-main {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-}
-.workflow-dag-link {
-  color: var(--accent-text);
-  font-weight: 600;
-}
-.workflow-dag-meta {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px 12px;
-}
-.workflow-dag-deps {
-  display: inline-flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px;
-}
-.workflow-dep-tag {
-  padding: 1px 5px;
-  border-radius: var(--r-sm);
-  background: var(--surface-2);
-  border: 1px solid var(--border);
-  font-size: 11px;
-  color: var(--text-2);
-}
-.board-entry-value {
-  margin: 4px 0 0;
-  max-height: 240px;
-}
+/* ---------- 实时命令与下级子代理 ---------- */
 .live-exec-box {
   display: flex;
   flex-direction: column;
@@ -1399,93 +1212,34 @@ button.file-name:hover {
   margin: 0;
   max-height: 220px;
 }
-.workflow-nodes {
+.subagent-children-list {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
 }
-.workflow-node-chip {
+.subagent-child-chip {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 4px 10px;
-  border-radius: var(--r-sm);
+  max-width: 280px;
+  padding: 5px 10px;
   border: 1px solid var(--border);
-  background: var(--surface);
+  border-radius: var(--r);
+  background: var(--surface-2);
   color: var(--text);
   font-size: var(--fs-xs);
   text-decoration: none;
-  transition: background var(--dur) var(--ease), border-color var(--dur) var(--ease), box-shadow var(--dur) var(--ease);
+  transition:
+    background-color var(--dur) var(--ease),
+    border-color var(--dur) var(--ease);
 }
-.workflow-node-chip:hover {
-  box-shadow: var(--shadow-hover);
-}
-.workflow-node-chip.tone-neutral:hover {
-  background: var(--surface-hover);
+.subagent-child-chip:hover {
   border-color: var(--border-strong);
-}
-.workflow-node-chip.tone-accent {
-  border-color: var(--accent);
-  background: var(--accent-soft);
-}
-.workflow-node-chip.tone-success {
-  border-color: var(--success);
-  background: var(--success-soft);
-}
-.workflow-node-chip.tone-warning {
-  border-color: var(--warning);
-  background: var(--warning-soft);
-}
-.workflow-node-chip.tone-danger {
-  border-color: var(--danger);
-  background: var(--danger-soft);
-}
-.workflow-node-meta {
-  color: var(--text-2);
-  max-width: 140px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.workflow-inline-card {
-  align-items: flex-start;
-}
-.checkpoint-list,
-.artifact-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-.checkpoint-item {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 8px 10px;
-  border-radius: var(--r-sm);
-  border: 1px solid var(--border);
-  background: var(--surface-2);
-}
-.checkpoint-head {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-.artifact-item {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  padding: 6px 10px;
-  border-radius: var(--r-sm);
-  border: 1px solid var(--border);
-  background: var(--surface-2);
+  background: var(--surface-hover);
+  text-decoration: none;
 }
 
-/* ---------- 右侧子代理与工作流常驻面板 ---------- */
+/* ---------- 右侧子代理常驻面板 ---------- */
 @keyframes aside-pulse {
   0% {
     transform: scale(1);
@@ -1797,23 +1551,6 @@ button.file-name:hover {
   flex-shrink: 0;
   color: var(--accent-text);
 }
-.aside-stage-pill {
-  max-width: 110px;
-  margin-left: auto;
-  padding: 1px 6px;
-  border-radius: var(--r-sm);
-  background: var(--surface-2);
-  color: var(--text-2);
-  font-size: 11px;
-}
-.aside-sub-note {
-  display: -webkit-box;
-  overflow: hidden;
-  line-height: 1.4;
-  overflow-wrap: anywhere;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-}
 .aside-sub-error {
   display: -webkit-box;
   overflow: hidden;
@@ -1827,162 +1564,107 @@ button.file-name:hover {
   color: var(--danger-text);
 }
 
-/* 右侧工作流卡片 */
-.aside-wf-card {
-  gap: 8px;
-}
-.aside-wf-card:hover {
-  background: var(--surface);
-}
-.aside-wf-head {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  min-width: 0;
-}
-.aside-wf-icon {
-  flex-shrink: 0;
-  color: var(--accent-text);
-}
-.aside-wf-title {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  font-size: var(--fs-sm);
-  font-weight: 600;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.aside-wf-progress {
+/* 嵌套子代理层级树与折叠过渡 */
+.aside-tree-item {
   display: flex;
   flex-direction: column;
-  gap: 5px;
-}
-.aside-wf-progress .meter {
-  height: 4px;
-}
-.aside-wf-nodes {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-.aside-wf-node {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
   min-width: 0;
-  padding: 7px 8px;
-  border: 1px solid var(--border);
-  border-radius: var(--r);
-  background: var(--surface-2);
+}
+.aside-tree-children {
+  display: grid;
+  grid-template-rows: 1fr;
+  opacity: 1;
   transition:
-    border-color var(--dur) var(--ease),
-    background-color var(--dur) var(--ease);
+    grid-template-rows 180ms var(--ease),
+    opacity 150ms var(--ease);
 }
-.aside-wf-node:hover {
-  border-color: var(--border-strong);
+.aside-tree-children.is-collapsed {
+  grid-template-rows: 0fr;
+  opacity: 0;
+  pointer-events: none;
+}
+.aside-tree-children-inner {
+  min-height: 0;
+  overflow: hidden;
+}
+.aside-tree-list {
+  gap: 5px;
+  padding-top: 5px;
+}
+.aside-tree-children.is-indented > .aside-tree-children-inner > .aside-tree-list {
+  margin-left: 7px;
+  padding-left: 10px;
+  border-left: 1px solid var(--border);
+}
+.aside-sub-card.is-nested {
+  padding: 8px 10px;
+  border-radius: var(--r);
+  background: color-mix(in srgb, var(--surface) 76%, var(--surface-2));
+  box-shadow: none;
+}
+.aside-sub-card.is-nested:hover {
   background: var(--surface-hover);
 }
-.aside-wf-node.is-selected {
-  border-color: color-mix(in srgb, var(--accent) 46%, var(--border));
+.aside-sub-card.is-nested.is-selected {
   background: var(--accent-soft);
 }
-.aside-wf-node-head {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-.aside-wf-node-link {
-  display: flex;
-  flex: 1;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  color: var(--text);
-  font-size: var(--fs-xs);
+.aside-depth-tag {
   font-weight: 500;
 }
-.aside-wf-node-link::after {
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  content: "";
-}
-.aside-wf-node-link:hover {
-  text-decoration: none;
-}
-.aside-wf-node.is-selected .aside-wf-node-link {
-  color: var(--accent-text);
-}
-.aside-wf-node-key {
-  flex-shrink: 0;
-  padding: 1px 5px;
-  border-radius: 4px;
-  background: var(--surface);
-  color: var(--text-2);
-  font-size: 11px;
-}
-.aside-wf-node-meta {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 2px 5px;
-  padding-left: 20px;
-}
-.aside-wf-node-state.tone-accent {
-  color: var(--accent-text);
-}
-.aside-wf-node-state.tone-success {
-  color: var(--success-text);
-}
-.aside-wf-node-state.tone-warning {
-  color: var(--warning-text);
-}
-.aside-wf-node-state.tone-danger {
-  color: var(--danger-text);
-}
-.aside-wf-actions {
+.aside-parent-ref {
   display: flex;
   align-items: center;
   gap: 4px;
-  margin-top: -2px;
-}
-.aside-wf-broadcast,
-.aside-wf-detail {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding-top: 8px;
-  border-top: 1px solid var(--border);
-  animation: pop-in 140ms var(--ease);
-}
-.aside-wf-textarea {
-  min-height: 58px;
-  padding: 8px 10px;
-  font-size: var(--fs-xs);
-}
-.aside-wf-broadcast-foot {
-  display: flex;
-  justify-content: flex-end;
-  gap: 6px;
-}
-.aside-wf-board {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-.aside-wf-artifacts {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-.aside-wf-artifact {
-  display: flex;
-  align-items: center;
-  gap: 6px;
   min-width: 0;
+  font-size: 11px;
+  line-height: 1.2;
+}
+.aside-parent-ref svg {
+  flex-shrink: 0;
+}
+.aside-parent-link {
+  position: relative;
+  z-index: 1;
+  color: var(--text-2);
+}
+.aside-parent-link:hover {
+  color: var(--accent-text);
+}
+.aside-branch-toggle {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 18px;
+  margin-left: auto;
+  padding: 0 5px 0 3px;
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-3);
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+  transition:
+    background-color var(--dur) var(--ease),
+    color var(--dur) var(--ease);
+}
+.aside-branch-toggle:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+.aside-branch-toggle:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--focus);
+}
+.aside-branch-toggle svg {
+  transform: rotate(90deg);
+  transition: transform 160ms var(--ease);
+}
+.aside-branch-toggle.is-collapsed svg {
+  transform: rotate(0deg);
 }
 
 .aside-empty {
@@ -2147,12 +1829,6 @@ button.file-name:hover {
   }
   .subagent-control {
     padding: 14px 16px;
-  }
-  .subagent-list-row {
-    padding: 10px 12px;
-  }
-  .subagent-list-meta {
-    white-space: normal;
   }
   .session-turn-head,
   .session-standalone {

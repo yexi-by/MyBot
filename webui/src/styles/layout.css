@@ -541,7 +541,7 @@
   background: var(--canvas);
 }
 
-/* ---------- 第三栏：右侧子代理与工作流常驻面板 ---------- */
+/* ---------- 第三栏：右侧子代理常驻面板 ---------- */
 .master-detail.has-aside {
   grid-template-columns: var(--list-w) minmax(0, 1fr) var(--aside-w);
   transition: grid-template-columns 220ms var(--ease);

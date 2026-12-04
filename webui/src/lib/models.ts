@@ -28,13 +28,13 @@ export const conversationCopyParts: ConversationCopyPart[] = [
   },
   {
     id: "context",
-    label: "上下文与闲时压缩",
-    description: "压缩触发/目标比例、工具溢写上限、冷缓存瘦身与闲时深度压缩",
+    label: "上下文与缓存",
+    description: "轮内压缩触发/目标比例、工具溢写上限与冷缓存瘦身",
   },
   {
     id: "subagent",
     label: "子代理调度与模型",
-    description: "子代理并发上限、默认步数/超时、停滞阈值及独立子代理模型链",
+    description: "子代理并发上限、最大嵌套深度、默认步数/超时及独立子代理模型链",
   },
   {
     id: "permissions",
@@ -166,13 +166,6 @@ export function providerUsage(
       ...(getAt(conversation, ["model", "provider"]) === provider ? ["会话模型"] : []),
       ...(listUsesProvider(getAt(conversation, ["fallback_models"]), provider)
         ? ["回落模型"]
-        : []),
-      ...(getAt(conversation, ["context", "idle_compaction", "model", "provider"]) === provider ||
-      listUsesProvider(
-        getAt(conversation, ["context", "idle_compaction", "fallback_models"]),
-        provider,
-      )
-        ? ["压缩模型"]
         : []),
       ...(getAt(conversation, ["subagent", "model", "provider"]) === provider ||
       listUsesProvider(getAt(conversation, ["subagent", "fallback_models"]), provider)

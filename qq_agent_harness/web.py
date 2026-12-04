@@ -56,6 +56,41 @@ SESSION_COOKIE = "qah_console_session"
 PUBLIC_API_PATHS = frozenset(
     {"/api/health", "/api/auth/status", "/api/auth/login", "/api/auth/logout"}
 )
+_DEPRECATED_SUBAGENT_FIELDS = frozenset(
+    {
+        "profile",
+        "workflow_id",
+        "node_key",
+        "depends_on",
+        "check_in_seconds",
+        "retained_bytes",
+        "progress",
+        "artifacts",
+        "checkpoints",
+        "blackboard",
+        "stall_warning",
+    }
+)
+
+
+def _project_subagent(payload: JsonObject) -> JsonObject:
+    """剔除已移除的编排/黑板/角色/停滞字段，并确保透出嵌套层级字段。"""
+    cleaned: JsonObject = {
+        key: value for key, value in payload.items() if key not in _DEPRECATED_SUBAGENT_FIELDS
+    }
+    cleaned.setdefault("parent_subagent_id", "")
+    cleaned.setdefault("depth", 0)
+    return cleaned
+
+
+def _project_subagents(items: JsonValue) -> list[JsonValue]:
+    if not isinstance(items, list):
+        return []
+    return [_project_subagent(item) for item in items if isinstance(item, dict)]
+
+
+def _project_session_summary(payload: JsonObject) -> JsonObject:
+    return {key: value for key, value in payload.items() if key not in ("idle", "idle_compaction")}
 
 
 class SaveConfig(Model):
@@ -78,10 +113,6 @@ class ResetSession(Model):
     scope_key: str
     # 会话正在处理时，先停止本轮再重置；否则返回冲突。
     stop: bool = False
-
-
-class CompactSession(Model):
-    scope_key: str = Field(min_length=1)
 
 
 class ResetProviderHealth(Model):
@@ -118,16 +149,6 @@ class SendSubagentRequest(Model):
     timeout_seconds: float | None = Field(
         default=None, ge=MIN_TIMEOUT_SECONDS, le=MAX_TIMEOUT_SECONDS
     )
-
-
-class CancelWorkflowRequest(Model):
-    workflow_id: str = Field(min_length=1, max_length=64)
-    reason: str = Field(default="", max_length=300)
-
-
-class SendWorkflowRequest(Model):
-    workflow_id: str = Field(min_length=1, max_length=64)
-    message: str = Field(min_length=1, max_length=6000)
 
 
 class PreviewImageRequest(Model):
@@ -474,10 +495,20 @@ def create_app(config_path: Path, *, connect_mcp: bool = True) -> FastAPI:
     @app.get("/api/runtime")
     async def status() -> JsonObject:
         result = runtime.snapshot()
+        result.pop("workflows", None)
+        if isinstance(raw_turns := result.get("turns"), list):
+            result["turns"] = [
+                {key: value for key, value in item.items() if key != "idle"}
+                for item in raw_turns
+                if isinstance(item, dict)
+            ]
+        if isinstance(raw_sessions := result.get("sessions"), list):
+            result["sessions"] = [
+                _project_session_summary(item) for item in raw_sessions if isinstance(item, dict)
+            ]
         result["started_at"] = started_at
         result["timers"] = timers.snapshot()
-        result["subagents"] = subagents.snapshot()
-        result["workflows"] = subagents.workflow_snapshot()
+        result["subagents"] = _project_subagents(subagents.snapshot())
         result["napcat"] = {**hub.status(), "expected_bot_id": startup.napcat.expected_bot_id}
         servers: JsonObject = {}
         for name, config in store.settings.mcp.items():
@@ -498,7 +529,7 @@ def create_app(config_path: Path, *, connect_mcp: bool = True) -> FastAPI:
         detail = subagents.inspect_detail(id, since=since)
         if detail is None:
             raise HTTPException(404, "子代理不存在或已被回收")
-        return detail
+        return _project_subagent(detail)
 
     @app.post("/api/subagents/cancel")
     async def cancel_subagent(request: CancelSubagentRequest) -> JsonObject:
@@ -517,35 +548,6 @@ def create_app(config_path: Path, *, connect_mcp: bool = True) -> FastAPI:
                 source="operator",
                 extra_steps=request.extra_steps,
                 timeout_seconds=request.timeout_seconds,
-            )
-        except SubagentNotFound as error:
-            raise HTTPException(404, str(error)) from None
-        except SubagentBusyError as error:
-            raise HTTPException(409, str(error)) from None
-        except ValueError as error:
-            raise HTTPException(400, str(error)) from None
-
-    @app.get("/api/workflows/detail")
-    async def workflow_detail(id: str) -> JsonObject:
-        detail = subagents.inspect_workflow_detail(id)
-        if detail is None:
-            raise HTTPException(404, "工作流不存在或已被回收")
-        return detail
-
-    @app.post("/api/workflows/cancel")
-    async def cancel_workflow(request: CancelWorkflowRequest) -> JsonObject:
-        try:
-            return await subagents.cancel_workflow(
-                request.workflow_id.strip(), reason=request.reason, source="operator"
-            )
-        except SubagentNotFound as error:
-            raise HTTPException(404, str(error)) from None
-
-    @app.post("/api/workflows/send")
-    async def send_workflow(request: SendWorkflowRequest) -> JsonObject:
-        try:
-            return await subagents.broadcast_workflow_steer(
-                request.workflow_id.strip(), request.message, source="operator"
             )
         except SubagentNotFound as error:
             raise HTTPException(404, str(error)) from None
@@ -636,7 +638,14 @@ def create_app(config_path: Path, *, connect_mcp: bool = True) -> FastAPI:
         detail = runtime.inspect(key, since=since, session_id=session)
         if detail is None:
             raise HTTPException(404, "会话尚未建立或已被回收")
-        return detail
+        cleaned = {
+            name: value
+            for name, value in detail.items()
+            if name not in ("idle", "idle_compaction", "workflows", "blackboard")
+        }
+        if "subagents" in cleaned:
+            cleaned["subagents"] = _project_subagents(cleaned["subagents"])
+        return cleaned
 
     @app.post("/api/sessions/reset")
     async def reset_session(request: ResetSession) -> JsonObject:
@@ -646,18 +655,6 @@ def create_app(config_path: Path, *, connect_mcp: bool = True) -> FastAPI:
             raise HTTPException(404, "会话尚未建立或已被回收") from None
         except SessionBusy as error:
             raise HTTPException(409, str(error)) from None
-
-    @app.post("/api/sessions/compact")
-    async def compact_session(request: CompactSession) -> JsonObject:
-        try:
-            started = runtime.compact_now(request.scope_key)
-            return {"started": started, "scope_key": request.scope_key}
-        except KeyError:
-            raise HTTPException(404, "会话尚未建立或已被回收") from None
-        except SessionBusy as error:
-            raise HTTPException(409, str(error)) from None
-        except ValueError as error:
-            raise HTTPException(400, str(error)) from None
 
     @app.post("/api/providers/health/reset")
     async def reset_provider_health(request: ResetProviderHealth) -> JsonObject:

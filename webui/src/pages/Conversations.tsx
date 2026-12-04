@@ -40,13 +40,11 @@ import type { Json, ObjectValue, Path } from "../lib/types";
 import { confirm, toast } from "../lib/ui";
 import type { Route } from "../routes";
 import {
-  compactionModelSection,
   contextSection,
   conversationEntries,
   defaultConversation,
   defaultModelChoice,
   fieldId,
-  idleCompactionSection,
   limitsSection,
   promptsSection,
   sessionModelSection,
@@ -394,7 +392,7 @@ function AddGroupDialog({ open, onClose }: { open: boolean; onClose: () => void 
             ]}
           />
           <span className="field-help">
-            一键复制唤醒与跨会话、提示词与知识库、会话模型、闲时压缩与能力权限；添加后仍可单独修改。
+            一键复制唤醒与跨会话、提示词与知识库、会话模型、上下文策略、子代理与能力权限；添加后仍可单独修改。
           </span>
         </div>
         <section className="picker">
@@ -848,8 +846,8 @@ function ConversationDetail({ route }: { route: ConversationRoute }) {
   const label = kind === "private" ? "私聊" : "群 " + route.id;
   const model = object(conversation.model);
   const ctxCfg = object(conversation.context);
-  const idle = object(ctxCfg.idle_compaction);
-  const compactor = object(idle.model);
+  const triggerPct = typeof ctxCfg.trigger_percent === "number" ? ctxCfg.trigger_percent : 80;
+  const targetPct = typeof ctxCfg.target_percent === "number" ? ctxCfg.target_percent : 35;
   const subagentCfg = object(conversation.subagent);
   const subagentModel = object(subagentCfg.model);
   const hasProviders = Object.keys(object(state.draft.providers)).length > 0;
@@ -895,7 +893,7 @@ function ConversationDetail({ route }: { route: ConversationRoute }) {
     { id: "section-limits", label: "限制" },
     { id: "section-prompts", label: "提示词" },
     { id: "section-session-model", label: "模型与回落" },
-    { id: "section-context", label: "上下文与压缩" },
+    { id: "section-context", label: "上下文与缓存" },
     { id: "section-subagent", label: "子代理" },
     { id: "section-permissions", label: "能力权限" },
   ];
@@ -1034,13 +1032,6 @@ function ConversationDetail({ route }: { route: ConversationRoute }) {
             </Banner>
           )
         )}
-        {idle.enabled === true &&
-          !!compactor.provider &&
-          (typeof compactor.name !== "string" || !compactor.name.trim()) && (
-            <Banner tone="warning" icon={CircleAlert}>
-              压缩模型还没有填写模型名称，闲时压缩会暂时使用会话模型。
-            </Banner>
-          )}
         {!!subagentModel.provider &&
           (typeof subagentModel.name !== "string" || !subagentModel.name.trim()) && (
             <Banner tone="warning" icon={CircleAlert}>
@@ -1091,28 +1082,15 @@ function ConversationDetail({ route }: { route: ConversationRoute }) {
           helpFor={{
             max_context_tokens: budget
               ? "接近 " +
-                formatNumber(Math.floor((budget * 80) / 100)) +
-                " token（80%）时自动触发轮内压缩，压回约 " +
-                formatNumber(Math.floor((budget * 20) / 100)) +
-                " token（20%）。"
+                formatNumber(Math.floor((budget * triggerPct) / 100)) +
+                ` token（${triggerPct}%）时自动触发轮内压缩，压回约 ` +
+                formatNumber(Math.floor((budget * targetPct) / 100)) +
+                ` token（${targetPct}%）。`
               : undefined,
           }}
         />
         <FallbackModelsCard base={[...base, "fallback_models"]} />
         <ConfigSection def={contextSection} base={[...base, "context"]} />
-        <ConfigSection def={idleCompactionSection} base={[...base, "context", "idle_compaction"]} />
-        <ConfigSection
-          def={compactionModelSection}
-          base={[...base, "context", "idle_compaction", "model"]}
-        />
-        {((idle.enabled === true && !!compactor.provider) ||
-          (Array.isArray(idle.fallback_models) && idle.fallback_models.length > 0)) && (
-          <FallbackModelsCard
-            base={[...base, "context", "idle_compaction", "fallback_models"]}
-            title="闲时压缩备用回落链"
-            description="独立压缩模型失败或限流时按顺序切换，不会回退消耗主会话高配额模型。"
-          />
-        )}
         <ConfigSection def={subagentSection} base={[...base, "subagent"]} />
         <ConfigSection def={subagentModelSection} base={[...base, "subagent", "model"]} />
         {(!!subagentModel.provider ||

@@ -30,7 +30,7 @@ import {
   useGroupNames,
   useResource,
 } from "../lib/resource";
-import { sessionRoute, subagentRoute } from "../lib/sessions";
+import { formatSubagentSteps, sessionRoute, subagentRoute } from "../lib/sessions";
 import { setSkin, setTheme } from "../lib/theme";
 import { object } from "../lib/types";
 import type { Path } from "../lib/types";
@@ -118,7 +118,8 @@ function useCommands(): Command[] {
           scopeLabel(sub.scope_key, groups) +
           " · " +
           subagentState(sub.state).text +
-          ` · ${sub.step}/${sub.max_steps} 步`,
+          " · " +
+          formatSubagentSteps(sub.step, sub.max_steps),
         keywords: sub.subagent_id + " " + sub.scope_key,
         icon: Bot,
         run: go(subagentRoute(sub.scope_key, sub.subagent_id)),

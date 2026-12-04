@@ -46,7 +46,6 @@ export const resultStatus = (status: string | undefined) =>
   lookup(results, status);
 
 const subagentStates: Record<string, Label> = {
-  waiting: { text: "等待前置", tone: "neutral" },
   queued: { text: "排队调度", tone: "neutral" },
   running: { text: "运行中", tone: "accent" },
   retrying: { text: "等待重试", tone: "warning" },
@@ -56,30 +55,9 @@ const subagentStates: Record<string, Label> = {
   timeout: { text: "已超时", tone: "warning" },
   failed: { text: "运行失败", tone: "danger" },
   cancelled: { text: "已停止", tone: "neutral" },
-  skipped: { text: "已跳过", tone: "neutral" },
 };
 export const subagentState = (state: string | undefined): Label =>
   lookup(subagentStates, state);
-
-const workflowStates: Record<string, Label> = {
-  running: { text: "编排运行中", tone: "accent" },
-  completed: { text: "全部完成", tone: "success" },
-  partial: { text: "部分完成", tone: "warning" },
-  failed: { text: "执行失败", tone: "danger" },
-  cancelled: { text: "已停止", tone: "neutral" },
-};
-export const workflowState = (state: string | undefined): Label =>
-  lookup(workflowStates, state);
-
-const subagentProfiles: Record<string, string> = {
-  general: "通用",
-  researcher: "检索调研",
-  engineer: "工程处理",
-  writer: "文稿排版",
-  reviewer: "核验审查",
-};
-export const subagentProfileLabel = (profile: string | undefined): string =>
-  (profile && subagentProfiles[profile]) || profile || "通用";
 
 const circuitReasons: Record<string, string> = {
   quota_exhausted: "配额耗尽",
@@ -88,10 +66,8 @@ const circuitReasons: Record<string, string> = {
   upstream_errors: "上游连续异常",
   http_error: "接口异常",
   failed_response: "流式失败",
-  empty_response: "空响应",
   RequestTimeout: "请求超时",
-  circuit_open: "熔断保护",
-  half_open_busy: "探针探测中",
+  circuit_open: "冷却保护",
 };
 export const circuitReason = (reason: string | undefined): string =>
   (reason && circuitReasons[reason]) || reason || "";
@@ -103,10 +79,8 @@ const turnStates: Record<string, Label> = {
   compacting: { text: "轮内压缩", tone: "warning" },
   retrying: { text: "等待重试", tone: "warning" },
 };
-export const turnState = (state: string | undefined, idle?: boolean): Label =>
-  idle && state === "compacting"
-    ? { text: "闲时压缩", tone: "warning" }
-    : lookup(turnStates, state);
+export const turnState = (state: string | undefined): Label =>
+  lookup(turnStates, state);
 
 export const toolScopes: Record<ToolScope, string> = {
   both: "群聊和私聊",

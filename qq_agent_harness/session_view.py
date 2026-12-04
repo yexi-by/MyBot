@@ -100,35 +100,56 @@ def _message(value: JsonValue) -> JsonValue:
     return value
 
 
+def _data_url_meta(url: JsonValue) -> tuple[str, int]:
+    header, _, encoded = (url if isinstance(url, str) else "").partition(",")
+    mime = header.removeprefix("data:").split(";")[0] if header.startswith("data:") else ""
+    return mime, len(encoded) * 3 // 4 if encoded else 0
+
+
 def _media(content: JsonValue) -> list[JsonValue]:
     """只给类型、格式和估算体积；data URL 与 base64 不返回。"""
     media: list[JsonValue] = []
     for part in content if isinstance(content, list) else []:
         if not isinstance(part, dict):
             continue
-        if part.get("type") in ("image_url", "input_image"):
+        kind = part.get("type")
+        if kind in ("image_url", "input_image"):
             url = part.get("image_url")
             if isinstance(url, dict):
                 url = url.get("url")
-            header, _, encoded = (url if isinstance(url, str) else "").partition(",")
-            media.append(
-                {
-                    "type": "image",
-                    "mime": header.removeprefix("data:").split(";")[0],
-                    "bytes": len(encoded) * 3 // 4,
-                }
-            )
-        elif part.get("type") == "input_audio" and isinstance(
-            audio := part.get("input_audio"), dict
-        ):
-            encoded = audio.get("data")
+            mime, size = _data_url_meta(url)
+            media.append({"type": "image", "mime": mime, "bytes": size})
+        elif kind == "input_audio":
+            audio = part.get("input_audio")
+            source = audio if isinstance(audio, dict) else part
+            encoded = source.get("data")
+            fmt = str(source.get("format") or "")
             media.append(
                 {
                     "type": "audio",
-                    "mime": "audio/" + str(audio.get("format") or ""),
+                    "mime": f"audio/{fmt}" if fmt and "/" not in fmt else fmt,
                     "bytes": len(encoded) * 3 // 4 if isinstance(encoded, str) else 0,
                 }
             )
+        elif kind in ("video_url", "input_video"):
+            url = part.get("video_url")
+            if isinstance(url, dict):
+                url = url.get("url")
+            mime, size = _data_url_meta(url)
+            media.append({"type": "video", "mime": mime, "bytes": size})
+        elif kind in ("input_file", "file"):
+            file_obj = part.get("file")
+            source = file_obj if isinstance(file_obj, dict) else part
+            data = source.get("file_data")
+            if isinstance(data, str) and data.startswith("data:"):
+                mime, size = _data_url_meta(data)
+            else:
+                mime = ""
+                size = len(data) * 3 // 4 if isinstance(data, str) else 0
+            entry: JsonObject = {"type": "file", "mime": mime, "bytes": size}
+            if isinstance(filename := source.get("filename"), str) and filename:
+                entry["name"] = filename
+            media.append(entry)
     return media
 
 
@@ -223,21 +244,12 @@ def _entry(kind: str, content: JsonValue) -> JsonObject:
                 "notice": data.get("历史限制") or "",
             }
         if kind == "wake" and isinstance(task_text := data.get("委派任务"), str):
-            task_entry: JsonObject = {
+            return {
                 "kind": "task",
                 "title": str(data.get("任务标题") or ""),
                 "task": task_text,
                 "context_hint": str(data.get("补充背景") or ""),
             }
-            if isinstance(role := data.get("角色"), str) and role:
-                task_entry["profile"] = role
-            if isinstance(wf_id := data.get("所属工作流"), str) and wf_id:
-                task_entry["workflow_id"] = wf_id
-            if isinstance(node_key := data.get("节点标识"), str) and node_key:
-                task_entry["node_key"] = node_key
-            if isinstance(upstream := data.get("上游依赖成果"), list) and upstream:
-                task_entry["upstream"] = upstream
-            return task_entry
         if kind == "wake" and isinstance(steers := data.get("子代理插话"), list):
             return {
                 "kind": "steer",
@@ -337,8 +349,8 @@ def project(session: ModelSession) -> list[JsonObject]:
         else:
             entry = {**base, **_entry(kind, item.get("content"))}
             if kind == "summary" and note is not None:
-                # 标出摘要由轮内还是闲时压缩生成，以及生成摘要的模型。
-                entry["origin"] = note.origin
-                entry["model"] = note.model
+                # 兼容历史摘要来源标注（含旧闲时压缩记录）以及生成摘要的模型。
+                entry["origin"] = getattr(note, "origin", "")
+                entry["model"] = getattr(note, "model", "")
             entries.append(entry)
     return [cleaned for entry in entries if isinstance(cleaned := scrub(entry), dict)]

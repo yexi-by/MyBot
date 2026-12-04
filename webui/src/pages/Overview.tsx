@@ -12,7 +12,6 @@ import {
   Clock,
   FolderOpen,
   Gauge,
-  GitBranch,
   MessageSquare,
   MessagesSquare,
   Plug,
@@ -49,11 +48,9 @@ import {
   circuitReason,
   mcpState,
   resultStatus,
-  subagentProfileLabel,
   subagentState,
   turnState,
   usageSources,
-  workflowState,
 } from "../lib/labels";
 import { linkHandler } from "../lib/navigation";
 import {
@@ -64,13 +61,13 @@ import {
   workspaceResource,
 } from "../lib/resource";
 import {
+  formatSubagentSteps,
   isSubagentActive,
   isSubagentExecuting,
   resetProviderHealth,
   sessionRoute,
   stopSubagent,
   stopTurn,
-  stopWorkflow,
   subagentRoute,
 } from "../lib/sessions";
 import { getAt, object } from "../lib/types";
@@ -82,7 +79,6 @@ import type {
   TimerItem,
   Turn,
   TurnContext,
-  WorkflowSummary,
 } from "../lib/types";
 import { toast } from "../lib/ui";
 import type { Tone } from "../lib/ui";
@@ -286,7 +282,7 @@ function ContextMeter({ context, showSource = false }: { context: TurnContext; s
 
 function TurnRow({ turn }: { turn: Turn }) {
   const groups = useGroupNames();
-  const state = turnState(turn.state, turn.idle);
+  const state = turnState(turn.state);
   const context = turn.context;
   const route = sessionRoute(turn.scope_key);
   const scope = parseScopeKey(turn.scope_key);
@@ -320,103 +316,6 @@ function TurnRow({ turn }: { turn: Turn }) {
   );
 }
 
-function ActiveWorkflows({ workflows }: { workflows: WorkflowSummary[] }) {
-  const groups = useGroupNames();
-  if (!workflows.length) return null;
-  const activeCount = workflows.filter((wf) => wf.state === "running").length;
-  const shown = workflows.slice(0, 6);
-  return (
-    <section className="card">
-      <header className="card-header">
-        <div className="grow">
-          <h2>多子代理工作流</h2>
-          <p className="card-subtitle">
-            DAG 依赖编排与并行扇出/汇合执行；点击任意节点可查看对应子代理轨迹。
-          </p>
-        </div>
-        {activeCount > 0 ? (
-          <Badge tone="accent">{activeCount} 个运行中</Badge>
-        ) : (
-          <span className="muted small">共 {workflows.length} 条记录</span>
-        )}
-      </header>
-      <ul className="workflow-list">
-        {shown.map((wf) => {
-          const st = workflowState(wf.state);
-          const scopeTitle = scopeLabel(wf.scope_key, groups);
-          const sessionHref = sessionRoute(wf.scope_key);
-          const done = wf.counts.completed;
-          const total = wf.counts.total;
-          return (
-            <li className="workflow-card" key={wf.workflow_id}>
-              <div className="workflow-card-head">
-                <QQAvatar kind="icon" icon={GitBranch} name={wf.title} size="md" tone={st.tone} />
-                <div className="workflow-card-main">
-                  <div className="turn-title">
-                    <a href={sessionHref} onClick={linkHandler(sessionHref)}>
-                      {wf.title}
-                    </a>
-                    <Badge tone={st.tone}>{st.text}</Badge>
-                    <span className="tiny muted num">
-                      {done}/{total} 节点完成
-                    </span>
-                  </div>
-                  <div className="turn-meta muted">
-                    {scopeTitle}
-                    {" · "}
-                    <span className="mono">{wf.workflow_id}</span>
-                    {" · 耗时 "}
-                    {formatDuration(wf.elapsed_seconds)}
-                    {wf.artifact_count > 0 ? ` · ${wf.artifact_count} 个工件` : ""}
-                    {wf.blackboard_entries > 0 ? ` · 黑板 ${wf.blackboard_entries} 项` : ""}
-                  </div>
-                </div>
-                {wf.state === "running" && (
-                  <Button
-                    size="sm"
-                    variant="danger-ghost"
-                    icon={CircleStop}
-                    onClick={() => void stopWorkflow(wf.workflow_id, wf.title)}
-                  >
-                    停止工作流
-                  </Button>
-                )}
-              </div>
-              <div className="workflow-nodes">
-                {wf.nodes.map((node) => {
-                  const nst = subagentState(node.state);
-                  const href = subagentRoute(wf.scope_key, node.subagent_id);
-                  return (
-                    <a
-                      key={node.subagent_id}
-                      href={href}
-                      onClick={linkHandler(href)}
-                      className={"workflow-node-chip tone-" + nst.tone}
-                      title={
-                        `${node.title}（${subagentProfileLabel(node.profile)}）· ${nst.text}` +
-                        (node.stage ? ` · 阶段：${node.stage}` : "") +
-                        (node.error ? ` · ${node.error}` : "")
-                      }
-                    >
-                      <StatusDot tone={nst.tone} />
-                      <span className="mono">{node.key}</span>
-                      <span className="workflow-node-meta">
-                        {node.stage
-                          ? node.stage + (node.percent !== undefined ? ` ${node.percent}%` : "")
-                          : nst.text}
-                      </span>
-                    </a>
-                  );
-                })}
-              </div>
-            </li>
-          );
-        })}
-      </ul>
-    </section>
-  );
-}
-
 function ActiveSubagents({ subagents }: { subagents: SubagentSummary[] }) {
   const groups = useGroupNames();
   if (!subagents.length) return null;
@@ -428,7 +327,7 @@ function ActiveSubagents({ subagents }: { subagents: SubagentSummary[] }) {
         <div className="grow">
           <h2>后台子代理</h2>
           <p className="card-subtitle">
-            在独立上下文中异步运行，不阻塞主对话；点击可查看实时轨迹、纠偏或续跑。
+            在独立上下文中异步运行，不阻塞主对话；支持受控嵌套派生，点击可查看实时轨迹、纠偏或续跑。
           </p>
         </div>
         {activeCount > 0 ? (
@@ -453,21 +352,15 @@ function ActiveSubagents({ subagents }: { subagents: SubagentSummary[] }) {
                     {item.title}
                   </a>
                   <Badge tone={st.tone}>{st.text}</Badge>
-                  {item.profile && item.profile !== "general" && (
-                    <Badge>{subagentProfileLabel(item.profile)}</Badge>
-                  )}
+                  {item.depth > 0 && <Badge>{`L${item.depth}`}</Badge>}
                   <span className="tiny muted num">
-                    {item.step}/{item.max_steps} 步
+                    {formatSubagentSteps(item.step, item.max_steps)}
                   </span>
                 </div>
                 <div className="turn-meta muted">
                   {scopeTitle}
-                  {item.node_key ? ` · 节点 ${item.node_key}` : ""}
                   {" · 耗时 "}
                   {formatDuration(item.elapsed_seconds)}
-                  {item.progress?.stage
-                    ? ` · ${item.progress.stage}${item.progress.percent !== undefined ? ` (${item.progress.percent}%)` : ""}`
-                    : ""}
                   {executing && item.current_tool ? ` · 正在执行 ${item.current_tool}` : ""}
                   {!active && item.finished_at ? ` · 结束于 ${formatRelative(item.finished_at)}` : ""}
                   {executing && item.idle_seconds >= 30 ? ` · 静默 ${formatDuration(item.idle_seconds)}` : ""}
@@ -576,7 +469,7 @@ function RetainedSessions({ sessions }: { sessions: RetainedSession[] }) {
       {sessions.length ? (
         <ul className="turns">
           {[...sessions].reverse().map((session) => {
-            const state = turnState(session.state, session.idle);
+            const state = turnState(session.state);
             const route = sessionRoute(session.scope_key);
             const scope = parseScopeKey(session.scope_key);
             const title = scopeLabel(session.scope_key, groups);
@@ -603,15 +496,6 @@ function RetainedSessions({ sessions }: { sessions: RetainedSession[] }) {
                     {session.cleared ? "上下文已重置，下次唤醒时重新建立" : "已接入 " + session.turns + " 轮"}
                     {session.updated_at > 0 ? " · 最近结束于 " + formatRelative(session.updated_at) : ""}
                     {session.context.compactions ? " · 已压缩 " + session.context.compactions + " 次" : ""}
-                    {!session.cleared && session.idle_compaction?.enabled && session.idle_compaction.status === "waiting" && session.idle_compaction.due_in_seconds > 0
-                      ? " · 距闲时压缩 " + formatDuration(session.idle_compaction.due_in_seconds)
-                      : ""}
-                    {!session.cleared && session.idle_compaction?.enabled && session.idle_compaction.status === "backoff" && session.idle_compaction.retry_in_seconds > 0
-                      ? " · 压缩重试等待 " + formatCooldown(session.idle_compaction.retry_in_seconds)
-                      : ""}
-                    {!session.cleared && session.idle_compaction?.enabled && session.idle_compaction.status === "model_unavailable"
-                      ? " · 压缩模型冷却中"
-                      : ""}
                   </div>
                 </div>
                 {!session.cleared ? <ContextMeter context={session.context} /> : <span />}
@@ -823,7 +707,7 @@ function QuickSessionList({ sessions, turns }: { sessions: RetainedSession[]; tu
           const scope = parseScopeKey(session.scope_key);
           const title = scopeLabel(session.scope_key, groups);
           const to = sessionRoute(session.scope_key);
-          const state = turnState(session.state, "idle" in session ? session.idle : undefined);
+          const state = turnState(session.state);
           const busy =
             busySet.has(session.scope_key) ||
             ("active_subagents" in session && (session.active_subagents ?? 0) > 0);
@@ -905,9 +789,9 @@ function ProviderHealthCard({ health }: { health?: ProvidersHealth }) {
     <section className="card">
       <header className="card-header">
         <div className="grow">
-          <h2>模型熔断与并发健康</h2>
+          <h2>模型冷却与并发健康</h2>
           <p className="card-subtitle">
-            按路由独立追踪日配额耗尽、限流冷却与熔断探针；配额耗尽时自动快速切换回落链，可随时手动清除异常状态。
+            按路由独立追踪限流冷却与并发状态；端点冷却时自动切换回落链，可随时手动清除异常状态。
           </p>
         </div>
         <div className="row">
@@ -1096,7 +980,6 @@ export function OverviewPage() {
             )}
           </section>
           <ProviderHealthCard health={data?.providers_health} />
-          <ActiveWorkflows workflows={data?.workflows ?? []} />
           <ActiveSubagents subagents={data?.subagents ?? []} />
           <ActiveTimers timers={data?.timers ?? []} />
           <RetainedSessions sessions={data?.sessions ?? []} />
