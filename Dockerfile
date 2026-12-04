@@ -31,6 +31,7 @@ RUN apt-get update \
       bzip2 \
       7zip \
       ffmpeg \
+      fluidsynth \
       libcairo2 \
       poppler-utils \
       qpdf \
