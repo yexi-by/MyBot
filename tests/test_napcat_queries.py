@@ -69,7 +69,9 @@ async def test_group_owner_fallback_cleans_data_and_uses_authorized_target(owner
 
     tools, context, settings = registry(Bot(remote))
     settings.groups["10"].policy.cross_groups = ["99"]
-    response = await tools.execute(context, "qq__get_group_detail_info", {"target_group_id": "99"})
+    response = await tools.execute(
+        context, "qq__get_group_info", {"detail": "full", "target_group_id": "99"}
+    )
     assert response.status == "ok" and isinstance(response.data, dict)
     assert response.data == {
         "group_id": "99",
@@ -111,7 +113,12 @@ async def test_member_profile_aggregation_checks_each_capability_and_parameter_p
     tools, context, settings = registry(bot)
     policy = settings.groups["10"].policy
     policy.tools["qq__nc_get_user_status"] = False
-    request: JsonObject = {"user_id": "123", "no_cache": True, "include_status": True}
+    request: JsonObject = {
+        "user_id": "123",
+        "no_cache": True,
+        "include_profile": True,
+        "include_status": True,
+    }
     response = await tools.execute(context, "qq__get_group_member_info", request)
     assert response.status == "ok" and isinstance(response.data, dict)
     assert response.data == {
@@ -154,7 +161,9 @@ async def test_member_query_rechecks_before_each_extra_read(stop: str) -> None:
     tools, context, settings = registry(bot)
     context.cancelled = lambda: cancelled
     response = await tools.execute(
-        context, "qq__get_group_member_info", {"user_id": "123", "include_status": True}
+        context,
+        "qq__get_group_member_info",
+        {"user_id": "123", "include_profile": True, "include_status": True},
     )
     assert [action for action, _ in bot.calls] == ["get_group_member_info", "get_stranger_info"]
     if stop == "cancel":
@@ -165,3 +174,17 @@ async def test_member_query_rechecks_before_each_extra_read(stop: str) -> None:
             "status": "error",
             "error_type": "PermissionDenied",
         }
+
+
+async def test_member_info_defaults_to_skipping_profile_lookup() -> None:
+    async def remote(action: str, params: JsonObject) -> JsonValue:
+        assert action == "get_group_member_info"
+        assert params == {"user_id": "123", "no_cache": False, "group_id": "10"}
+        return {"user_id": "123", "nickname": "群友", "role": "member"}
+
+    bot = Bot(remote)
+    tools, context, _ = registry(bot)
+    response = await tools.execute(context, "qq__get_group_member_info", {"user_id": "123"})
+    assert response.status == "ok" and isinstance(response.data, dict)
+    assert "profile" not in response.data
+    assert [action for action, _ in bot.calls] == ["get_group_member_info"]

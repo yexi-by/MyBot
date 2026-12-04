@@ -599,54 +599,18 @@ async def test_send_message_rejects_svg_as_image_before_napcat_call() -> None:
 
 
 @pytest.mark.parametrize(
-    ("raw", "expected"),
-    [
-        (
-            "满脑子只有“见好就收、活着出去就是赢”。\\n\\n也只有你这种揣着四千万现金的人才会这样玩。",
-            "满脑子只有“见好就收、活着出去就是赢”。\n\n也只有你这种揣着四千万现金的人才会这样玩。",
-        ),
-        ("他说“没问题”\\n\\n那我们开始吧", "他说“没问题”\n\n那我们开始吧"),
-        ("第一段结束。\\r\\n\\r\\n第二段开始。", "第一段结束。\n\n第二段开始。"),
-        ("早安喵\\n刚起床\\n今天吃啥", "早安喵\n刚起床\n今天吃啥"),
-        ("步骤如下\\n1. 先备份\\n2. 再更新", "步骤如下\n1. 先备份\n2. 再更新"),
-        (
-            "你这属于典型的猛攻恶霸思维喵喵喵\\n\\n也只有你这种揣着四千万现金的大佬才会这样玩",
-            "你这属于典型的猛攻恶霸思维喵喵喵\n\n也只有你这种揣着四千万现金的大佬才会这样玩",
-        ),
-        ("文件在 C:\\new.txt。\\n\\n请查收。", "文件在 C:\\new.txt。\n\n请查收。"),
-        ("先看 `foo`。\\n\\n再看 `bar`。", "先看 `foo`。\n\n再看 `bar`。"),
-        ("好耶🎉\\n\\n明天见", "好耶🎉\n\n明天见"),
-    ],
-)
-async def test_send_message_unescapes_double_escaped_paragraph_newlines(
-    raw: str, expected: str
-) -> None:
-    bot = Bot()
-    tools, context, _ = registry(bot)
-    result = await tools.execute(
-        context, "qq__send_message", {"parts": [{"type": "text", "text": raw}]}
-    )
-    assert result.status == "ok"
-    action, params = bot.calls[-1]
-    assert action == "send_group_msg"
-    assert params["message"] == [{"type": "text", "data": {"text": expected}}]
-
-
-@pytest.mark.parametrize(
     "raw",
     [
+        "第一段结束。\\n\\n第二段开始。",
+        "第一段结束。\\r\\n\\r\\n第二段开始。",
+        "早安\\n刚起床\\n今天吃啥",
+        "步骤如下\\n1. 先备份\\n2. 再更新",
         "今天排查发现：\n原因是模型吐出了\\n\\n字面量。",
-        "刚才那个 `\\n\\n` 是模型双重转义导致的",
         'Python 里 "\\n" 表示换行',
-        "刚才那个“\\n\\n”是模型双重转义导致的",
-        "输出里多了个\\\\n\\\\n",
-        "看下这个 \\n\\n 是什么玩意",
-        "为什么最后会出现\\n\\n？",
-        "看下这个\\n\\n是什么玩意",
         "路径是 C:\\new\\notes.txt 和 D:\\Users\\n1\\n2",
     ],
 )
-async def test_send_message_preserves_intentional_literal_newlines(raw: str) -> None:
+async def test_send_message_preserves_literal_newlines_without_rewriting(raw: str) -> None:
     bot = Bot()
     tools, context, _ = registry(bot)
     result = await tools.execute(
@@ -778,3 +742,555 @@ async def test_media_read_skips_duplicate_failed_url_after_napcat_refresh() -> N
         )
     assert asset.content == b"streamed" and asset.source == "napcat_stream_base64"
     assert len(download_calls) == 1
+
+
+async def test_filtered_groups_preserves_scalar_fields_and_set_group_add_request() -> None:
+    from qq_agent_harness.napcat.tools import filtered_groups
+
+    raw: JsonObject = {
+        "invited_requests": [
+            {"request_id": "inv-1", "group_id": "10", "invitor_uin": "20", "group_name": "本群"},
+            {"request_id": "inv-2", "group_id": "99", "invitor_uin": "21", "group_name": "外群"},
+        ],
+        "join_requests": [
+            {"flag": "join-1", "group_id": 10, "requester_uin": "30", "message": "求通过"},
+            {"flag": "join-2", "group_id": 99, "requester_uin": "31", "message": "别群"},
+        ],
+        "count": 4,
+    }
+    assert filtered_groups(raw, "10") == {
+        "invited_requests": [
+            {"request_id": "inv-1", "group_id": "10", "invitor_uin": "20", "group_name": "本群"}
+        ],
+        "join_requests": [
+            {"flag": "join-1", "group_id": 10, "requester_uin": "30", "message": "求通过"}
+        ],
+    }
+
+    async def remote(action: str, params: JsonObject) -> JsonValue:
+        if action in (
+            "get_group_system_msg",
+            "get_group_ignored_notifies",
+            "get_group_ignore_add_request",
+        ):
+            return raw
+        assert action == "set_group_add_request"
+        return {"ok": True, "flag": params["flag"]}
+
+    bot = Bot(remote)
+    tools, context, _ = registry(bot)
+
+    sys_msg = await tools.execute(context, "qq__get_group_system_msg", {})
+    assert sys_msg.status == "ok" and isinstance(sys_msg.data, dict)
+    assert sys_msg.data["invited_requests"] == [
+        {"request_id": "inv-1", "group_id": "10", "invitor_uin": "20", "group_name": "本群"}
+    ]
+
+    ignored_all = await tools.execute(context, "qq__get_group_ignored_notifies", {})
+    assert ignored_all.status == "ok" and bot.calls[-1][0] == "get_group_ignored_notifies"
+    ignored_add = await tools.execute(
+        context, "qq__get_group_ignored_notifies", {"only_add_requests": True}
+    )
+    assert ignored_add.status == "ok" and bot.calls[-1][0] == "get_group_ignore_add_request"
+    assert isinstance(ignored_add.data, dict) and len(cast(list[JsonValue], ignored_add.data["join_requests"])) == 1
+
+    approved = await tools.execute(
+        context, "qq__set_group_add_request", {"flag": "inv-1", "sub_type": "invite", "approve": True}
+    )
+    assert approved.status == "ok" and bot.calls[-1][0] == "set_group_add_request"
+
+    foreign = await tools.execute(
+        context, "qq__set_group_add_request", {"flag": "join-2", "sub_type": "add", "approve": True}
+    )
+    assert foreign.status == "error" and "当前群" in foreign.message
+
+
+async def test_tool_catalog_pruned_merged_and_eager_core_tools() -> None:
+    bot = Bot()
+    tools, context, _ = registry(bot)
+    names = set(tools.tools)
+    assert len(names) == 85
+
+    removed = {
+        "qq__translate_en2zh",
+        "qq__bot_exit",
+        "qq__set_restart",
+        "qq__clean_cache",
+        "qq__can_send_image",
+        "qq__can_send_record",
+        "qq__get_robot_uin_range",
+        "qq__nc_get_packet_status",
+        "qq__get_version_info",
+        "qq__set_group_todo",
+        "qq__complete_group_todo",
+        "qq__cancel_group_todo",
+        "qq__cancel_group_album_media_like",
+        "qq__delete_essence_msg",
+        "qq__set_group_kick_members",
+        "qq__fetch_emoji_like",
+        "qq__get_group_ignore_add_request",
+        "qq__get_group_info_ex",
+        "qq__get_group_detail_info",
+        "qq__get_friends_with_category",
+        "qq__get_unidirectional_friend_list",
+        "qq__fetch_custom_face_detail",
+    }
+    assert names.isdisjoint(removed)
+
+    eager = {name for name, tool in tools.tools.items() if not tool.deferred}
+    assert eager == {
+        "qq__send_message",
+        "qq__get_history",
+        "qq__get_message",
+        "qq__get_forward_messages",
+        "qq__read_media",
+        "qq__save_media_to_workspace",
+        "qq__get_group_info",
+        "qq__get_group_member_info",
+        "qq__get_group_member_list",
+        "qq__set_msg_emoji_like",
+        "qq__delete_msg",
+        "qq__get_stranger_info",
+        "qq__get_essence_msg_list",
+        "qq__get_group_notice",
+        "qq__get_group_root_files",
+        "qq__get_ai_characters",
+    }
+
+    # 验证各合并工具的参数路由
+    async def remote(action: str, params: JsonObject) -> JsonValue:
+        if action == "get_msg":
+            return message(str(params["message_id"]))
+        if action in ("get_group_info", "get_group_detail_info"):
+            return {"group_name": "测试群", "owner_id": "20"}
+        if action == "get_group_info_ex":
+            return {"ext_flag": 1}
+        return {"action": action, "params": params}
+
+    routed_bot = Bot(remote)
+    tools, context, _ = registry(routed_bot)
+
+    await tools.execute(context, "qq__manage_group_todo", {"message_id": "30", "action": "set"})
+    assert routed_bot.calls[-1] == ("set_group_todo", {"message_id": "30", "group_id": "10"})
+    await tools.execute(context, "qq__manage_group_todo", {"message_id": "30", "action": "complete"})
+    assert routed_bot.calls[-1] == ("complete_group_todo", {"message_id": "30", "group_id": "10"})
+    await tools.execute(context, "qq__manage_group_todo", {"message_id": "30", "action": "cancel"})
+    assert routed_bot.calls[-1] == ("cancel_group_todo", {"message_id": "30", "group_id": "10"})
+
+    await tools.execute(
+        context, "qq__set_group_album_media_like", {"album_id": "a1", "batch_id": "b1", "set": False}
+    )
+    assert routed_bot.calls[-1] == (
+        "cancel_group_album_media_like",
+        {"album_id": "a1", "batch_id": "b1", "group_id": "10"},
+    )
+    await tools.execute(context, "qq__set_essence_msg", {"message_id": "30", "set": False})
+    assert routed_bot.calls[-1] == ("delete_essence_msg", {"message_id": "30"})
+
+    await tools.execute(context, "qq__set_group_kick", {"user_id": "20"})
+    assert routed_bot.calls[-1] == (
+        "set_group_kick",
+        {"user_id": "20", "reject_add_request": False, "group_id": "10"},
+    )
+    await tools.execute(
+        context, "qq__set_group_kick", {"user_ids": ["20", "21"], "reject_add_request": True}
+    )
+    assert routed_bot.calls[-1] == (
+        "set_group_kick_members",
+        {"user_id": ["20", "21"], "reject_add_request": True, "group_id": "10"},
+    )
+    assert (
+        await tools.execute(context, "qq__set_group_kick", {"user_id": "20", "user_ids": ["21"]})
+    ).status == "error"
+
+    await tools.execute(context, "qq__get_emoji_likes", {"message_id": "30", "emoji_id": "76"})
+    assert routed_bot.calls[-1][0] == "get_emoji_likes"
+    await tools.execute(
+        context, "qq__get_emoji_likes", {"message_id": "30", "emoji_id": "76", "cookie": "p2"}
+    )
+    assert routed_bot.calls[-1] == (
+        "fetch_emoji_like",
+        {"message_id": "30", "emojiId": "76", "emojiType": "1", "count": 50, "cookie": "p2"},
+    )
+
+    ex = await tools.execute(context, "qq__get_group_info", {"detail": "raw_ex"})
+    assert ex.status == "ok" and ex.data == {"ext_flag": 1}
+    assert routed_bot.calls[-1] == ("get_group_info_ex", {"group_id": "10"})
+
+    await tools.execute(context, "qq__get_friend_list", {"mode": "by_category"})
+    assert routed_bot.calls[-1] == ("get_friends_with_category", {})
+    await tools.execute(context, "qq__get_friend_list", {"mode": "unidirectional"})
+    assert routed_bot.calls[-1] == ("get_unidirectional_friend_list", {})
+
+    await tools.execute(context, "qq__fetch_custom_face", {"count": 10, "detail": True})
+    assert routed_bot.calls[-1] == ("fetch_custom_face_detail", {"count": 10})
+
+
+async def test_record_prefers_mp3_transcode_and_falls_back_to_raw_url() -> None:
+    from qq_agent_harness.napcat.connection import NapCatError
+
+    http_paths: list[str] = []
+
+    def serve(request: httpx.Request) -> httpx.Response:
+        http_paths.append(request.url.path)
+        if request.url.path.endswith(".mp3"):
+            return httpx.Response(200, content=b"direct-mp3", headers={"content-type": "audio/mpeg"})
+        return httpx.Response(200, content=b"#!AMR-raw", headers={"content-type": "audio/amr"})
+
+    async def resolver(_: str) -> str:
+        return "8.8.8.8"
+
+    fail_transcode = False
+
+    async def remote(action: str, params: JsonObject) -> JsonValue:
+        assert action == "get_record" and params["out_format"] == "mp3"
+        if fail_transcode:
+            raise NapCatError("transcode unavailable", 500)
+        return {"base64": base64.b64encode(b"transcoded-mp3").decode(), "file_name": "voice.amr"}
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as client:
+        reader = MediaReader(client=client, resolver=resolver)
+        bot = Bot(remote)
+
+        # 1) .amr / 无后缀 URL 优先调 get_record(out_format="mp3")，不直下原文件
+        amr = await reader.read(
+            {"type": "record", "data": {"file": "v1.amr", "url": "https://nt.qq.com.cn/v1.amr"}},
+            bot,
+        )
+        assert amr.content == b"transcoded-mp3" and amr.mime_type == "audio/mpeg"
+        assert http_paths == []
+
+        unknown = await reader.read(
+            {"type": "record", "data": {"file": "hash_id", "url": "https://nt.qq.com.cn/download?id=9"}},
+            bot,
+        )
+        assert unknown.content == b"transcoded-mp3" and unknown.mime_type == "audio/mpeg"
+        assert http_paths == []
+
+        # 2) 转码失败时回退直下原 URL
+        fail_transcode = True
+        fallback = await reader.read(
+            {"type": "record", "data": {"file": "v2.silk", "url": "https://nt.qq.com.cn/v2.silk"}},
+            bot,
+        )
+        assert fallback.content == b"#!AMR-raw" and fallback.source == "http"
+        assert http_paths == ["/v2.silk"]
+
+        # 3) 明确的 .mp3 直接下载，不触发转码
+        before_calls = len(bot.calls)
+        direct = await reader.read(
+            {"type": "record", "data": {"file": "song.mp3", "url": "https://nt.qq.com.cn/song.mp3"}},
+            bot,
+        )
+        assert direct.content == b"direct-mp3" and direct.mime_type == "audio/mpeg"
+        assert len(bot.calls) == before_calls
+
+
+async def test_mface_and_marketface_read_and_official_domains(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gif = b"GIF89a\x01\x00\x01\x00\x00\x00\x00;"
+    seen_hosts: list[tuple[str, str]] = []
+
+    def serve(request: httpx.Request) -> httpx.Response:
+        seen_hosts.append((request.headers["host"], request.url.path))
+        return httpx.Response(200, content=gif, headers={"content-type": "application/octet-stream"})
+
+    async def resolver(_: str) -> str:
+        return "8.8.8.8"
+
+    mface_msg = message("30")
+    mface_msg["message"] = [
+        {"type": "mface", "data": {"url": "https://gxh.vip.qq.com/club/item/a.gif"}},
+        {"type": "marketface", "data": {"emoji_id": "abcdef123456"}},
+    ]
+
+    async def remote(action: str, _: JsonObject) -> JsonValue:
+        assert action == "get_msg"
+        return mface_msg
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as client:
+        reader = MediaReader(client=client, resolver=resolver)
+        monkeypatch.setattr("qq_agent_harness.napcat.tools.MediaReader", lambda _: reader)
+        tools, context, _ = registry(Bot(remote))
+
+        res = await tools.execute(context, "qq__read_media", {"message_id": "30"})
+        assert res.status == "ok" and isinstance(res.data, dict)
+        media = cast(list[JsonObject], res.data["media"])
+        assert len(media) == 2
+        assert all(item["type"] == "image" and item["mime_type"] == "image/gif" for item in media)
+        assert ("gxh.vip.qq.com", "/club/item/parcel/item/ab/abcdef123456/raw300.gif") in seen_hosts
+
+        direct = await tools.execute(
+            context, "qq__read_media", {"media_url": "https://i.gtimg.cn/club/item/sticker.gif"}
+        )
+        assert direct.status == "ok"
+
+
+async def test_send_message_custom_forward_nodes_image_attrs_video_gen_and_digest_cache() -> None:
+    from qq_agent_harness.contracts import GeneratedMedia
+
+    png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+    bot = Bot()
+    tools, context, _ = registry(bot)
+    context.generated_media["gen_img"] = GeneratedMedia("gen_img", png, "image/png")
+    context.generated_media["gen_vid"] = GeneratedMedia("gen_vid", b"\x00\x00\x00\x18ftypmp42", "video/mp4")
+
+    # 1) 图片 summary/sub_type + video generated_id + 自定义合并转发节点
+    res = await tools.execute(
+        context,
+        "qq__send_message",
+        {
+            "parts": [
+                {"type": "image", "generated_id": "gen_img", "summary": "[梗图]", "sub_type": 1},
+                {"type": "video", "generated_id": "gen_vid"},
+                {
+                    "type": "forward",
+                    "nodes": [
+                        {"nickname": "巡检报告", "user_id": "10086", "content": "一切正常"},
+                        {
+                            "nickname": "附图",
+                            "parts": [
+                                {"type": "text", "text": "截图如下"},
+                                {"type": "image", "generated_id": "gen_img", "summary": "[图1]"},
+                            ],
+                        },
+                    ],
+                },
+            ]
+        },
+    )
+    assert res.status == "ok"
+    assert [action for action, _ in bot.calls] == ["send_group_msg", "send_group_forward_msg"]
+    msg_segs = cast(list[JsonObject], bot.calls[0][1]["message"])
+    assert cast(JsonObject, msg_segs[0]["data"])["summary"] == "[梗图]"
+    assert cast(JsonObject, msg_segs[0]["data"])["sub_type"] == 1
+    assert msg_segs[1]["type"] == "video"
+
+    fwd_nodes = cast(list[JsonObject], bot.calls[1][1]["messages"])
+    assert len(fwd_nodes) == 2
+    assert fwd_nodes[0]["data"] == {
+        "nickname": "巡检报告",
+        "user_id": "10086",
+        "content": [{"type": "text", "data": {"text": "一切正常"}}],
+    }
+    second_data = cast(JsonObject, fwd_nodes[1]["data"])
+    assert second_data["user_id"] == "1"
+    assert len(cast(list[JsonValue], second_data["content"])) == 2
+
+    # 非 video MIME 的 generated_id 不能发 video
+    bad_vid = await tools.execute(
+        context, "qq__send_message", {"parts": [{"type": "video", "generated_id": "gen_img"}]}
+    )
+    assert bad_vid.status == "error"
+
+    # 2) unknown_actions 仅存 sha256 摘要，不留完整 base64
+    async def timeout_upload(action: str, _: JsonObject) -> JsonValue:
+        raise TimeoutError(action)
+
+    timeout_bot = Bot(timeout_upload)
+    t_tools, t_ctx, _ = registry(timeout_bot)
+    big_bytes = b"A" * 16_384
+
+    async def read_big(_: str) -> bytes:
+        return big_bytes
+
+    t_ctx.read_workspace = read_big
+    unknown = await t_tools.execute(
+        t_ctx,
+        "qq__send_message",
+        {"parts": [{"type": "file", "workspace_path": "big.bin", "name": "big.bin"}]},
+    )
+    assert unknown.status == "unknown"
+    assert len(t_ctx.unknown_actions) == 1
+    stored_action, stored_digest = t_ctx.unknown_actions[0]
+    assert stored_action == "upload_group_file"
+    assert set(stored_digest) == {"sha256"}
+    assert "base64://" not in str(t_ctx.unknown_actions)
+    # 换一个请求包装但动作内容一致仍被拦截
+    dup = await t_tools.execute(
+        t_ctx,
+        "qq__send_message",
+        {
+            "parts": [
+                {"type": "text", "text": "前缀不同"},
+                {"type": "file", "workspace_path": "big.bin", "name": "big.bin"},
+            ]
+        },
+    )
+    assert dup.status == "error" and len(timeout_bot.calls) == 1
+
+
+async def test_save_media_to_workspace_batch_and_destinations() -> None:
+    from qq_agent_harness.contracts import ToolDefinition, ToolResult, json_binding, schema
+    from qq_agent_harness.napcat.arguments import Empty
+
+    png = b"\x89PNG\r\n\x1a\n1"
+    jpg = b"\xff\xd8\xff2"
+    multi_msg = message("30")
+    multi_msg["message"] = [
+        {"type": "image", "data": {"file": "a.png", "base64": base64.b64encode(png).decode()}},
+        {"type": "image", "data": {"file": "b.jpg", "base64": base64.b64encode(jpg).decode()}},
+    ]
+
+    async def remote(action: str, _: JsonObject) -> JsonValue:
+        assert action == "get_msg"
+        return multi_msg
+
+    writes: list[tuple[str, bytes, bool]] = []
+
+    async def write_ws(path: str, data: bytes, *, overwrite: bool = False) -> None:
+        writes.append((path, data, overwrite))
+
+    async def noop(_: ToolContext, __: JsonObject) -> ToolResult:
+        return ToolResult.success()
+
+    tools, context, settings = registry(Bot(remote))
+    settings.workspace.enabled = True
+    tools.add(ToolDefinition("workspace__write_file", "写", "media", json_binding(schema(Empty), noop)))
+    context.write_workspace = write_ws
+
+    # 1) 编号模板 + overwrite
+    tpl = await tools.execute(
+        context,
+        "qq__save_media_to_workspace",
+        {"message_id": "30", "destination": "album/pic.png", "overwrite": True},
+    )
+    assert tpl.status == "ok" and isinstance(tpl.data, dict)
+    assert [item["path"] for item in cast(list[JsonObject], tpl.data["saved"])] == [
+        "album/pic_1.png",
+        "album/pic_2.png",
+    ]
+    assert writes[-2:] == [("album/pic_1.png", png, True), ("album/pic_2.png", jpg, True)]
+
+    # 2) 显式 destinations 列表
+    explicit = await tools.execute(
+        context,
+        "qq__save_media_to_workspace",
+        {"message_id": "30", "destinations": ["x/one.png", "x/two.jpg"]},
+    )
+    assert explicit.status == "ok" and isinstance(explicit.data, dict)
+    assert writes[-2:] == [("x/one.png", png, False), ("x/two.jpg", jpg, False)]
+
+    # 3) destinations 数量不匹配报错
+    mismatch = await tools.execute(
+        context,
+        "qq__save_media_to_workspace",
+        {"message_id": "30", "destinations": ["only_one.png"]},
+    )
+    assert mismatch.status == "error"
+
+
+async def test_history_flexible_time_formats_single_bound_and_empty_hint() -> None:
+    from datetime import datetime
+
+    from qq_agent_harness.napcat.arguments import BEIJING
+
+    t1 = int(datetime(2026, 5, 1, 9, 0, 0, tzinfo=BEIJING).timestamp())
+    t2 = int(datetime(2026, 5, 1, 22, 30, 0, tzinfo=BEIJING).timestamp())
+    t3 = int(datetime(2026, 5, 3, 12, 0, 0, tzinfo=BEIJING).timestamp())
+
+    async def remote(_: str, __: JsonObject) -> JsonValue:
+        m1, m2, m3 = message("1"), message("2"), message("3")
+        m1["time"], m2["time"], m3["time"] = t1, t2, t3
+        return {"messages": [m1, m2, m3]}
+
+    tools, context, _ = registry(Bot(remote))
+
+    # 纯日期包含当天全天
+    day = await tools.execute(
+        context, "qq__get_history", {"start_time": "2026-05-01", "end_time": "2026-05-01"}
+    )
+    assert day.status == "ok" and isinstance(day.data, dict)
+    assert [m["message_id"] for m in cast(list[JsonObject], day.data["messages"])] == ["1", "2"]
+
+    # 单边 ISO 8601（带 Z 时区：2026-05-01T14:00:00Z == 北京时间 22:00:00）
+    since = await tools.execute(context, "qq__get_history", {"start_time": "2026-05-01T14:00:00Z"})
+    assert since.status == "ok" and isinstance(since.data, dict)
+    assert [m["message_id"] for m in cast(list[JsonObject], since.data["messages"])] == ["2", "3"]
+
+    # 过滤为空但有拉取到较新消息时给出明确提示
+    empty = await tools.execute(context, "qq__get_history", {"end_time": "2026-04-30"})
+    assert empty.status == "ok" and isinstance(empty.data, dict)
+    assert empty.data["messages"] == []
+    assert empty.data["fetched"] == 3
+    assert "before_message_id='1'" in str(empty.data["hint"])
+
+
+async def test_media_reader_proxy_skips_local_dns_and_respects_allow_private(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def serve(request: httpx.Request) -> httpx.Response:
+        assert request.url.host in ("media.example", "127.0.0.1")
+        return httpx.Response(200, content=b"proxied", headers={"content-type": "image/png"})
+
+    async def fail_resolver(host: str) -> str:
+        raise AssertionError(f"proxy download must not resolve locally: {host}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as client:
+        proxied = MediaReader(client=client, resolver=fail_resolver, proxy="http://proxy.local:8080")
+        content, mime = await proxied.download("https://media.example/a.png")
+        assert content == b"proxied" and mime == "image/png"
+        with pytest.raises(ValueError, match="内网"):
+            await proxied.download("http://127.0.0.1/secret.png")
+
+        allow_private = MediaReader(
+            client=client,
+            resolver=fail_resolver,
+            proxy="http://proxy.local:8080",
+            allow_private_media_urls=True,
+        )
+        local_content, _ = await allow_private.download("http://127.0.0.1/ok.png")
+        assert local_content == b"proxied"
+
+    # 直连模式下 allow_private_media_urls=True 放行私有 IP 解析
+    loop = asyncio.get_running_loop()
+
+    async def fake_private(
+        _host: str, _port: object, **_: object
+    ) -> list[tuple[socket.AddressFamily, socket.SocketKind, int, str, tuple[object, ...]]]:
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", 0))]
+
+    monkeypatch.setattr(loop, "getaddrinfo", fake_private)
+    resolved = await MediaReader(allow_private_media_urls=True).resolver("intranet.local")
+    assert resolved == ("10.0.0.5",)
+
+
+def test_napcat_and_image_wire_schemas_have_zero_hazards() -> None:
+    from jsonschema import Draft202012Validator
+
+    from qq_agent_harness.contracts import JSON_OBJECT
+    from qq_agent_harness.image import build_tools as image_tools
+
+    settings = HarnessSettings()
+    reg = ToolRegistry(lambda: settings)
+    forbidden = {
+        "$defs",
+        "$ref",
+        "definitions",
+        "oneOf",
+        "anyOf",
+        "allOf",
+        "discriminator",
+        "const",
+        "prefixItems",
+    }
+
+    def find_hazards(node: JsonValue, path: str = "$") -> list[str]:
+        found: list[str] = []
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key in forbidden:
+                    found.append(f"{path}.{key}")
+                if key == "type" and isinstance(value, list):
+                    found.append(f"{path}.type={value}")
+                found.extend(find_hazards(value, f"{path}.{key}"))
+        elif isinstance(node, list):
+            for idx, item in enumerate(node):
+                found.extend(find_hazards(item, f"{path}[{idx}]"))
+        return found
+
+    for td in [*build_tools(), *image_tools(lambda: settings.image, settings.napcat)]:
+        params = JSON_OBJECT.validate_python(reg.definition(td, GROUP)["parameters"])
+        Draft202012Validator.check_schema(params)
+        assert not find_hazards(params), td.name

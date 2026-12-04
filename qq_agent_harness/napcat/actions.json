@@ -90,37 +90,37 @@
     },
     {
       "action": "bot_exit",
-      "status": "implemented",
-      "tool": "qq__bot_exit",
-      "reason": "退出 NapCat 进程；将中断所有 QQ 会话连接",
+      "status": "excluded",
+      "tool": null,
+      "reason": "危险系统控制动作，会中断所有 QQ 会话连接，不向模型开放",
       "source": "packages/napcat-onebot/action/extends/BotExit.ts"
     },
     {
       "action": "can_send_image",
-      "status": "implemented",
-      "tool": "qq__can_send_image",
-      "reason": "检查图片发送能力",
+      "status": "excluded",
+      "tool": null,
+      "reason": "冗余能力探测接口，已精简移除",
       "source": "packages/napcat-onebot/action/system/CanSendImage.ts"
     },
     {
       "action": "can_send_record",
-      "status": "implemented",
-      "tool": "qq__can_send_record",
-      "reason": "检查语音发送能力",
+      "status": "excluded",
+      "tool": null,
+      "reason": "冗余能力探测接口，已精简移除",
       "source": "packages/napcat-onebot/action/system/CanSendRecord.ts"
     },
     {
       "action": "cancel_group_album_media_like",
-      "status": "implemented",
-      "tool": "qq__cancel_group_album_media_like",
-      "reason": "取消群相册媒体点赞；添加使用 set_group_album_media_like",
+      "status": "adapted",
+      "tool": "qq__set_group_album_media_like",
+      "reason": "已合并至 qq__set_group_album_media_like（set=false）",
       "source": "packages/napcat-onebot/action/extends/SetGroupAlbumMediaLike.ts"
     },
     {
       "action": "cancel_group_todo",
-      "status": "implemented",
-      "tool": "qq__cancel_group_todo",
-      "reason": "取消群消息对应的 QQ 群待办；创建用 set_group_todo，标为完成用 complete_group_todo",
+      "status": "adapted",
+      "tool": "qq__manage_group_todo",
+      "reason": "已合并至 qq__manage_group_todo（action=cancel）",
       "source": "packages/napcat-onebot/action/packet/CancelGroupTodo.ts"
     },
     {
@@ -139,9 +139,9 @@
     },
     {
       "action": "clean_cache",
-      "status": "implemented",
-      "tool": "qq__clean_cache",
-      "reason": "清除 NapCat 和 QQ 媒体缓存；可能使旧媒体不可再次读取",
+      "status": "excluded",
+      "tool": null,
+      "reason": "危险缓存清理动作，可能导致媒体不可读，不向模型开放",
       "source": "packages/napcat-onebot/action/system/CleanCache.ts"
     },
     {
@@ -160,9 +160,9 @@
     },
     {
       "action": "complete_group_todo",
-      "status": "implemented",
-      "tool": "qq__complete_group_todo",
-      "reason": "完成群消息对应的 QQ 群待办；创建用 set_group_todo，取消用 cancel_group_todo",
+      "status": "adapted",
+      "tool": "qq__manage_group_todo",
+      "reason": "已合并至 qq__manage_group_todo（action=complete）",
       "source": "packages/napcat-onebot/action/packet/CompleteGroupTodo.ts"
     },
     {
@@ -202,9 +202,9 @@
     },
     {
       "action": "delete_essence_msg",
-      "status": "implemented",
-      "tool": "qq__delete_essence_msg",
-      "reason": "移除当前群消息的精华标记；添加使用 set_essence_msg",
+      "status": "adapted",
+      "tool": "qq__set_essence_msg",
+      "reason": "已合并至 qq__set_essence_msg（set=false）",
       "source": "packages/napcat-onebot/action/group/DelEssenceMsg.ts"
     },
     {
@@ -288,21 +288,21 @@
       "action": "fetch_custom_face",
       "status": "implemented",
       "tool": "qq__fetch_custom_face",
-      "reason": "列出收藏表情的图片 URL，可用 read_media 的 media_url 查看；删除前先用 fetch_custom_face_detail 获取 resId",
+      "reason": "查询账号收藏表情链接（detail=false）",
       "source": "packages/napcat-onebot/action/extends/FetchCustomFace.ts"
     },
     {
       "action": "fetch_custom_face_detail",
-      "status": "implemented",
-      "tool": "qq__fetch_custom_face_detail",
-      "reason": "查询收藏表情的 URL 与 resId；删除时把 resId 传给 delete_custom_face.res_id",
+      "status": "adapted",
+      "tool": "qq__fetch_custom_face",
+      "reason": "已合并至 qq__fetch_custom_face（detail=true，返回 resId）",
       "source": "packages/napcat-onebot/action/extends/CustomFace.ts"
     },
     {
       "action": "fetch_emoji_like",
-      "status": "implemented",
-      "tool": "qq__fetch_emoji_like",
-      "reason": "按已知 emojiId 分页查询群聊或私聊消息点亮该表情的用户列表；用返回的 cookie 续页，不枚举所有表情",
+      "status": "adapted",
+      "tool": "qq__get_emoji_likes",
+      "reason": "已合并至 qq__get_emoji_likes（私聊或传入 cookie 时走分页接口）",
       "source": "packages/napcat-onebot/action/extends/FetchEmojiLike.ts"
     },
     {
@@ -393,7 +393,7 @@
       "action": "get_emoji_likes",
       "status": "implemented",
       "tool": "qq__get_emoji_likes",
-      "reason": "按已知 emoji_id 读取群消息点亮该表情的用户列表；群聊/私聊分页用 fetch_emoji_like",
+      "reason": "查看消息指定表情回应者（群聊默认走此接口）",
       "source": "packages/napcat-onebot/action/extends/GetEmojiLikes.ts"
     },
     {
@@ -449,7 +449,7 @@
       "action": "get_friend_list",
       "status": "implemented",
       "tool": "qq__get_friend_list",
-      "reason": "查看机器人好友列表",
+      "reason": "获取好友列表（mode=all）",
       "source": "packages/napcat-onebot/action/user/GetFriendList.ts"
     },
     {
@@ -461,9 +461,9 @@
     },
     {
       "action": "get_friends_with_category",
-      "status": "implemented",
-      "tool": "qq__get_friends_with_category",
-      "reason": "查看分组后的好友列表",
+      "status": "adapted",
+      "tool": "qq__get_friend_list",
+      "reason": "已合并至 qq__get_friend_list（mode=by_category）",
       "source": "packages/napcat-onebot/action/extends/GetFriendWithCategory.ts"
     },
     {
@@ -482,9 +482,9 @@
     },
     {
       "action": "get_group_detail_info",
-      "status": "implemented",
-      "tool": "qq__get_group_detail_info",
-      "reason": "查询群主 QQ 号、群介绍、加群问题和群规模，返回整理后的资料",
+      "status": "adapted",
+      "tool": "qq__get_group_info",
+      "reason": "已合并至 qq__get_group_info（detail=full）",
       "source": "packages/napcat-onebot/action/group/GetGroupDetailInfo.ts"
     },
     {
@@ -517,30 +517,30 @@
     },
     {
       "action": "get_group_ignore_add_request",
-      "status": "implemented",
-      "tool": "qq__get_group_ignore_add_request",
-      "reason": "查看当前群被忽略的加群申请；一般入群请求与邀请用 get_group_system_msg",
+      "status": "adapted",
+      "tool": "qq__get_group_ignored_notifies",
+      "reason": "已合并至 qq__get_group_ignored_notifies（only_add_requests=true）",
       "source": "packages/napcat-onebot/action/extends/GetGroupAddRequest.ts"
     },
     {
       "action": "get_group_ignored_notifies",
       "status": "implemented",
       "tool": "qq__get_group_ignored_notifies",
-      "reason": "查看当前群被忽略的通知记录；仅查被忽略的加群申请用 get_group_ignore_add_request",
+      "reason": "查看当前群已忽略的系统通知（only_add_requests=false）",
       "source": "packages/napcat-onebot/action/group/GetGroupIgnoredNotifies.ts"
     },
     {
       "action": "get_group_info",
       "status": "implemented",
       "tool": "qq__get_group_info",
-      "reason": "查询群名称、人数、容量和群主 QQ 号；群主缺失时按授权从成员列表补齐",
+      "reason": "查询群资料（detail=basic）",
       "source": "packages/napcat-onebot/action/group/GetGroupInfo.ts"
     },
     {
       "action": "get_group_info_ex",
-      "status": "implemented",
-      "tool": "qq__get_group_info_ex",
-      "reason": "读取群扩展协议标识；查群主或群介绍用 get_group_detail_info",
+      "status": "adapted",
+      "tool": "qq__get_group_info",
+      "reason": "已合并至 qq__get_group_info（detail=raw_ex）",
       "source": "packages/napcat-onebot/action/extends/GetGroupInfoEx.ts"
     },
     {
@@ -713,9 +713,9 @@
     },
     {
       "action": "get_robot_uin_range",
-      "status": "implemented",
-      "tool": "qq__get_robot_uin_range",
-      "reason": "核实 QQ 机器人账号范围",
+      "status": "excluded",
+      "tool": null,
+      "reason": "低价值诊断接口，已精简移除",
       "source": "packages/napcat-onebot/action/extends/GetRobotUinRange.ts"
     },
     {
@@ -741,16 +741,16 @@
     },
     {
       "action": "get_unidirectional_friend_list",
-      "status": "implemented",
-      "tool": "qq__get_unidirectional_friend_list",
-      "reason": "查看单向好友信息",
+      "status": "adapted",
+      "tool": "qq__get_friend_list",
+      "reason": "已合并至 qq__get_friend_list（mode=unidirectional）",
       "source": "packages/napcat-onebot/action/extends/GetUnidirectionalFriendList.ts"
     },
     {
       "action": "get_version_info",
-      "status": "implemented",
-      "tool": "qq__get_version_info",
-      "reason": "确认 NapCat 版本与接口可用性",
+      "status": "excluded",
+      "tool": null,
+      "reason": "低价值版本探测接口，已精简移除",
       "source": "packages/napcat-onebot/action/system/GetVersionInfo.ts"
     },
     {
@@ -790,9 +790,9 @@
     },
     {
       "action": "nc_get_packet_status",
-      "status": "implemented",
-      "tool": "qq__nc_get_packet_status",
-      "reason": "核实扩展协议能力是否可用",
+      "status": "excluded",
+      "tool": null,
+      "reason": "低价值协议诊断接口，已精简移除",
       "source": "packages/napcat-onebot/action/packet/GetPacketStatus.ts"
     },
     {
@@ -981,7 +981,7 @@
       "action": "set_essence_msg",
       "status": "implemented",
       "tool": "qq__set_essence_msg",
-      "reason": "将当前群消息设为精华；取消使用 delete_essence_msg",
+      "reason": "设置或取消群精华消息（set=true 设为精华）",
       "source": "packages/napcat-onebot/action/group/SetEssenceMsg.ts"
     },
     {
@@ -1023,7 +1023,7 @@
       "action": "set_group_album_media_like",
       "status": "implemented",
       "tool": "qq__set_group_album_media_like",
-      "reason": "点赞群相册媒体；取消使用 cancel_group_album_media_like",
+      "reason": "点赞或取消点赞群相册媒体（set=true 点赞）",
       "source": "packages/napcat-onebot/action/extends/SetGroupAlbumMediaLike.ts"
     },
     {
@@ -1044,14 +1044,14 @@
       "action": "set_group_kick",
       "status": "implemented",
       "tool": "qq__set_group_kick",
-      "reason": "移出当前群成员",
+      "reason": "移出单个或批量当前群成员（传 user_id 或 user_ids）",
       "source": "packages/napcat-onebot/action/group/SetGroupKick.ts"
     },
     {
       "action": "set_group_kick_members",
-      "status": "implemented",
-      "tool": "qq__set_group_kick_members",
-      "reason": "批量移出当前群成员",
+      "status": "adapted",
+      "tool": "qq__set_group_kick",
+      "reason": "已合并至 qq__set_group_kick（传 user_ids）",
       "source": "packages/napcat-onebot/action/extends/SetGroupKickMembers.ts"
     },
     {
@@ -1133,9 +1133,9 @@
     },
     {
       "action": "set_group_todo",
-      "status": "implemented",
-      "tool": "qq__set_group_todo",
-      "reason": "将群消息设为 QQ 群待办；完成用 complete_group_todo，取消用 cancel_group_todo",
+      "status": "adapted",
+      "tool": "qq__manage_group_todo",
+      "reason": "已合并至 qq__manage_group_todo（action=set）",
       "source": "packages/napcat-onebot/action/packet/SetGroupTodo.ts"
     },
     {
@@ -1182,9 +1182,9 @@
     },
     {
       "action": "set_restart",
-      "status": "implemented",
-      "tool": "qq__set_restart",
-      "reason": "重启 NapCat 服务；将中断所有 QQ 会话连接",
+      "status": "excluded",
+      "tool": null,
+      "reason": "危险系统控制动作，会中断所有 QQ 会话连接，不向模型开放",
       "source": "packages/napcat-onebot/action/system/SetRestart.ts"
     },
     {
@@ -1224,9 +1224,9 @@
     },
     {
       "action": "translate_en2zh",
-      "status": "implemented",
-      "tool": "qq__translate_en2zh",
-      "reason": "翻译不熟悉的英文词句",
+      "status": "excluded",
+      "tool": null,
+      "reason": "冗余基础翻译接口，已精简移除",
       "source": "packages/napcat-onebot/action/extends/TranslateEnWordToZn.ts"
     },
     {

@@ -1,19 +1,19 @@
 """NapCat 能力目录与类型化内置工具。发送只有一个入口，读写来源由可信上下文绑定。"""
 
 import base64
+import hashlib
 import mimetypes
 import re
-import unicodedata
-from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from dataclasses import KW_ONLY, dataclass
+from datetime import datetime, timedelta
+from pathlib import PurePosixPath
 from typing import Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, Field, JsonValue
+from pydantic import BaseModel, JsonValue
 
 from ..contracts import (
     JsonObject,
-    Model,
     ToolBinding,
     ToolContext,
     ToolDefinition,
@@ -22,6 +22,7 @@ from ..contracts import (
 )
 from ..settings import NapCatSettings
 from . import arguments as a
+from .arguments import BEIJING, parse_history_time
 from .connection import (
     NapCatError,
     NapCatUnavailable,
@@ -29,12 +30,11 @@ from .connection import (
     scoped_history,
     scoped_message,
 )
-from .media import MediaReader
+from .media import MEDIA_SEGMENT_TYPES, MediaReader, detect_image_format
 from .media_sources import non_message_segment
 
 BASELINE_VERSION = "v4.18.41"
 BASELINE_COMMIT = "859eb530c5801577633c2c3ae871d23586edf281"
-BEIJING = timezone(timedelta(hours=8))
 
 # 控制台展示的能力分类名称，按展示顺序排列；权限配置和模型侧仍使用分类 ID。
 CATEGORY_LABELS = {
@@ -48,8 +48,24 @@ CATEGORY_LABELS = {
     "contacts": "好友与资料",
     "account": "机器人账号",
     "utilities": "实用工具",
-    "system": "系统控制",
 }
+
+_GROUP_INFO_ACTIONS: dict[str, str] = {
+    "basic": "get_group_info",
+    "full": "get_group_detail_info",
+    "raw_ex": "get_group_info_ex",
+}
+_FRIEND_LIST_ACTIONS: dict[str, str] = {
+    "all": "get_friend_list",
+    "by_category": "get_friends_with_category",
+    "unidirectional": "get_unidirectional_friend_list",
+}
+_TODO_ACTIONS: dict[str, str] = {
+    "set": "set_group_todo",
+    "complete": "complete_group_todo",
+    "cancel": "cancel_group_todo",
+}
+_READONLY_PREFIXES = ("get_", "_get_", "nc_get_", "fetch_", "check_")
 
 
 @dataclass(frozen=True)
@@ -58,433 +74,296 @@ class ActionSpec:
     summary: str
     model: type[BaseModel]
     category: str
+    _: KW_ONLY
     scope: Literal["both", "group", "private", "account"] = "group"
-    deferred: bool = False
+    deferred: bool = True
     message_bound: bool = False
     inject_peer: bool = True
     filter_groups: bool = False
+    tool_name: str | None = None
+    title: str = ""
 
     @property
     def name(self) -> str:
-        return "qq__" + self.action.lstrip("_.")
+        return self.tool_name or ("qq__" + self.action.lstrip("_."))
 
 
 # 只有明确列在目录中的业务动作可被调用；不能从模型输入选择原始 action。
 ACTION_SPECS = (
+    # --- 机器人账号 ---
+    ActionSpec("get_login_info", "查询机器人账号的 QQ 号与昵称", a.Empty, "account", scope="account"),
+    ActionSpec("get_status", "查询 QQ 在线状态", a.Empty, "account", scope="account"),
+    ActionSpec("get_group_list", "获取机器人加入的群列表", a.Fresh, "account", scope="account"),
+    ActionSpec("get_online_clients", "查看当前账号同时在线的设备列表", a.Empty, "account", scope="account"),
+    ActionSpec("set_self_longnick", "修改机器人个性签名", a.LongNick, "account", scope="account"),
+    ActionSpec("set_online_status", "修改机器人在线状态", a.OnlineStatus, "account", scope="account"),
+    ActionSpec("set_diy_online_status", "修改机器人自定义在线状态", a.DiyStatus, "account", scope="account"),
+    ActionSpec("set_qq_profile", "修改机器人昵称、个人介绍或性别", a.QQProfile, "account", scope="account"),
     ActionSpec(
-        "get_login_info",
-        "查询机器人账号的 QQ 号与昵称",
-        a.Empty,
+        "fetch_custom_face",
+        "查询账号收藏表情的图片链接；detail=true 时附带 resId（删除收藏表情时需要）",
+        a.CustomFace,
         "account",
-        "account",
-        deferred=True,
+        scope="account",
+        title="浏览收藏表情",
     ),
-    ActionSpec("get_status", "查询 QQ 在线状态", a.Empty, "account", "account", deferred=True),
+    ActionSpec("delete_custom_face", "按 resId 删除收藏表情", a.DeleteFaces, "account", scope="account"),
+    ActionSpec("get_collection_list", "查看账号 QQ 收藏列表", a.Collection, "account", scope="account"),
+    ActionSpec("create_collection", "新增一条 QQ 收藏", a.CreateCollection, "account", scope="account"),
+    ActionSpec("get_profile_like", "查看谁给机器人资料卡点了赞", a.Signed, "account", scope="account"),
+    ActionSpec("_mark_all_as_read", "将账号下所有会话标为已读", a.Empty, "account", scope="account"),
+    # --- 好友与资料 ---
     ActionSpec(
-        "get_robot_uin_range",
-        "查询官方机器人账号号段范围",
-        a.Empty,
-        "account",
-        "account",
-        deferred=True,
-    ),
-    ActionSpec(
-        "nc_get_packet_status",
-        "查询 NapCat 扩展协议连接状态",
-        a.Empty,
-        "account",
-        "account",
-        deferred=True,
-    ),
-    ActionSpec(
-        "get_version_info",
-        "查询 NapCat 版本信息",
-        a.Empty,
-        "account",
-        "account",
-        deferred=True,
-    ),
-    ActionSpec(
-        "can_send_image", "检查当前是否支持发送图片", a.Empty, "account", "account", deferred=True
-    ),
-    ActionSpec(
-        "can_send_record", "检查当前是否支持发送语音", a.Empty, "account", "account", deferred=True
-    ),
-    ActionSpec("get_friend_list", "获取好友列表", a.Fresh, "contacts", "account", deferred=True),
-    ActionSpec(
-        "get_friends_with_category",
-        "获取按分组整理的好友列表",
-        a.Empty,
+        "get_friend_list",
+        "获取好友列表（mode=all 全部好友、by_category 按分组整理、unidirectional 单向好友）",
+        a.FriendList,
         "contacts",
-        "account",
-        deferred=True,
+        scope="account",
+        title="获取好友列表",
+    ),
+    ActionSpec("get_recent_contact", "获取最近联系人列表", a.Count, "contacts", scope="account"),
+    ActionSpec("send_like", "给指定 QQ 号的资料卡点赞", a.Like, "contacts", scope="account"),
+    ActionSpec("set_friend_remark", "修改好友备注", a.FriendRemark, "contacts", scope="account"),
+    ActionSpec("delete_friend", "删除指定好友", a.User, "contacts", scope="account"),
+    ActionSpec("set_friend_add_request", "同意或拒绝好友申请", a.FriendRequest, "contacts", scope="account"),
+    ActionSpec(
+        "get_doubt_friends_add_request", "查看被过滤的可疑好友申请", a.Empty, "contacts", scope="account"
     ),
     ActionSpec(
-        "get_unidirectional_friend_list",
-        "获取单向好友列表",
-        a.Empty,
-        "contacts",
-        "account",
-        deferred=True,
+        "set_doubt_friends_add_request", "同意被过滤的可疑好友申请", a.DoubtRequest, "contacts", scope="account"
     ),
-    ActionSpec(
-        "get_recent_contact",
-        "获取最近联系人列表",
-        a.Count,
-        "contacts",
-        "account",
-        deferred=True,
-    ),
-    ActionSpec(
-        "get_group_list", "获取机器人加入的群列表", a.Fresh, "account", "account", deferred=True
-    ),
-    ActionSpec(
-        "get_group_info",
-        "查询群名称、人数、容量和群主 QQ 号",
-        a.Empty,
-        "groups",
-    ),
-    ActionSpec(
-        "get_group_info_ex",
-        "读取群扩展协议字段（查群主或群介绍请经 qq__call_tool 调用 qq__get_group_detail_info）",
-        a.Empty,
-        "groups",
-        deferred=True,
-    ),
-    ActionSpec(
-        "get_group_detail_info",
-        "查询群主 QQ 号、群介绍、加群问题和群规模",
-        a.Empty,
-        "groups",
-        deferred=True,
-    ),
-    ActionSpec("get_group_share_link", "获取当前群的分享链接", a.Empty, "groups", deferred=True),
+    # --- 群成员 ---
     ActionSpec(
         "get_group_member_list",
         "按身份、昵称、群名片、QQ 号或头衔查找群成员（已知 QQ 号时可用 qq__get_group_member_info）",
         a.GroupMemberList,
         "members",
+        deferred=False,
+        title="查找群成员",
     ),
     ActionSpec(
         "get_group_member_info",
         "查询指定群成员的群名片、头衔、身份、入群与最后发言时间，可选附带 QQ 公开资料和在线状态",
         a.MemberInfo,
         "members",
+        deferred=False,
+        title="查询成员资料",
     ),
     ActionSpec(
         "get_stranger_info",
         "查询指定 QQ 号的公开资料（昵称、个性签名、注册时间、等级、性别与地区）",
         a.UserFresh,
         "members",
-        "account",
-        deferred=True,
+        scope="account",
+        deferred=False,
+        title="查询 QQ 公开资料",
     ),
+    ActionSpec("nc_get_user_status", "查询指定 QQ 号的在线状态", a.User, "members", scope="account"),
+    # --- 群聊 ---
     ActionSpec(
-        "nc_get_user_status",
-        "查询指定 QQ 号的在线状态",
-        a.User,
-        "members",
-        "account",
-        deferred=True,
-    ),
-    ActionSpec(
-        "get_group_honor_info",
-        "查看群荣誉榜单（龙王、群聊之火等）",
-        a.Honor,
+        "get_group_info",
+        "查询当前群资料（detail=basic 基本资料、full 含群介绍与加群问题、raw_ex 原始扩展协议字段）",
+        a.GroupInfo,
         "groups",
-        deferred=True,
+        deferred=False,
+        title="查询群资料",
     ),
-    ActionSpec(
-        "get_essence_msg_list", "查看群精华消息列表", a.Empty, "messages", deferred=True
-    ),
-    ActionSpec(
-        "get_group_at_all_remain",
-        "查看今日剩余 @全体成员 次数",
-        a.Empty,
-        "groups",
-        deferred=True,
-    ),
-    ActionSpec("get_group_shut_list", "查看当前群被禁言成员列表", a.Empty, "groups", deferred=True),
-    ActionSpec(
-        "get_group_signed_list", "查看当前群今日已打卡成员", a.Empty, "groups", deferred=True
-    ),
-    ActionSpec("_get_group_notice", "查看群公告列表", a.Empty, "notices", deferred=True),
+    ActionSpec("get_group_share_link", "获取当前群的分享链接", a.Empty, "groups"),
+    ActionSpec("get_group_honor_info", "查看群荣誉榜单（龙王、群聊之火等）", a.Honor, "groups"),
+    ActionSpec("get_group_at_all_remain", "查看今日剩余 @全体成员 次数", a.Empty, "groups"),
+    ActionSpec("get_group_shut_list", "查看当前群被禁言成员列表", a.Empty, "groups"),
+    ActionSpec("get_group_signed_list", "查看当前群今日已打卡成员", a.Empty, "groups"),
     ActionSpec(
         "get_group_system_msg",
         "查看当前群的加群申请与邀请通知",
         a.Empty,
         "groups",
-        deferred=True,
         inject_peer=False,
         filter_groups=True,
     ),
     ActionSpec(
         "get_group_ignored_notifies",
-        "查看当前群已忽略的系统通知",
-        a.Empty,
+        "查看当前群已忽略的系统通知（only_add_requests=true 时仅看被忽略的加群申请）",
+        a.IgnoredNotifies,
         "groups",
-        deferred=True,
         inject_peer=False,
         filter_groups=True,
+        title="读取被忽略的群通知",
+    ),
+    ActionSpec("set_group_ban", "禁言或解除禁言群成员", a.MemberBan, "groups"),
+    ActionSpec("set_group_whole_ban", "开启或关闭全员禁言", a.Enabled, "groups"),
+    ActionSpec(
+        "set_group_kick",
+        "将单个或批量成员移出当前群（传 user_id 或 user_ids）",
+        a.MemberKick,
+        "groups",
+        title="移出群成员",
+    ),
+    ActionSpec("set_group_admin", "设置或取消群管理员", a.MemberAdmin, "groups"),
+    ActionSpec("set_group_card", "修改群成员的群名片", a.MemberCard, "groups"),
+    ActionSpec("set_group_special_title", "修改群成员的专属头衔", a.MemberTitle, "groups"),
+    ActionSpec("set_group_name", "修改当前群名称", a.GroupName, "groups"),
+    ActionSpec("set_group_remark", "修改当前群的本地备注", a.GroupRemark, "groups"),
+    ActionSpec("set_group_leave", "退出或解散当前群", a.GroupLeave, "groups"),
+    ActionSpec("set_group_sign", "在当前群签到打卡", a.Empty, "groups"),
+    ActionSpec("set_group_add_option", "设置群加群方式与验证问题", a.GroupAddOption, "groups"),
+    ActionSpec(
+        "set_group_member_invite_policy", "设置群成员邀请他人入群的规则", a.InvitePolicy, "groups"
     ),
     ActionSpec(
-        "get_group_ignore_add_request",
-        "查看当前群已忽略的加群申请",
+        "set_group_member_permissions", "设置群内相册上传、临时会话等权限开关", a.MemberPermissions, "groups"
+    ),
+    ActionSpec(
+        "set_group_new_member_history_visibility",
+        "设置新入群成员是否可查看近期历史消息",
+        a.HistoryVisibility,
+        "groups",
+    ),
+    # --- 消息 ---
+    ActionSpec(
+        "get_essence_msg_list",
+        "查看群精华消息列表",
         a.Empty,
-        "groups",
-        deferred=True,
-        inject_peer=False,
-        filter_groups=True,
+        "messages",
+        deferred=False,
     ),
-    ActionSpec("set_group_ban", "禁言或解除禁言群成员", a.MemberBan, "groups", deferred=True),
-    ActionSpec("set_group_whole_ban", "开启或关闭全员禁言", a.Enabled, "groups", deferred=True),
-    ActionSpec("set_group_kick", "将指定成员移出当前群", a.MemberKick, "groups", deferred=True),
-    ActionSpec(
-        "set_group_kick_members", "批量将成员移出当前群", a.MembersKick, "groups", deferred=True
-    ),
-    ActionSpec(
-        "set_group_admin",
-        "设置或取消群管理员",
-        a.MemberAdmin,
-        "groups",
-        deferred=True,
-    ),
-    ActionSpec("set_group_card", "修改群成员的群名片", a.MemberCard, "groups", deferred=True),
-    ActionSpec(
-        "set_group_special_title",
-        "修改群成员的专属头衔",
-        a.MemberTitle,
-        "groups",
-        deferred=True,
-    ),
-    ActionSpec("set_group_name", "修改当前群名称", a.GroupName, "groups", deferred=True),
-    ActionSpec(
-        "set_group_remark",
-        "修改当前群的本地备注",
-        a.GroupRemark,
-        "groups",
-        deferred=True,
-    ),
-    ActionSpec("set_group_leave", "退出或解散当前群", a.GroupLeave, "groups", deferred=True),
-    ActionSpec("set_group_sign", "在当前群签到打卡", a.Empty, "groups", deferred=True),
-    ActionSpec("_send_group_notice", "发布群公告", a.GroupNotice, "notices", deferred=True),
-    ActionSpec("_del_group_notice", "删除指定群公告", a.NoticeId, "notices", deferred=True),
     ActionSpec(
         "set_essence_msg",
-        "将群消息设为精华消息",
-        a.MessageId,
+        "设置或取消群消息的精华标记（set=true 设为精华，set=false 取消）",
+        a.EssenceMessage,
         "messages",
-        deferred=True,
         message_bound=True,
         inject_peer=False,
-    ),
-    ActionSpec(
-        "delete_essence_msg",
-        "取消群消息的精华标记",
-        a.MessageId,
-        "messages",
-        deferred=True,
-        message_bound=True,
-        inject_peer=False,
+        title="设置或取消精华消息",
     ),
     ActionSpec(
         "delete_msg",
         "撤回当前会话中的指定消息",
         a.MessageId,
         "messages",
-        "both",
-        True,
-        True,
-        False,
+        scope="both",
+        deferred=False,
+        message_bound=True,
+        inject_peer=False,
     ),
     ActionSpec(
         "set_msg_emoji_like",
         "给消息添加或取消贴表情回应（set=true 添加，set=false 取消）",
         a.Reaction,
         "messages",
-        "both",
-        True,
-        True,
-        False,
+        scope="both",
+        deferred=False,
+        message_bound=True,
+        inject_peer=False,
+        title="添加或取消表情回应",
+    ),
+    ActionSpec(
+        "get_emoji_likes",
+        "查看消息指定表情回应的用户列表（支持群聊与私聊；传入 cookie 可分页拉取）",
+        a.ReactionList,
+        "messages",
+        scope="both",
+        message_bound=True,
+        inject_peer=False,
+        title="读取指定表情回应者",
     ),
     ActionSpec(
         "mark_msg_as_read",
         "将当前会话的指定消息标为已读",
         a.MessageId,
         "messages",
-        "both",
-        True,
-        True,
-        False,
+        scope="both",
+        message_bound=True,
+        inject_peer=False,
     ),
     ActionSpec(
-        "get_group_file_system_info",
-        "查询群文件空间用量与文件总数",
+        "set_input_status",
+        "在私聊窗口显示“对方正在输入…”状态",
+        a.InputStatus,
+        "messages",
+        scope="private",
+    ),
+    # --- 群公告与待办 ---
+    ActionSpec(
+        "_get_group_notice",
+        "查看群公告列表",
+        a.Empty,
+        "notices",
+        deferred=False,
+    ),
+    ActionSpec("_send_group_notice", "发布群公告", a.GroupNotice, "notices"),
+    ActionSpec("_del_group_notice", "删除指定群公告", a.NoticeId, "notices"),
+    ActionSpec(
+        "set_group_todo",
+        "管理群待办（action=set 设为待办、complete 标为已完成、cancel 取消待办）",
+        a.GroupTodo,
+        "notices",
+        message_bound=True,
+        tool_name="qq__manage_group_todo",
+        title="管理群待办",
+    ),
+    # --- 群文件 ---
+    ActionSpec("get_group_file_system_info", "查询群文件空间用量与文件总数", a.Empty, "files"),
+    ActionSpec(
+        "get_group_root_files",
+        "查看群文件根目录下的文件与文件夹",
         a.Empty,
         "files",
-        deferred=True,
+        deferred=False,
     ),
-    ActionSpec(
-        "get_group_root_files", "查看群文件根目录下的文件与文件夹", a.Empty, "files", deferred=True
-    ),
-    ActionSpec(
-        "get_group_files_by_folder",
-        "查看指定群文件夹内的文件列表",
-        a.Folder,
-        "files",
-        deferred=True,
-    ),
-    ActionSpec("get_group_file_url", "获取群文件的下载链接", a.FileId, "files", deferred=True),
-    ActionSpec(
-        "create_group_file_folder",
-        "在群文件中新建文件夹",
-        a.FolderCreate,
-        "files",
-        deferred=True,
-    ),
-    ActionSpec("delete_group_file", "删除指定的群文件", a.GroupFile, "files", deferred=True),
-    ActionSpec("delete_group_folder", "删除指定的群文件夹", a.Folder, "files", deferred=True),
-    ActionSpec("move_group_file", "移动群文件到指定目录", a.MoveFile, "files", deferred=True),
-    ActionSpec("rename_group_file", "重命名群文件", a.RenameFile, "files", deferred=True),
-    ActionSpec("send_like", "给指定 QQ 号的资料卡点赞", a.Like, "contacts", "account", deferred=True),
-    ActionSpec(
-        "set_friend_remark",
-        "修改好友备注",
-        a.FriendRemark,
-        "contacts",
-        "account",
-        deferred=True,
-    ),
-    ActionSpec("delete_friend", "删除指定好友", a.User, "contacts", "account", deferred=True),
-    ActionSpec(
-        "set_friend_add_request",
-        "同意或拒绝好友申请",
-        a.FriendRequest,
-        "contacts",
-        "account",
-        deferred=True,
-    ),
-    ActionSpec(
-        "get_doubt_friends_add_request",
-        "查看被过滤的可疑好友申请",
-        a.Empty,
-        "contacts",
-        "account",
-        deferred=True,
-    ),
-    ActionSpec(
-        "get_online_clients",
-        "查看当前账号同时在线的设备列表",
-        a.Empty,
-        "account",
-        "account",
-        deferred=True,
-    ),
-    ActionSpec(
-        "set_self_longnick",
-        "修改机器人个性签名",
-        a.LongNick,
-        "account",
-        "account",
-        deferred=True,
-    ),
-    ActionSpec(
-        "set_online_status",
-        "修改机器人在线状态",
-        a.OnlineStatus,
-        "account",
-        "account",
-        deferred=True,
-    ),
-    ActionSpec(
-        "set_diy_online_status",
-        "修改机器人自定义在线状态",
-        a.DiyStatus,
-        "account",
-        "account",
-        deferred=True,
-    ),
-    ActionSpec(
-        "set_qq_profile",
-        "修改机器人昵称、个人介绍或性别",
-        a.QQProfile,
-        "account",
-        "account",
-        deferred=True,
-    ),
-    ActionSpec(
-        "fetch_custom_face",
-        "获取账号收藏表情的图片链接列表",
-        a.Count,
-        "account",
-        "account",
-        deferred=True,
-    ),
-    ActionSpec(
-        "get_collection_list",
-        "查看账号 QQ 收藏列表",
-        a.Collection,
-        "account",
-        "account",
-        deferred=True,
-    ),
-    ActionSpec(
-        "get_profile_like",
-        "查看谁给机器人资料卡点了赞",
-        a.Signed,
-        "account",
-        "account",
-        deferred=True,
-    ),
+    ActionSpec("get_group_files_by_folder", "查看指定群文件夹内的文件列表", a.Folder, "files"),
+    ActionSpec("get_group_file_url", "获取群文件的下载链接", a.FileId, "files"),
+    ActionSpec("create_group_file_folder", "在群文件中新建文件夹", a.FolderCreate, "files"),
+    ActionSpec("delete_group_file", "删除指定的群文件", a.GroupFile, "files"),
+    ActionSpec("delete_group_folder", "删除指定的群文件夹", a.Folder, "files"),
+    ActionSpec("move_group_file", "移动群文件到指定目录", a.MoveFile, "files"),
+    ActionSpec("rename_group_file", "重命名群文件", a.RenameFile, "files"),
+    # --- 媒体 ---
     ActionSpec(
         "get_ai_characters",
         "查询 QQ 群 AI 语音的角色声线 ID，拿到 character 后可在 qq__send_message 中发 ai_voice",
         a.AICharacters,
         "media",
-        deferred=True,
+        deferred=False,
+        title="查询 AI 语音角色",
     ),
     ActionSpec(
         "get_ai_record",
         "生成 QQ AI 语音音频资源（仅在需要读取音频数据时使用；直接发送 QQ AI 语音请用 qq__send_message 的 ai_voice）",
         a.AIRecord,
         "media",
-        deferred=True,
+        title="生成 AI 语音资源",
     ),
-    ActionSpec("get_qun_album_list", "查看群相册列表", a.Empty, "albums", deferred=True),
+    # --- 群相册 ---
+    ActionSpec("get_qun_album_list", "查看群相册列表", a.Empty, "albums"),
+    ActionSpec("get_group_album_media_list", "查看指定群相册内的照片与视频", a.AlbumMedia, "albums"),
     ActionSpec(
-        "get_group_album_media_list",
-        "查看指定群相册内的照片与视频",
-        a.AlbumMedia,
+        "set_group_album_media_like",
+        "给群相册照片或视频点赞或取消点赞（set=true 点赞，set=false 取消）",
+        a.AlbumLike,
         "albums",
-        deferred=True,
+        title="点赞或取消点赞群相册媒体",
     ),
+    ActionSpec("del_group_album_media", "删除群相册中的照片或视频", a.AlbumDelete, "albums"),
+    ActionSpec("do_group_album_comment", "评论群相册中的照片或视频", a.AlbumComment, "albums"),
+    # --- 实用工具 ---
     ActionSpec(
-        "translate_en2zh",
-        "将英文词句翻译为中文",
-        a.Words,
-        "utilities",
-        "account",
-        deferred=True,
-    ),
-    ActionSpec(
-        "check_url_safely",
-        "查询 QQ 对指定链接的安全风险评级",
-        a.CheckUrl,
-        "utilities",
-        "account",
-        deferred=True,
+        "check_url_safely", "查询 QQ 对指定链接的安全风险评级", a.CheckUrl, "utilities", scope="account"
     ),
 )
 
 
 def filtered_groups(value: JsonValue, group_id: str) -> JsonValue:
+    """按 group_id 过滤群系统通知结构，保留命中元素的完整字段。"""
     if isinstance(value, list):
         return [
-            filtered_groups(item, group_id)
+            item
             for item in value
             if isinstance(item, dict) and str(item.get("group_id", "")) == group_id
         ]
     if isinstance(value, dict):
+        if "group_id" in value:
+            return value if str(value.get("group_id", "")) == group_id else None
         return {
             key: filtered_groups(item, group_id)
             for key, item in value.items()
@@ -695,40 +574,76 @@ async def complete_member(
     return result
 
 
-ACTION_TITLES = {
-    "get_group_info": "查询群基本资料",
-    "get_group_info_ex": "查询群扩展标识",
-    "get_group_detail_info": "查询群详细资料",
-    "get_group_member_list": "查找群成员",
-    "get_group_member_info": "查询成员资料",
-    "get_stranger_info": "查询 QQ 公开资料",
-    "get_group_ignored_notifies": "读取被忽略的群通知",
-    "get_group_ignore_add_request": "读取被忽略的加群请求",
-    "set_essence_msg": "设置精华消息",
-    "delete_essence_msg": "取消精华消息",
-    "set_msg_emoji_like": "添加或取消表情回应",
-    "fetch_custom_face": "浏览收藏表情",
-    "fetch_custom_face_detail": "读取收藏表情资源信息",
-    "delete_custom_face": "删除收藏表情",
-    "get_ai_characters": "查询 AI 语音角色",
-    "get_ai_record": "生成 AI 语音资源",
-    "get_emoji_likes": "读取群消息指定表情回应者",
-    "fetch_emoji_like": "分页读取指定表情回应者",
-    "set_group_todo": "设置群待办",
-    "complete_group_todo": "完成群待办",
-    "cancel_group_todo": "取消群待办",
-    "set_group_album_media_like": "点赞群相册媒体",
-    "cancel_group_album_media_like": "取消群相册媒体点赞",
-}
+def _resolve_dispatch(
+    spec: ActionSpec, context: ToolContext, request: BaseModel
+) -> tuple[str, JsonObject]:
+    """将合并工具的参数映射为对应的上游 OneBot action 与请求体。"""
+    params: JsonObject = request.model_dump(mode="json", exclude_none=True)
+    action = spec.action
+    if isinstance(request, a.GroupMemberList):
+        params = {"no_cache": request.no_cache}
+    elif isinstance(request, a.MemberInfo):
+        params = {"user_id": request.user_id, "no_cache": request.no_cache}
+    elif isinstance(request, a.GroupInfo):
+        action = _GROUP_INFO_ACTIONS[request.detail]
+        params = {}
+    elif isinstance(request, a.FriendList):
+        action = _FRIEND_LIST_ACTIONS[request.mode]
+        params = {"no_cache": request.no_cache} if request.mode == "all" else {}
+    elif isinstance(request, a.IgnoredNotifies):
+        action = "get_group_ignore_add_request" if request.only_add_requests else "get_group_ignored_notifies"
+        params = {}
+    elif isinstance(request, a.MemberKick):
+        if request.user_ids is not None:
+            action = "set_group_kick_members"
+            params = {
+                "user_id": list(request.user_ids),
+                "reject_add_request": request.reject_add_request,
+            }
+        else:
+            assert request.user_id is not None
+            action = "set_group_kick"
+            params = {
+                "user_id": request.user_id,
+                "reject_add_request": request.reject_add_request,
+            }
+    elif isinstance(request, a.EssenceMessage):
+        action = "set_essence_msg" if request.set else "delete_essence_msg"
+        params = {"message_id": request.message_id}
+    elif isinstance(request, a.CustomFace):
+        action = "fetch_custom_face_detail" if request.detail else "fetch_custom_face"
+        params = {"count": request.count}
+    elif isinstance(request, a.GroupTodo):
+        action = _TODO_ACTIONS[request.action]
+        params = {"message_id": request.message_id}
+    elif isinstance(request, a.AlbumLike):
+        action = "set_group_album_media_like" if request.set else "cancel_group_album_media_like"
+        params.pop("set", None)
+    elif isinstance(request, a.ReactionList):
+        if request.cookie is not None or context.target.kind == "private":
+            action = "fetch_emoji_like"
+            params = {
+                "message_id": request.message_id,
+                "emojiId": request.emoji_id,
+                "emojiType": request.emoji_type,
+                "count": request.count,
+                "cookie": request.cookie or "",
+            }
+        else:
+            action = "get_emoji_likes"
+            params = {
+                "group_id": context.target.peer_id,
+                "message_id": request.message_id,
+                "emoji_id": request.emoji_id,
+                "emoji_type": request.emoji_type,
+                "count": request.count,
+            }
+    return action, params
 
 
 def action_tool(spec: ActionSpec) -> ToolDefinition:
     async def handle(context: ToolContext, request: BaseModel) -> ToolResult:
-        params: JsonObject = request.model_dump(mode="json", exclude_none=True)
-        if isinstance(request, a.GroupMemberList):
-            params = {"no_cache": params["no_cache"]}
-        elif isinstance(request, a.MemberInfo):
-            params = {"user_id": params["user_id"], "no_cache": params["no_cache"]}
+        action, params = _resolve_dispatch(spec, context, request)
         if spec.message_bound:
             await scoped_message(context.napcat, context.target, str(params["message_id"]))
         if spec.inject_peer:
@@ -736,14 +651,14 @@ def action_tool(spec: ActionSpec) -> ToolDefinition:
                 params["group_id"] = context.target.peer_id
             elif spec.scope == "private":
                 params["user_id"] = context.target.peer_id
-        result = await invoke(context, spec.action, params)
+        result = await invoke(context, action, params)
         if result.status == "ok" and spec.filter_groups:
             result.data = filtered_groups(result.data, context.target.peer_id)
         if result.status != "ok":
             return result
         if isinstance(request, a.GroupMemberList):
             result.data = member_page(result.data, request)
-        elif spec.action in ("get_group_info", "get_group_detail_info"):
+        elif action in ("get_group_info", "get_group_detail_info"):
             result.data = group_summary(result.data, context.target.peer_id)
             interrupted = await complete_group_owner(context, result.data)
             if interrupted:
@@ -756,9 +671,6 @@ def action_tool(spec: ActionSpec) -> ToolDefinition:
             return await complete_member(context, result, request)
         return result
 
-    is_readonly = spec.action.startswith(
-        ("get_", "_get_", "can_", "nc_get_", "fetch_", "check_", "translate_")
-    )
     return ToolDefinition(
         spec.name,
         spec.summary,
@@ -766,9 +678,9 @@ def action_tool(spec: ActionSpec) -> ToolDefinition:
         model_binding(spec.model, handle),
         scope=spec.scope,
         cross_scope=spec.scope in ("both", "group", "private"),
-        title=ACTION_TITLES.get(spec.action, spec.summary),
+        title=spec.title or spec.summary,
         deferred=spec.deferred,
-        concurrency_safe=is_readonly,
+        concurrency_safe=spec.action.startswith(_READONLY_PREFIXES),
     )
 
 
@@ -872,7 +784,7 @@ async def media_segments(context: ToolContext, request: a.ReadMedia) -> MediaSel
             if isinstance(item, list):
                 pending.extend(reversed(item))
             elif isinstance(item, dict):
-                if item.get("type") in ("image", "record", "video", "file"):
+                if item.get("type") in MEDIA_SEGMENT_TYPES:
                     result.append(item)
                 else:
                     if item.get("type") == "forward":
@@ -921,218 +833,34 @@ async def media_segments(context: ToolContext, request: a.ReadMedia) -> MediaSel
     )
 
 
-class SaveMedia(a.ReadMedia):
-    destination: str = Field(
-        default="",
-        description="工作区相对路径；留空时自动存入 .scratch/ 并返回路径",
-    )
-    overwrite: bool = Field(
-        default=False,
-        description="显式指定 destination 且同名文件已存在时，是否覆盖已有文件",
-    )
+def _media_ext(mime_type: str, content: bytes) -> str:
+    try:
+        return detect_image_format(content)[1]
+    except ValueError:
+        pass
+    guessed = mimetypes.guess_extension(mime_type.split(";")[0].strip()) or ""
+    cleaned = guessed.lstrip(".")
+    if cleaned == "jpe":
+        return "jpg"
+    return cleaned if cleaned and cleaned.isalnum() else "bin"
 
 
-class GroupAddOption(Model):
-    add_type: int = Field(description="QQ 平台加群方式编号")
-    group_question: str | None = Field(default=None, description="加群问题")
-    group_answer: str | None = Field(default=None, description="加群答案")
+def _numbered_path(template: str, seq: int, ext: str) -> str:
+    pure = PurePosixPath(template.replace("\\", "/"))
+    stem = pure.stem or "media"
+    parent = str(pure.parent)
+    prefix = "" if parent in ("", ".") else parent.rstrip("/") + "/"
+    suffix = pure.suffix or f".{ext}"
+    return f"{prefix}{stem}_{seq}{suffix}"
 
 
-class InvitePolicy(Model):
-    policy: Literal["disabled", "require_approval", "no_approval", "no_approval_under_100"] = Field(
-        description="QQ 群成员邀请策略"
-    )
-
-
-class MemberPermissions(Model):
-    allow_member_upload_album: bool | None = Field(
-        default=None, description="QQ 平台是否允许成员上传相册"
-    )
-    allow_member_temporary_session: bool | None = Field(
-        default=None, description="QQ 平台是否允许成员临时会话"
-    )
-    allow_member_create_group: bool | None = Field(
-        default=None, description="QQ 平台是否允许成员创建新群"
-    )
-
-
-class HistoryVisibility(Model):
-    visible: bool = Field(description="是否允许新群成员查看近期历史")
-
-
-EXTRA_SPECS = (
-    ActionSpec(
-        "_mark_all_as_read",
-        "将账号下所有会话标为已读",
-        a.Empty,
-        "account",
-        "account",
-        deferred=True,
-    ),
-    ActionSpec(
-        "set_restart",
-        "重启 NapCat 服务",
-        a.Empty,
-        "system",
-        "account",
-        deferred=True,
-    ),
-    ActionSpec(
-        "bot_exit",
-        "退出 NapCat 进程",
-        a.Empty,
-        "system",
-        "account",
-        deferred=True,
-    ),
-    ActionSpec(
-        "clean_cache",
-        "清理 NapCat 与 QQ 媒体缓存",
-        a.Empty,
-        "system",
-        "account",
-        deferred=True,
-    ),
-    ActionSpec(
-        "fetch_custom_face_detail",
-        "查询收藏表情的链接与 resId（删除收藏表情时需传入该 resId）",
-        a.Count,
-        "account",
-        "account",
-        deferred=True,
-    ),
-    ActionSpec(
-        "delete_custom_face",
-        "按 resId 删除收藏表情",
-        a.DeleteFaces,
-        "account",
-        "account",
-        deferred=True,
-    ),
-    ActionSpec(
-        "get_emoji_likes",
-        "查看群消息指定表情回应的用户列表",
-        a.ReactionList,
-        "messages",
-        deferred=True,
-        message_bound=True,
-    ),
-    ActionSpec(
-        "fetch_emoji_like",
-        "分页查看消息指定表情回应的用户列表",
-        a.EmojiPage,
-        "messages",
-        "both",
-        True,
-        True,
-        False,
-    ),
-    ActionSpec(
-        "create_collection",
-        "新增一条 QQ 收藏",
-        a.CreateCollection,
-        "account",
-        "account",
-        deferred=True,
-    ),
-    ActionSpec(
-        "set_doubt_friends_add_request",
-        "同意被过滤的可疑好友申请",
-        a.DoubtRequest,
-        "contacts",
-        "account",
-        deferred=True,
-    ),
-    ActionSpec(
-        "set_input_status",
-        "在私聊窗口显示“对方正在输入…”状态",
-        a.InputStatus,
-        "messages",
-        "private",
-        deferred=True,
-    ),
-    ActionSpec(
-        "set_group_todo",
-        "将指定群消息设为群待办",
-        a.GroupTodo,
-        "notices",
-        deferred=True,
-        message_bound=True,
-    ),
-    ActionSpec(
-        "complete_group_todo",
-        "将群待办标为已完成",
-        a.GroupTodo,
-        "notices",
-        deferred=True,
-        message_bound=True,
-    ),
-    ActionSpec(
-        "cancel_group_todo",
-        "取消群待办",
-        a.GroupTodo,
-        "notices",
-        deferred=True,
-        message_bound=True,
-    ),
-    ActionSpec(
-        "set_group_album_media_like",
-        "给群相册照片或视频点赞",
-        a.AlbumLike,
-        "albums",
-        deferred=True,
-    ),
-    ActionSpec(
-        "cancel_group_album_media_like",
-        "取消群相册照片或视频点赞",
-        a.AlbumLike,
-        "albums",
-        deferred=True,
-    ),
-    ActionSpec(
-        "del_group_album_media",
-        "删除群相册中的照片或视频",
-        a.AlbumDelete,
-        "albums",
-        deferred=True,
-    ),
-    ActionSpec(
-        "do_group_album_comment",
-        "评论群相册中的照片或视频",
-        a.AlbumComment,
-        "albums",
-        deferred=True,
-    ),
-    ActionSpec(
-        "set_group_add_option", "设置群加群方式与验证问题", GroupAddOption, "groups", deferred=True
-    ),
-    ActionSpec(
-        "set_group_member_invite_policy",
-        "设置群成员邀请他人入群的规则",
-        InvitePolicy,
-        "groups",
-        deferred=True,
-    ),
-    ActionSpec(
-        "set_group_member_permissions",
-        "设置群内相册上传、临时会话等权限开关",
-        MemberPermissions,
-        "groups",
-        deferred=True,
-    ),
-    ActionSpec(
-        "set_group_new_member_history_visibility",
-        "设置新入群成员是否可查看近期历史消息",
-        HistoryVisibility,
-        "groups",
-        deferred=True,
-    ),
-)
+def _format_beijing(ts: int) -> str:
+    return datetime.fromtimestamp(ts, BEIJING).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def build_tools(settings: NapCatSettings | None = None) -> list[ToolDefinition]:
     reader = MediaReader(settings)
-    tools = [action_tool(spec) for spec in (*ACTION_SPECS, *EXTRA_SPECS)]
+    tools = [action_tool(spec) for spec in ACTION_SPECS]
 
     def avatar_tool(group: bool) -> ToolDefinition:
         action = "set_group_portrait" if group else "set_qq_avatar"
@@ -1181,33 +909,47 @@ def build_tools(settings: NapCatSettings | None = None) -> list[ToolDefinition]:
         )
         start: float | None = None
         end: float | None = None
-        if request.minutes:
+        if request.minutes is not None:
             start = (datetime.now(BEIJING) - timedelta(minutes=request.minutes)).timestamp()
-        if request.start_time and request.end_time:
-            start = (
-                datetime.strptime(request.start_time, "%Y-%m-%d %H:%M:%S")
-                .replace(tzinfo=BEIJING)
-                .timestamp()
-            )
-            end = (
-                datetime.strptime(request.end_time, "%Y-%m-%d %H:%M:%S")
-                .replace(tzinfo=BEIJING)
-                .timestamp()
-            )
-            if end < start:
-                raise ValueError("结束时间不能早于开始时间")
+        if request.start_time:
+            start = parse_history_time(request.start_time, is_end=False)
+        if request.end_time:
+            end = parse_history_time(request.end_time, is_end=True)
         selected = [
             item
             for item in messages
             if (start is None or item.time >= start) and (end is None or item.time <= end)
         ]
-        return ToolResult.success(
-            {
-                "messages": [item.model_dump(mode="json") for item in selected],
-                "complete": False,
-                "coverage": "返回近期消息记录",
-            }
-        )
+        filtered = start is not None or end is not None
+        payload: JsonObject = {
+            "messages": [item.model_dump(mode="json") for item in selected],
+            "complete": False,
+            "coverage": "返回近期消息记录",
+        }
+        if filtered:
+            payload["fetched"] = len(messages)
+            if not selected:
+                if messages:
+                    earliest = _format_beijing(messages[0].time)
+                    latest = _format_beijing(messages[-1].time)
+                    if (end is not None and messages[0].time > end) or (
+                        start is not None and messages[0].time > start
+                    ):
+                        hint = (
+                            f"本次仅拉取了 {len(messages)} 条消息（{earliest} ~ {latest}），"
+                            f"均晚于目标时间范围；可增大 count 或传入 before_message_id="
+                            f"'{messages[0].message_id}' 向前翻页。"
+                        )
+                    else:
+                        hint = (
+                            f"本次拉取的 {len(messages)} 条消息（{earliest} ~ {latest}）"
+                            f"内无命中目标时间范围的记录；若需更早记录可增大 count 或向前翻页。"
+                        )
+                else:
+                    hint = "当前位置未拉取到任何历史消息。"
+                payload["coverage"] = hint
+                payload["hint"] = hint
+        return ToolResult.success(payload)
 
     async def get_message(context: ToolContext, request: a.MessageId) -> ToolResult:
         return ToolResult.success(
@@ -1247,43 +989,94 @@ def build_tools(settings: NapCatSettings | None = None) -> list[ToolDefinition]:
             }
         )
 
-    def _media_ext(mime_type: str, content: bytes) -> str:
-        if content.startswith(b"\x89PNG\r\n\x1a\n"):
-            return "png"
-        if content.startswith(b"\xff\xd8\xff"):
-            return "jpg"
-        if content.startswith((b"GIF87a", b"GIF89a")):
-            return "gif"
-        if len(content) >= 12 and content.startswith(b"RIFF") and content[8:12] == b"WEBP":
-            return "webp"
-        guessed = mimetypes.guess_extension(mime_type.split(";")[0].strip()) or ""
-        cleaned = guessed.lstrip(".")
-        if cleaned == "jpe":
-            return "jpg"
-        return cleaned if cleaned and cleaned.isalnum() else "bin"
-
-    async def save_media(context: ToolContext, request: SaveMedia) -> ToolResult:
+    async def save_media(context: ToolContext, request: a.SaveMedia) -> ToolResult:
         if context.write_workspace is None:
             raise ValueError("共享工作区文件写入服务不可用")
         selection = await media_segments(context, request)
-        if len(selection.segments) != 1:
-            raise ValueError("保存媒体必须通过 indexes 明确选择一个资源")
-        asset = await reader.read(selection.segments[0], context.napcat)
-        denied = context.recheck()
-        if denied is not None:
-            return denied
-        dest = request.destination.strip()
-        if not dest:
+        if not selection.segments:
+            raise ValueError("未找到可保存的媒体资源")
+        raw_dest = request.destination.strip()
+        is_dir_dest = raw_dest.endswith(("/", "\\"))
+        dir_prefix = raw_dest.replace("\\", "/").rstrip("/")
+        stamp = datetime.now(BEIJING).strftime("%Y%m%d_%H%M%S")
+
+        if len(selection.segments) == 1 and request.destinations is None:
+            asset = await reader.read(selection.segments[0], context.napcat)
+            if context.cancelled():
+                return ToolResult(status="cancelled", message="当前轮次已取消，文件未写入")
+            denied = context.recheck()
+            if denied is not None:
+                return denied
             ext = _media_ext(asset.mime_type, asset.content)
-            stamp = datetime.now(BEIJING).strftime("%Y%m%d_%H%M%S")
-            dest = f".scratch/media_{stamp}_{uuid4().hex[:8]}.{ext}"
-            overwrite = False
-        else:
-            overwrite = request.overwrite
-        await context.save_workspace_bytes(dest, asset.content, overwrite=overwrite)
-        return ToolResult.success(
-            {"path": dest, "size": len(asset.content), "mime_type": asset.mime_type}
-        )
+            if not raw_dest:
+                dest = f".scratch/media_{stamp}_{uuid4().hex[:8]}.{ext}"
+                overwrite = False
+            elif is_dir_dest:
+                dest = f"{dir_prefix}/media_{stamp}_{uuid4().hex[:8]}.{ext}"
+                overwrite = request.overwrite
+            else:
+                dest = raw_dest
+                overwrite = request.overwrite
+            await context.save_workspace_bytes(dest, asset.content, overwrite=overwrite)
+            return ToolResult.success(
+                {"path": dest, "size": len(asset.content), "mime_type": asset.mime_type}
+            )
+
+        if request.destinations is not None and len(request.destinations) != len(
+            selection.segments
+        ):
+            raise ValueError("destinations 数量必须与选中的媒体数量一致")
+        batch = await reader.read_many(selection.segments, context.napcat)
+        saved: list[JsonValue] = []
+        batch_errors: list[JsonValue] = [
+            *selection.errors,
+            *(
+                {**error.public(), "index": selection.indexes[error.index]}
+                for error in batch.errors
+            ),
+        ]
+        for seq, (pos, asset) in enumerate(batch.media, start=1):
+            if context.cancelled():
+                return ToolResult(status="cancelled", message="当前轮次已取消，后续文件未写入")
+            denied = context.recheck()
+            if denied is not None:
+                return denied
+            ext = _media_ext(asset.mime_type, asset.content)
+            if request.destinations is not None:
+                dest = request.destinations[pos].strip()
+                overwrite = request.overwrite
+            elif not raw_dest:
+                dest = f".scratch/media_{stamp}_{seq}_{uuid4().hex[:6]}.{ext}"
+                overwrite = False
+            elif is_dir_dest:
+                dest = f"{dir_prefix}/media_{stamp}_{seq}_{uuid4().hex[:6]}.{ext}"
+                overwrite = request.overwrite
+            else:
+                dest = _numbered_path(raw_dest, seq, ext)
+                overwrite = request.overwrite
+            await context.save_workspace_bytes(dest, asset.content, overwrite=overwrite)
+            saved.append(
+                {
+                    "index": selection.indexes[pos],
+                    "path": dest,
+                    "size": len(asset.content),
+                    "mime_type": asset.mime_type,
+                }
+            )
+        payload: JsonObject = {
+            "saved": saved,
+            "errors": batch_errors,
+            "total": selection.total,
+            "next_offset": selection.next_offset,
+        }
+        if not saved:
+            return ToolResult(
+                status="error",
+                data=payload,
+                error_type="MediaReadError",
+                message="未能成功读取任何选中的媒体资源",
+            )
+        return ToolResult.success(payload)
 
     async def send(context: ToolContext, request: a.SendMessage) -> ToolResult:
         return await send_message(context, request, reader)
@@ -1313,7 +1106,7 @@ def build_tools(settings: NapCatSettings | None = None) -> list[ToolDefinition]:
         (
             "qq__get_history",
             "读取会话历史",
-            "拉取当前会话的近期历史消息，支持向前翻页或按北京时间范围筛选。",
+            "拉取当前会话的近期历史消息，支持向前翻页或按时间范围筛选（支持 YYYY-MM-DD、YYYY-MM-DD HH:MM:SS、ISO 8601 与单边过滤）。",
             model_binding(a.History, history),
             "messages",
         ),
@@ -1334,14 +1127,14 @@ def build_tools(settings: NapCatSettings | None = None) -> list[ToolDefinition]:
         (
             "qq__read_media",
             "读取媒体内容",
-            "读取消息或合并转发中的图片/语音/视频/文件、指定 QQ 号头像、当前群头像或 QQ 官方图床图片（message_id、user_id、group_avatar、media_url 四选一）。",
+            "读取消息或合并转发中的图片/商城表情/语音/视频/文件、指定 QQ 号头像、当前群头像或 QQ 官方图床图片（四选一）。",
             model_binding(a.ReadMedia, read_media),
             "media",
         ),
         (
             "qq__send_message",
             "发送消息",
-            "向 QQ 发送消息或文件的唯一入口。按 parts 顺序组合纯文本、引用回复、@成员、表情、图片/语音/视频/文件、戳一戳、QQ AI 语音（type=ai_voice，QQ 内置角色声线）或合并转发；普通语音（record）单独成条。",
+            "向 QQ 发送消息或文件的唯一入口。按 parts 顺序组合纯文本、引用回复、@成员、表情、图片/语音/视频/文件、戳一戳、QQ AI 语音（type=ai_voice）或合并转发（支持 message_ids 与自定义 nodes）；普通语音（record）单独成条。",
             model_binding(a.SendMessage, send),
             "messages",
         ),
@@ -1362,11 +1155,11 @@ def build_tools(settings: NapCatSettings | None = None) -> list[ToolDefinition]:
         ToolDefinition(
             "qq__save_media_to_workspace",
             (
-                "将消息附件、QQ/群头像或官方图床图片保存到工作区"
-                "（四选一来源，单次保存一个资源；省略 destination 时自动存入 .scratch/）。"
+                "将消息附件（支持单次批量保存）、QQ/群头像或官方图床图片保存到工作区"
+                "（四选一来源；省略目标路径时自动存入 .scratch/）。"
             ),
             "media",
-            model_binding(SaveMedia, save_media),
+            model_binding(a.SaveMedia, save_media),
             cross_scope=True,
             requires=("workspace__write_file",),
             title="保存媒体到共享工作区",
@@ -1387,82 +1180,43 @@ def build_tools(settings: NapCatSettings | None = None) -> list[ToolDefinition]:
     return tools
 
 
-_BACKTICK_SPAN = re.compile(r"(`+)[\s\S]*?\1")
-_ESCAPED_NEWLINE = re.compile(r"(?<!\\)(?:\\r\\n|\\n)+")
-_BREAK_BEFORE = frozenset("。！？…~～：:；;.!?”’」』)）]】》—")
-_BREAK_AFTER_BAD = frozenset("。，、！？；：.,!?;:)）]】}》+*\\")
-_QUOTE_OPEN = frozenset("\"'`“‘「『\\")
-_QUOTE_CLOSE = frozenset("\"'`”’」』\\")
-_LIST_START = re.compile(
-    r"^(?:[0-9]+[.)、]|[-*•·]\s|[（(][0-9一二三四五六七八九十]+[）)]|[一二三四五六七八九十]+、)"
-)
-
-
-def _normalize_escaped_newlines(text: str) -> str:
-    """将模型工具参数偶发双重转义的字面换行（\\n / \\r\\n）保守还原为真实换行。"""
-    if "\\n" not in text or "\n" in text or "\r" in text:
-        return text
-    protected = [match.span() for match in _BACKTICK_SPAN.finditer(text)]
-    candidates: list[re.Match[str]] = []
-    for match in _ESCAPED_NEWLINE.finditer(text):
-        start, end = match.span()
-        if start == 0 or end == len(text):
-            continue
-        if any(p_start <= start and end <= p_end for p_start, p_end in protected):
-            continue
-        before = text[start - 1]
-        after = text[end]
-        if before in _QUOTE_OPEN or after in _QUOTE_CLOSE or after in _BREAK_AFTER_BAD:
-            continue
-        if before.isspace() and after.isspace():
-            continue
-        count = match.group(0).count("n")
-        if count == 1:
-            if before in (":", "/", "\\"):
-                continue
-            token = text[:start].rsplit(None, 1)[-1] if not before.isspace() else ""
-            if (
-                before.isascii()
-                and (before.isalnum() or before in "._-")
-                and after.isascii()
-                and (after.islower() or after == "_" or ("\\" in token and after.isdigit()))
-            ):
-                continue
-        candidates.append(match)
-    if not candidates:
-        return text
-    multi = len(candidates) >= 2
-    out: list[str] = []
-    cursor = 0
-    for match in candidates:
-        start, end = match.span()
-        prev_text = text[:start].rstrip(" \t")
-        prev_ch = prev_text[-1] if prev_text else ""
-        tail = text[end:].lstrip(" \t")
-        count = match.group(0).count("n")
-        is_paragraph = (
-            multi
-            or prev_ch in _BREAK_BEFORE
-            or (bool(prev_ch) and unicodedata.category(prev_ch) == "So")
-            or bool(_LIST_START.match(tail))
-            or (count >= 2 and len(prev_text) >= 15 and len(tail) >= 15)
-        )
-        if not is_paragraph:
-            continue
-        out.append(text[cursor:start])
-        out.append("\n" * count)
-        cursor = end
-    if not out:
-        return text
-    out.append(text[cursor:])
-    return "".join(out)
-
-
 def _looks_like_svg(content: bytes, path: str | None = None) -> bool:
     if path and path.lower().endswith(".svg"):
         return True
     head = content[:512].lstrip(b"\xef\xbb\xbf \t\r\n").lower()
     return head.startswith(b"<svg") or (head.startswith(b"<?xml") and b"<svg" in head)
+
+
+def _action_digest(params: JsonObject) -> JsonObject:
+    """流式计算动作参数摘要，避免在 unknown_actions 中保留完整 base64 大对象。"""
+    hasher = hashlib.sha256()
+
+    def feed(value: JsonValue) -> None:
+        if value is None:
+            hasher.update(b"n;")
+        elif isinstance(value, bool):
+            hasher.update(b"b1;" if value else b"b0;")
+        elif isinstance(value, (int, float)):
+            hasher.update(f"d:{value!r};".encode())
+        elif isinstance(value, str):
+            raw = value.encode("utf-8")
+            hasher.update(f"s{len(raw)}:".encode())
+            hasher.update(raw)
+            hasher.update(b";")
+        elif isinstance(value, list):
+            hasher.update(f"l{len(value)}:[".encode())
+            for item in value:
+                feed(item)
+            hasher.update(b"];")
+        elif isinstance(value, dict):
+            hasher.update(f"o{len(value)}:{{".encode())
+            for key in sorted(value):
+                feed(key)
+                feed(value[key])
+            hasher.update(b"};")
+
+    feed(params)
+    return {"sha256": hasher.hexdigest()}
 
 
 async def send_message(
@@ -1487,11 +1241,41 @@ async def send_message(
             )
             segments.clear()
 
+    async def encode_media(part: a.MediaPart) -> tuple[str, JsonObject]:
+        nonlocal total_media_size
+        if part.generated_id:
+            generated = context.generated_media.get(part.generated_id)
+            if generated is None:
+                raise ValueError("指定的 generated_id 不存在或已过期")
+            expected = {"image": "image/", "record": "audio/", "video": "video/"}.get(part.type)
+            if expected and not generated.mime_type.startswith(expected):
+                raise ValueError(f"generated_id 的内容不能作为 {part.type} 发送")
+            content = generated.content
+        elif part.workspace_path:
+            if not context.read_workspace:
+                raise ValueError("共享工作区不可用")
+            content = await context.read_workspace(part.workspace_path)
+        else:
+            content, _ = await reader.download(part.url or "")
+        if part.type == "image" and _looks_like_svg(content, part.workspace_path):
+            raise ValueError(
+                "QQ 图片消息不支持 SVG 矢量格式；请先在工作区用 cairosvg 或 resvg-py 渲染为 PNG 后再发送，或改用 type='file' 发送 SVG 原文件"
+            )
+        total_media_size += len(content)
+        if total_media_size > reader.settings.media_max_bytes:
+            raise ValueError("本次发送的媒体总量超过配置上限")
+        encoded = "base64://" + base64.b64encode(content).decode("ascii")
+        seg_data: JsonObject = {"file": encoded}
+        if part.type == "image":
+            if part.summary is not None:
+                seg_data["summary"] = part.summary
+            if part.sub_type is not None:
+                seg_data["sub_type"] = part.sub_type
+        return encoded, seg_data
+
     for part in request.parts:
         if isinstance(part, a.TextPart):
-            segments.append(
-                {"type": "text", "data": {"text": _normalize_escaped_newlines(part.text)}}
-            )
+            segments.append({"type": "text", "data": {"text": part.text}})
         elif isinstance(part, a.AtPart):
             if target.kind != "group":
                 raise ValueError("私聊不支持艾特消息段")
@@ -1526,9 +1310,40 @@ async def send_message(
         elif isinstance(part, a.ForwardPart):
             flush()
             nodes: list[JsonValue] = []
-            for message_id in part.message_ids:
-                await scoped_message(context.napcat, context.scope, message_id)
-                nodes.append({"type": "node", "data": {"id": message_id}})
+            if part.message_ids is not None:
+                for message_id in part.message_ids:
+                    await scoped_message(context.napcat, context.scope, message_id)
+                    nodes.append({"type": "node", "data": {"id": message_id}})
+            else:
+                assert part.nodes is not None
+                for node in part.nodes:
+                    node_segments: list[JsonValue] = []
+                    if node.content is not None:
+                        node_segments.append({"type": "text", "data": {"text": node.content}})
+                    else:
+                        assert node.parts is not None
+                        for sub in node.parts:
+                            if isinstance(sub, a.TextPart):
+                                node_segments.append({"type": "text", "data": {"text": sub.text}})
+                            elif isinstance(sub, a.AtPart):
+                                if target.kind != "group":
+                                    raise ValueError("私聊不支持艾特消息段")
+                                node_segments.append({"type": "at", "data": {"qq": sub.qq}})
+                            elif isinstance(sub, a.FacePart):
+                                node_segments.append({"type": "face", "data": {"id": sub.id}})
+                            else:
+                                _, seg_data = await encode_media(sub)
+                                node_segments.append({"type": sub.type, "data": seg_data})
+                    nodes.append(
+                        {
+                            "type": "node",
+                            "data": {
+                                "nickname": node.nickname,
+                                "user_id": node.user_id or context.scope.bot_id,
+                                "content": node_segments,
+                            },
+                        }
+                    )
             actions.append(
                 (
                     "send_group_forward_msg"
@@ -1538,28 +1353,7 @@ async def send_message(
                 )
             )
         else:
-            if part.generated_id:
-                generated = context.generated_media.get(part.generated_id)
-                if generated is None:
-                    raise ValueError("指定的 generated_id 不存在或已过期")
-                expected = {"image": "image/", "record": "audio/"}.get(part.type)
-                if expected and not generated.mime_type.startswith(expected):
-                    raise ValueError(f"generated_id 的内容不能作为 {part.type} 发送")
-                content = generated.content
-            elif part.workspace_path:
-                if not context.read_workspace:
-                    raise ValueError("共享工作区不可用")
-                content = await context.read_workspace(part.workspace_path)
-            else:
-                content, _ = await reader.download(part.url or "")
-            if part.type == "image" and _looks_like_svg(content, part.workspace_path):
-                raise ValueError(
-                    "QQ 图片消息不支持 SVG 矢量格式；请先在工作区用 cairosvg 或 resvg-py 渲染为 PNG 后再发送，或改用 type='file' 发送 SVG 原文件"
-                )
-            total_media_size += len(content)
-            if total_media_size > reader.settings.media_max_bytes:
-                raise ValueError("本次发送的媒体总量超过配置上限")
-            encoded = "base64://" + base64.b64encode(content).decode("ascii")
+            encoded, seg_data = await encode_media(part)
             if part.type == "file":
                 flush()
                 actions.append(
@@ -1580,12 +1374,13 @@ async def send_message(
                     )
                 )
             else:
-                segments.append({"type": part.type, "data": {"file": encoded}})
+                segments.append({"type": part.type, "data": seg_data})
     flush()
-    if any((action, params) in context.unknown_actions for action, params in actions):
+    digests = [(action, _action_digest(params)) for action, params in actions]
+    if any(entry in context.unknown_actions for entry in digests):
         raise ValueError("包含本轮结果未确认的发送内容，请先核实聊天记录，勿直接重发同一内容")
     receipts: list[JsonValue] = []
-    for action, params in actions:
+    for (action, params), digest_entry in zip(actions, digests, strict=True):
         result = await invoke(context, action, params, count_send=True)
         receipt: JsonObject = {"action": action, "status": result.status, "data": result.data}
         receipts.append(receipt)
@@ -1594,8 +1389,8 @@ async def send_message(
         if result.status == "unknown":
             if (context.target.key, request_payload) not in context.unknown_sends:
                 context.unknown_sends.append((context.target.key, request_payload))
-            if (action, params) not in context.unknown_actions:
-                context.unknown_actions.append((action, params))
+            if digest_entry not in context.unknown_actions:
+                context.unknown_actions.append(digest_entry)
         if result.status != "ok":
             has_success = any(
                 isinstance(item, dict) and item.get("status") == "ok" for item in receipts

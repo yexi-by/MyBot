@@ -1122,3 +1122,197 @@ async def test_generated_media_types_and_bounds(monkeypatch: pytest.MonkeyPatch)
     assert list(store) == ["b", "c"]
     remember_generated(store, GeneratedMedia("big", b"x" * 300, "image/png"))
     assert list(store) == ["big"]
+
+
+async def test_image_reports_protocol_ignored_params_and_redacted_error_message() -> None:
+    png_b64 = base64.b64encode(PNG).decode("ascii")
+    fail_mode = False
+
+    def serve(_: httpx.Request) -> httpx.Response:
+        if fail_mode:
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "status": "INVALID_ARGUMENT",
+                        "message": "Unsupported aspect ratio; token=sk-secret-999 & ?key=abc123",
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "finishReason": "STOP",
+                        "content": {
+                            "parts": [{"inlineData": {"mimeType": "image/png", "data": png_b64}}]
+                        },
+                    }
+                ]
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as http_client:
+        reg, context, _, _ = setup_image_harness(
+            image=ImageSettings(
+                enabled=True,
+                protocol="gemini",
+                base_url="https://generativelanguage.googleapis.com",
+                api_key="sk-secret-999",
+                model="gemini-3.1-flash-image-preview",
+            ),
+            client=http_client,
+        )
+        ok = await reg.execute(
+            context,
+            "image__generate",
+            {
+                "prompt": "星空",
+                "aspect_ratio": "16:9",
+                "size": "1024x1024",
+                "quality": "high",
+                "style": "vivid",
+            },
+        )
+        assert ok.status == "ok" and isinstance(ok.data, dict)
+        assert ok.data["protocol"] == "gemini"
+        assert ok.data["ignored_parameters"] == ["size", "quality", "style"]
+
+        fail_mode = True
+        err = await reg.execute(context, "image__generate", {"prompt": "出错"})
+        assert err.status == "error"
+        assert "Unsupported aspect ratio" in err.message
+        assert "sk-secret-999" not in err.message
+        assert "abc123" not in err.message
+        assert "[REDACTED]" in err.message
+
+
+async def test_image_proxy_download_skips_local_dns_and_allows_public_reference_url() -> None:
+    def serve(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/images/edits":
+            return httpx.Response(
+                200, json={"data": [{"url": "https://cdn.generated.example/out.png"}]}
+            )
+        if request.url.path in ("/ref.png", "/out.png"):
+            return httpx.Response(200, content=PNG, headers={"content-type": "image/png"})
+        raise AssertionError(f"unexpected request: {request.url}")
+
+    async def fail_resolver(host: str) -> str:
+        raise AssertionError(f"should not call local resolver via proxy: {host}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as http_client:
+        reader = MediaReader(
+            client=http_client, resolver=fail_resolver, proxy="http://proxy.internal:8080"
+        )
+        reg, context, _, _ = setup_image_harness(
+            image=ImageSettings(
+                enabled=True,
+                protocol="openai_images",
+                base_url="https://image.example/v1",
+                api_key="sk-img",
+                model="gpt-image-1",
+                proxy="http://proxy.internal:8080",
+            ),
+            reader=reader,
+            client=http_client,
+        )
+        res = await reg.execute(
+            context,
+            "image__generate",
+            {
+                "prompt": "基于外部公网参考图改图",
+                "images": [{"media_url": "https://assets.other-domain.example/ref.png"}],
+            },
+        )
+        assert res.status == "ok" and isinstance(res.data, dict)
+        assert res.data["mode"] == "edits"
+        assert res.data["protocol"] == "openai_images"
+        assert "ignored_parameters" not in res.data
+
+
+async def test_single_output_protocol_runs_concurrently_and_keeps_partial_on_size_limit() -> None:
+    import asyncio
+
+    from qq_agent_harness.settings import NapCatSettings
+
+    png_b64 = base64.b64encode(PNG).decode("ascii")
+    both_started = asyncio.Event()
+    in_flight = 0
+
+    class ConcurrentTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            nonlocal in_flight
+            in_flight += 1
+            if in_flight >= 2:
+                both_started.set()
+            await asyncio.wait_for(both_started.wait(), timeout=2.0)
+            return httpx.Response(200, json={"data": [{"b64_json": png_b64}]})
+
+    async with httpx.AsyncClient(transport=ConcurrentTransport()) as http_client:
+        # 预算仅够容纳 1 张 PNG，第 2 张触发累计上限时应保留第 1 张并提示 warnings
+        reader = MediaReader(NapCatSettings(media_max_bytes=len(PNG) + 4), resolver=public_ip)
+        reg, context, _, _ = setup_image_harness(
+            image=ImageSettings(
+                enabled=True,
+                protocol="ark_images",
+                base_url="https://ark.cn-beijing.volces.com",
+                api_key="sk-ark",
+                model="doubao-seedream-5-0-lite",
+            ),
+            reader=reader,
+            client=http_client,
+        )
+        res = await reg.execute(context, "image__generate", {"prompt": "并发双图", "n": 2})
+        assert res.status == "ok" and isinstance(res.data, dict)
+        assert both_started.is_set()
+        images = res.data["images"]
+        assert isinstance(images, list) and len(images) == 1
+        assert "warnings" in res.data and "已保留前 1/2" in str(res.data["warnings"])
+
+
+async def test_image_workspace_overwrite_and_per_file_permission_check() -> None:
+    from qq_agent_harness.settings import ParameterRule
+
+    png_b64 = base64.b64encode(PNG).decode("ascii")
+
+    def serve(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"data": [{"b64_json": png_b64}, {"b64_json": png_b64}]})
+
+    writes: list[tuple[str, bytes, bool]] = []
+
+    async def write_ws(path: str, data: bytes, *, overwrite: bool = False) -> None:
+        writes.append((path, data, overwrite))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as http_client:
+        reg, context, settings, _ = setup_image_harness(client=http_client)
+        context.write_workspace = write_ws
+
+        # 放行模板路径和第 1 张，拒绝第 2 张实际路径 -> 整批拦截且不写入任何文件
+        settings.groups["10"].policy.parameters["workspace__write_file"] = {
+            "path": ParameterRule(allowed=["outputs/poster.png", "outputs/poster_1.png"])
+        }
+        denied = await reg.execute(
+            context,
+            "image__generate",
+            {"prompt": "双图", "n": 2, "workspace_path": "outputs/poster.png", "overwrite": True},
+        )
+        assert denied.status == "error" and denied.error_type == "PermissionDenied"
+        assert writes == []
+
+        # 放行全部实际路径 -> 透传 overwrite=True
+        settings.groups["10"].policy.parameters["workspace__write_file"] = {
+            "path": ParameterRule(
+                allowed=["outputs/poster.png", "outputs/poster_1.png", "outputs/poster_2.png"]
+            )
+        }
+        ok = await reg.execute(
+            context,
+            "image__generate",
+            {"prompt": "双图", "n": 2, "workspace_path": "outputs/poster.png", "overwrite": True},
+        )
+        assert ok.status == "ok"
+        assert writes == [
+            ("outputs/poster_1.png", PNG, True),
+            ("outputs/poster_2.png", PNG, True),
+        ]

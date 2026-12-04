@@ -5,7 +5,13 @@ import httpx
 from ..contracts import ConversationScope, JsonObject
 from .arguments import ReadMedia
 
-QQ_MEDIA_DOMAINS = ("qpic.cn", "qlogo.cn", "nt.qq.com.cn")
+QQ_MEDIA_DOMAINS = (
+    "qpic.cn",
+    "qlogo.cn",
+    "nt.qq.com.cn",
+    "gxh.vip.qq.com",
+    "i.gtimg.cn",
+)
 
 
 def qq_media_url(source: str) -> httpx.URL:
