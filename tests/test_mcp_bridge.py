@@ -350,7 +350,7 @@ async def test_mcp_name_normalization_draft07_digest_diff_and_sanitized_errors()
     assert to_err.error_type == "MCPTimeout"
     assert "ReadTimeout" in to_err.message
     assert "user:pass" not in to_err.message
-    assert "***@api.example" in to_err.message
+    assert "[REDACTED]@api.example" in to_err.message
 
     # 远端工具描述变化后触发重建
     current_tools[0] = Tool(

@@ -929,6 +929,9 @@ class Workspace:
         if target.is_symlink():
             target.unlink()
             return {"removed": normalized}
+        resolved = _resolve_safe(target)
+        if resolved == self.root or resolved.relative_to(self.root).as_posix() in RESERVED_ROOTS:
+            raise ValueError("不能删除系统保留的基础目录本身")
         if not target.exists():
             raise FileNotFoundError(errno.ENOENT, "文件或目录不存在", relative)
         if target.is_dir():

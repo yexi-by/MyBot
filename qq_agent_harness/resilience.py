@@ -1,4 +1,4 @@
-"""上游错误分类、按精确路由冷却退避与可选 asyncio.Semaphore 并发限制。"""
+"""上游错误分类、按精确路由冷却退避与可选 asyncio.Event 并发限制。"""
 
 from __future__ import annotations
 
@@ -260,7 +260,7 @@ class _RouteState:
 
 
 class ProviderCoordinator:
-    """按端点可选 Semaphore 并发限制与按精确路由 cooldown_until 冷却协调器。"""
+    """按端点可选 asyncio.Event 动态并发限制与按精确路由 cooldown_until 冷却协调器。"""
 
     def __init__(self) -> None:
         self._endpoints: dict[str, _EndpointLimiter] = {}

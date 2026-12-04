@@ -28,7 +28,7 @@ from .contracts import (
     model_binding,
     remember_generated,
 )
-from .diagnostics import remote_error_metadata
+from .diagnostics import remote_error_metadata, sanitize_error_message
 from .napcat.arguments import ReadMedia
 from .napcat.media import MediaReader, detect_image_format
 from .napcat.tools import media_segments
@@ -49,11 +49,6 @@ _ASPECT_RATIO = re.compile(r"^(\d{1,2})\s*:\s*(\d{1,2})$")
 _RESOLUTION_TIER = re.compile(r"^(512|1k|2k|4k)$", re.I)
 _GEMINI_MODEL_ID = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
 
-_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-+/=]+"), "Bearer [REDACTED]"),
-    (re.compile(r"\b(?:sk|pk|rk|ak|ghp|gho|github_pat|xox[baprs]|AIza)[-_A-Za-z0-9.]{2,}"), "[REDACTED]"),
-    (re.compile(r"(?i)([?&](?:key|api_key|token|access_token|secret|signature)=)[^&\s\"']+"), r"\1[REDACTED]"),
-)
 _SENSITIVE_HEADER_KEYS = ("auth", "key", "token", "secret", "cookie")
 _MAX_ERROR_BODY_BYTES = 65_536
 _MAX_ERROR_MESSAGE_CHARS = 300
@@ -254,12 +249,7 @@ def _sanitize_error_message(raw: str, secrets: Sequence[str] = ()) -> str:
     text = raw
     for secret in secrets:
         text = text.replace(secret, "[REDACTED]")
-    for pattern, replacement in _SECRET_PATTERNS:
-        text = pattern.sub(replacement, text)
-    compact = re.sub(r"\s+", " ", text).strip()
-    if len(compact) > _MAX_ERROR_MESSAGE_CHARS:
-        return compact[:_MAX_ERROR_MESSAGE_CHARS].rstrip() + "…"
-    return compact
+    return sanitize_error_message(text, max_chars=_MAX_ERROR_MESSAGE_CHARS)
 
 
 def _extract_error_codes(data: JsonObject) -> list[str]:

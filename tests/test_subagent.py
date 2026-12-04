@@ -1216,3 +1216,79 @@ def test_subagent_web_api_detail_version_send_and_cancel(tmp_path: Path) -> None
         )
         if client.portal:
             client.portal.call(mock_http.aclose)
+
+
+async def test_nested_child_falls_back_to_main_wake_when_parent_cancelling_or_wrapping_up(
+    tmp_path: Path,
+) -> None:
+    from qq_agent_harness.subagent import SubagentRecord
+
+    store = make_store(tmp_path)
+    registry = ToolRegistry(lambda: store.settings)
+    wakes: list[tuple[str, str, str]] = []
+
+    async def on_wake(_scope, _sid, _eid, etype: str, title: str, text: str) -> bool:
+        wakes.append((etype, title, text))
+        return True
+
+    mgr = SubagentManager(lambda: store, registry, on_wake=on_wake)
+    scope = ConversationScope(bot_id="bot", kind="group", peer_id="a")
+    now = time.time()
+
+    def make_rec(sub_id: str, title: str, state: str, *, parent_id: str = "", depth: int = 0) -> SubagentRecord:
+        return SubagentRecord(
+            id=sub_id,
+            scope=scope,
+            parent_session_id="sess_main",
+            title=title,
+            task=title,
+            context_hint="",
+            model=None,
+            state=state,  # type: ignore[arg-type]
+            created_at=now,
+            started_at=now,
+            updated_at=now,
+            last_activity_at=now,
+            max_steps=10,
+            timeout_seconds=300.0,
+            parent_subagent_id=parent_id,
+            depth=depth,
+            report=f"{title}完成",
+        )
+
+    # 1. 父任务已请求取消时，子任务完成必须回退唤醒主会话而非写入即将清空的 parent.inbox
+    p_cancel = make_rec("sub_p_cancel", "待取消父任务", "running")
+    p_cancel.cancel_requested = True
+    c_cancel = make_rec("sub_c_cancel", "取消期子任务", "completed", parent_id=p_cancel.id, depth=1)
+    mgr.records[p_cancel.id] = p_cancel
+    mgr.records[c_cancel.id] = c_cancel
+    await mgr._on_terminal(c_cancel)
+    assert list(p_cancel.inbox) == []
+    assert any(title == "取消期子任务" and "父任务：sub_p_cancel" in text for _, title, text in wakes)
+
+    # 2. 父任务处于 step_limit 收尾期时，子任务完成必须回退唤醒主会话
+    p_wrap = make_rec("sub_p_wrap", "收尾父任务", "running")
+    c_wrap = make_rec("sub_c_wrap", "收尾期子任务", "completed", parent_id=p_wrap.id, depth=1)
+    mgr.records[p_wrap.id] = p_wrap
+    mgr.records[c_wrap.id] = c_wrap
+    mgr._wrapping_up.add(p_wrap.id)
+    await mgr._on_terminal(c_wrap)
+    assert list(p_wrap.inbox) == []
+    assert any(title == "收尾期子任务" and "父任务：sub_p_wrap" in text for _, title, text in wakes)
+
+    # 3. 父任务终止前已滞留在 inbox 中的子任务完成回执不丢失（同行 steer 不误转发）
+    p_drop = make_rec("sub_p_drop", "中断父任务", "cancelled")
+    c_drop = make_rec("sub_c_drop", "滞留子任务", "completed", parent_id=p_drop.id, depth=1)
+    peer = make_rec("sub_peer", "同行任务", "completed")
+    mgr.records[p_drop.id] = p_drop
+    mgr.records[c_drop.id] = c_drop
+    mgr.records[peer.id] = peer
+    await mgr._on_terminal(
+        p_drop,
+        unconsumed_children=(
+            (c_drop.id, f"[子代理 {c_drop.id}（滞留子任务）已完成]\n汇报内容：\n滞留结果"),
+            (peer.id, "普通同行提示"),
+        ),
+    )
+    assert any(title == "滞留子任务" and "滞留结果" in text for _, title, text in wakes)
+    assert not any(title == "同行任务" for _, title, _ in wakes)

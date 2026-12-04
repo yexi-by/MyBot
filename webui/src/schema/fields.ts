@@ -437,10 +437,10 @@ export const subagentSection: SectionDef = {
       key: "max_depth",
       label: "最大嵌套深度",
       type: "number",
-      min: 1,
+      min: 0,
       max: 5,
       integer: true,
-      help: "允许子代理继续派生下级子代理的最大层级（默认 2；1 表示仅主会话可派发）。",
+      help: "允许子代理继续派生下级子代理的最大层级（默认 2；0 表示仅主会话可派发，禁止嵌套）。",
     },
     {
       key: "default_max_steps",
@@ -758,7 +758,7 @@ export const imageRequestSection: SectionDef = {
 export const workspaceSection: SectionDef = {
   id: "workspace",
   title: "目录与限制",
-  description: "持久化共享工作区与本地子进程执行限制；预算与超时保存后立即生效，目录与并发数修改后需重启生效。",
+  description: "持久化共享工作区与本地子进程执行限制；预算、超时与并发数保存后立即生效，工作区目录修改后需重启生效。",
   fields: [
     {
       key: "root",
@@ -775,7 +775,7 @@ export const workspaceSection: SectionDef = {
       bytes: "decimal",
       min: 1_000_000,
       integer: true,
-      help: "工作区软容量上限；超出后暂停新写入与命令执行，文件读取与清理不受影响。",
+      help: "工作区软容量上限；超出后仅暂停新写入，文件读取、清理与命令执行（附带告警）不受影响。",
     },
     {
       key: "command_timeout",

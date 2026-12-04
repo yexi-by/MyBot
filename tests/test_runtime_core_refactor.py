@@ -119,6 +119,7 @@ stall_notice_seconds = 300.0
     assert ContextSettings().target_percent == 35
     assert SubagentSettings().default_max_steps == 80
     assert SubagentSettings().max_depth == 2
+    assert SubagentSettings(max_depth=0).max_depth == 0
     assert MCPSettings().defer_threshold == 40
     assert MCPSettings().proxy == ""
     assert NapCatSettings().proxy == ""
@@ -150,6 +151,37 @@ def test_diagnostics_preserves_message_and_redacts_secrets() -> None:
     assert "字段 input" in meta
     assert "auth failed" in meta
     assert "topsecret" not in meta
+
+    # 统一脱敏回归：普通英文词不被误伤，任意 scheme 凭据、查询参数、KV 密钥与 URL-safe base64 均脱敏
+    from qq_agent_harness.contracts import sanitize_error_text
+    from qq_agent_harness.image import _sanitize_error_message
+
+    prose = _sanitize_error_message("Cannot skip skin sketch via https://u:p@proxy.local/v1")
+    assert prose == "Cannot skip skin sketch via https://[REDACTED]@proxy.local/v1"
+
+    mcp_url = sanitize_error_text(
+        "POST https://api.example.com/mcp?token=secret12345&key=mykey99999&signature=sig789"
+    )
+    assert "secret12345" not in mcp_url and "mykey99999" not in mcp_url and "sig789" not in mcp_url
+    assert "?token=[REDACTED]&key=[REDACTED]&signature=[REDACTED]" in mcp_url
+
+    socks = sanitize_error_message(
+        "proxy error socks5://user:pass@10.0.0.1:1080 token=mysecret1234 "
+        "password=pw999 cookie=sid=xyz refresh_token=rt888 AKIAIOSFODNN7EXAMPLE "
+        "data:audio/mp3;base64,ab_-1234567890abcdefghijKLMN==",
+        max_chars=500,
+    )
+    for leaked in (
+        "user:pass",
+        "mysecret1234",
+        "pw999",
+        "sid=xyz",
+        "rt888",
+        "AKIAIOSFODNN7EXAMPLE",
+        "1234567890abcdefghij",
+    ):
+        assert leaked not in socks
+    assert "socks5://[REDACTED]@10.0.0.1:1080" in socks
 
 
 def test_resilience_simplified_classification_cooldown_and_semaphore() -> None:

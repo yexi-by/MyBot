@@ -108,7 +108,7 @@ class SubagentSettings(Model):
     max_active: int = Field(default=8, ge=1, le=32)
     default_max_steps: int = Field(default=80, ge=0, le=500)
     default_timeout_seconds: float = Field(default=1800.0, ge=30.0, le=14400.0)
-    max_depth: int = Field(default=2, ge=1, le=5)
+    max_depth: int = Field(default=2, ge=0, le=5)
 
     @model_validator(mode="before")
     @classmethod

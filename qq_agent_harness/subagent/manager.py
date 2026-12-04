@@ -125,6 +125,7 @@ class SubagentManager:
         self._max_depth = max_depth
         self.max_retained = max(0, max_retained)
         self.records: OrderedDict[str, SubagentRecord] = OrderedDict()
+        self._wrapping_up: set[str] = set()
         self.closed = False
 
     def _scope_limit(self, scope: ConversationScope) -> int:
@@ -599,6 +600,7 @@ class SubagentManager:
                     )
                 if not finished and not record.cancel_requested and not self.closed:
                     drain_inbox()
+                    self._wrapping_up.add(record.id)
                     session.add_notice(f"已达步数上限（{record.max_steps} 步），请汇总当前结果与未完成项。")
                     sync_state()
                     refresh_fallback()
@@ -625,6 +627,10 @@ class SubagentManager:
             sync_state()
             session.end_turn(outcome, interrupted_call)
             session.on_context_event = session.on_request_event = session.on_activity = None
+            self._wrapping_up.discard(record.id)
+            unconsumed_children = tuple(
+                (sid, txt) for src, sid, txt in record.inbox if src == "subagent"
+            )
             record.inbox.clear()
             record.task_handle = None
             self.records.move_to_end(record.id)
@@ -632,7 +638,7 @@ class SubagentManager:
             self._emit(record, f"子代理「{record.title}」（{record.id}）{_TERMINAL_LABELS[outcome]}", act)
 
         if record.run_generation == generation and not self.closed:
-            await self._on_terminal(record)
+            await self._on_terminal(record, unconsumed_children=unconsumed_children)
         else:
             await self._trim()
 
@@ -670,21 +676,46 @@ class SubagentManager:
             if attached and gid not in record.generated_ids:
                 record.generated_ids.append(gid)
 
-    async def _on_terminal(self, record: SubagentRecord) -> None:
+    async def _deliver_wake(self, record: SubagentRecord, text: str) -> None:
+        if self.on_wake is None or self.closed or record.suppress_wake:
+            return
+        record.event_seq += 1
+        eid = f"{record.id}:{record.run_generation}:{record.event_seq}:{record.state}"
+        try:
+            await self.on_wake(record.scope, record.parent_session_id, eid, record.state, record.title, text)
+        except Exception:
+            logger.error("subagent_wake_failed id=%s scope=%s", record.id, record.scope.key, exc_info=True)
+
+    async def _on_terminal(
+        self,
+        record: SubagentRecord,
+        *,
+        unconsumed_children: tuple[tuple[str, str], ...] = (),
+    ) -> None:
         self.schedule()
         if not record.suppress_wake and not self.closed and record.state in ("completed", "step_limit", "timeout", "failed"):
             parent = self.records.get(record.parent_subagent_id) if record.parent_subagent_id else None
             text = m.format_wakeup(record, record.state)
-            if parent is not None and parent.active:
+            if (
+                parent is not None
+                and parent.active
+                and not parent.cancel_requested
+                and parent.id not in self._wrapping_up
+            ):
                 parent.inbox.append(("subagent", record.id, text))
                 parent.updated_at = time.time()
-            elif self.on_wake is not None:
-                record.event_seq += 1
-                eid = f"{record.id}:{record.run_generation}:{record.event_seq}:{record.state}"
-                try:
-                    await self.on_wake(record.scope, record.parent_session_id, eid, record.state, record.title, text)
-                except Exception:
-                    logger.error("subagent_wake_failed id=%s scope=%s", record.id, record.scope.key, exc_info=True)
+            else:
+                await self._deliver_wake(record, text)
+        if not record.suppress_wake and not self.closed:
+            for child_id, child_text in unconsumed_children:
+                child = self.records.get(child_id)
+                if (
+                    child is not None
+                    and child.parent_subagent_id == record.id
+                    and child.state in ("completed", "step_limit", "timeout", "failed")
+                    and child_text.startswith(f"[子代理 {child.id}（")
+                ):
+                    await self._deliver_wake(child, child_text)
         await self._trim()
 
     def inspect_for_agent(

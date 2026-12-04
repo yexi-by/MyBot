@@ -623,3 +623,47 @@ async def test_workspace_spill_sink_batches_disk_writes(
     assert write_calls <= 3
     out_file = ws_dir / str(res["output_path"])
     assert out_file.stat().st_size == 20 * 16_384
+
+
+def test_workspace_delete_blocks_reserved_root_via_internal_symlink(tmp_path: Path) -> None:
+    import os
+    import subprocess
+
+    ws_dir = tmp_path / "ws_symlink_del"
+    ws = WorkspaceService(
+        lambda: WorkspaceSettings(enabled=True, root=str(ws_dir))
+    )._prepared_workspace()
+    marker = ws.root / ".home" / "keep.txt"
+    marker.write_text("keep", encoding="utf-8")
+    link_root = ws.root / "link_root"
+    link_home = ws.root / "link_home"
+    used_junction = False
+    try:
+        link_root.symlink_to(".", target_is_directory=True)
+        link_home.symlink_to(".home", target_is_directory=True)
+    except OSError:
+        if os.name != "nt":
+            pytest.skip("当前环境不允许创建符号链接")
+        proc = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link_root), str(ws.root)],
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            pytest.skip("当前环境不允许创建符号链接或目录联接")
+        used_junction = True
+
+    try:
+        with pytest.raises(ValueError, match="保留"):
+            ws.delete("link_root/.home", recursive=True)
+        assert marker.exists()
+
+        if not used_junction:
+            # 删除指向保留目录的叶子软链接本身时，仅解除软链接不删真实目录
+            removed = ws.delete("link_home")
+            assert removed["removed"] == "link_home"
+            assert not link_home.exists()
+            assert marker.exists()
+    finally:
+        if used_junction and link_root.exists():
+            link_root.rmdir()

@@ -10,27 +10,33 @@ from pathlib import Path
 from .contracts import JsonObject
 
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(r"(?i)(data:[^;\s,]+(?:;[^;\s,]+)*;base64,)[A-Za-z0-9+/=_-]{24,}"),
+        r"\1[REDACTED]",
+    ),
+    (re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/@:]+:[^\s/@]+)@"), r"\1[REDACTED]@"),
+    (
+        re.compile(
+            r"(?i)([?&](?:api[_-]?key|apikey|key|token|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret|password|passwd|signature|sig)=)[^&\s\"'<>]+"
+        ),
+        r"\1[REDACTED]",
+    ),
     (re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}"), r"\1 [REDACTED]"),
     (
-        re.compile(r"\b(?:sk-[A-Za-z0-9_-]{12,}|AIza[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{12,})"),
+        re.compile(
+            r"\b(?:(?:sk|pk|rk|ak)[-_][A-Za-z0-9._-]{8,}|AIza[A-Za-z0-9_-]{16,}"
+            r"|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}"
+            r"|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b"
+        ),
         "[REDACTED]",
     ),
     (
         re.compile(
-            r"(?i)([?&](?:api[_-]?key|apikey|key|token|access[_-]?token|secret|password)=)[^&\s\"'<>]+"
+            r"(?i)\b(api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token"
+            r"|token|secret|password|passwd|authorization|cookie|x-goog-api-key|x-api-key)"
+            r"\b(\s*[:=]\s*(?:(?:Bearer|Basic)\s+)?)(?!\[REDACTED\])(?:\"[^\"]*\"|'[^']*'|[^\s&,;}\]]+)"
         ),
-        r"\1[REDACTED]",
-    ),
-    (re.compile(r"(https?://)([^:@/\s]+:[^@/\s]+)@"), r"\1[REDACTED]@"),
-    (
-        re.compile(
-            r"(?i)\b((?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|authorization|x-goog-api-key|x-api-key)\s*[:=]\s*[\"']?)[A-Za-z0-9._~+/=-]{8,}"
-        ),
-        r"\1[REDACTED]",
-    ),
-    (
-        re.compile(r"(data:[\w.+-]+/[\w.+-]+;base64,)[A-Za-z0-9+/=_-]{24,}"),
-        r"\1[REDACTED]",
+        r"\1\2[REDACTED]",
     ),
 )
 _SAFE_CODE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
