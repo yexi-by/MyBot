@@ -1,18 +1,24 @@
-"""工作区文件边界与空间计量；严格限制在工作区根目录内，不跟随符号链接逃逸。"""
+"""工作区文件边界与空间计量；限制在工作区根目录内，允许指向内部的合法符号链接。"""
 
+import base64
 import errno
 import fnmatch
+import json
+import mimetypes
 import os
 import re
 import shutil
 import stat
+import subprocess
 import time
+from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO, Literal
 
 from ..contracts import JSON_OBJECT, JsonObject, JsonValue
 
 CleanupMode = Literal["temp", "cache", "selected", "all"]
+MediaKind = Literal["image", "audio", "video", "file"]
 
 SYSTEM_DIRS = frozenset({".cache", ".tmp", ".outputs", ".scratch", ".home", ".venv", ".pydeps"})
 RESERVED_ROOTS = frozenset({".home", ".cache", ".tmp", ".outputs", ".scratch"})
@@ -23,6 +29,7 @@ SKIP_SEARCH_DIRS = frozenset(
         ".outputs",
         ".home",
         ".venv",
+        "venv",
         ".pydeps",
         ".git",
         "node_modules",
@@ -31,42 +38,220 @@ SKIP_SEARCH_DIRS = frozenset(
 )
 MAX_OUTPUT_FILES = 32
 MAX_SEARCH_FILE_BYTES = 10_000_000
-USAGE_CACHE_TTL = 5.0
+MAX_SEARCH_LINE_CHARS = 1_000
+USAGE_CACHE_TTL = 60.0
+_DIRTY_STATUS_TTL = 5.0
+_WINDOWS_FORBIDDEN_CHARS = frozenset(':<>\"|?*')
+_MAX_SKIPPED_SAMPLES = 10
 
 
 class WorkspaceUnavailable(RuntimeError):
     """工作区目录不可用或达到配置的空间上限。"""
 
 
-def _remove_tree_force(target: Path) -> None:
+def check_relative_path(relative: str, *, allow_empty: bool = False) -> str:
+    """校验工作区相对 POSIX 路径；Linux 允许文件名含 `:`，仅 Windows 禁用非法字符。"""
+    if not relative:
+        if allow_empty:
+            return ""
+        raise ValueError("工作区路径不能为空")
+    if "\\" in relative or "\x00" in relative:
+        raise ValueError("工作区路径必须为相对 POSIX 路径")
+    if os.name == "nt" and any(ch in _WINDOWS_FORBIDDEN_CHARS for ch in relative):
+        raise ValueError("工作区路径包含 Windows 非法字符")
+    posix = PurePosixPath(relative)
+    if posix.is_absolute() or ".." in posix.parts:
+        raise ValueError("路径不能逃逸共享工作区")
+    return relative
+
+
+def trim_utf8_end(data: bytes) -> bytes:
+    """剔除字节串末尾被截断的不完整 UTF-8 多字节序列。"""
+    length = len(data)
+    if length == 0:
+        return data
+    # 仅检查末尾 1–4 字节，避免前面夹杂非 UTF-8 字节时误判末尾截断的多字节字符。
+    index = length - 1
+    min_index = max(0, length - 4)
+    while index >= min_index and (data[index] & 0xC0) == 0x80:
+        index -= 1
+    if index < min_index:
+        return data
+    lead = data[index]
+    if 0xC2 <= lead <= 0xDF:
+        expected = 2
+    elif 0xE0 <= lead <= 0xEF:
+        expected = 3
+    elif 0xF0 <= lead <= 0xF4:
+        expected = 4
+    else:
+        return data
+    return data[:index] if (length - index) < expected else data
+
+
+def trim_utf8_start(data: bytes) -> bytes:
+    """剔除字节串开头孤立的 UTF-8 续字节。"""
+    index = 0
+    limit = min(len(data), 4)
+    while index < limit and (data[index] & 0xC0) == 0x80:
+        index += 1
+    return data[index:]
+
+
+def _handle_remove_readonly(
+    func: Callable[..., object], path: str, exc: BaseException
+) -> None:
+    if isinstance(exc, FileNotFoundError):
+        return
+    if isinstance(exc, PermissionError):
+        target = Path(path)
+        try:
+            os.chmod(target.parent, stat.S_IRWXU)
+        except OSError:
+            pass
+        try:
+            if not target.is_symlink():
+                os.chmod(target, stat.S_IRWXU)
+            func(path)
+            return
+        except FileNotFoundError:
+            return
+    raise exc
+
+
+def _remove_tree(target: Path) -> None:
     if target.is_symlink() or not target.is_dir():
         target.unlink(missing_ok=True)
         return
-    for root_dir, dirs, files in os.walk(target, topdown=False, followlinks=False):
-        rp = Path(root_dir)
+    shutil.rmtree(target, onexc=_handle_remove_readonly)
+
+
+def _dir_size_fast(root: Path) -> int:
+    """基于 os.scandir 迭代统计普通文件总字节数，不跟随符号链接。"""
+    total = 0
+    stack: list[str] = [str(root)]
+    while stack:
+        current = stack.pop()
         try:
-            os.chmod(rp, stat.S_IRWXU)
+            with os.scandir(current) as it:
+                for entry in it:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
         except OSError:
-            pass
-        for fn in files:
-            fp = rp / fn
+            continue
+    return total
+
+
+def _resolve_safe(path: Path) -> Path:
+    try:
+        return path.resolve()
+    except (RuntimeError, OSError) as exc:
+        if isinstance(exc, OSError) and exc.errno not in (errno.ELOOP, None):
+            raise
+        raise ValueError("符号链接存在循环引用或无法解析") from None
+
+
+def detect_media_info(filename: str, content: bytes) -> tuple[MediaKind, str]:
+    """按文件头魔数与扩展名识别 MIME 类型及标准媒体类别。"""
+    ext = Path(filename).suffix.lower()
+    mime: str | None = None
+    if content.startswith(b"\x89PNG\r\n\x1a\n"):
+        mime = "image/png"
+    elif content.startswith(b"\xff\xd8\xff"):
+        mime = "image/jpeg"
+    elif content.startswith((b"GIF87a", b"GIF89a")):
+        mime = "image/gif"
+    elif len(content) >= 12 and content[:4] == b"RIFF":
+        tag = content[8:12]
+        if tag == b"WEBP":
+            mime = "image/webp"
+        elif tag == b"WAVE":
+            mime = "audio/wav"
+        elif tag == b"AVI ":
+            mime = "video/x-msvideo"
+    elif content.startswith(b"BM"):
+        mime = "image/bmp"
+    elif content.startswith((b"II*\x00", b"MM\x00*")):
+        mime = "image/tiff"
+    elif content.startswith(b"\x00\x00\x01\x00") and ext == ".ico":
+        mime = "image/x-icon"
+    elif content.startswith(b"%PDF-"):
+        mime = "application/pdf"
+    elif content.startswith(b"fLaC"):
+        mime = "audio/flac"
+    elif content.startswith(b"OggS"):
+        mime = "video/ogg" if ext == ".ogv" else "audio/ogg"
+    elif content.startswith(b"MThd"):
+        mime = "audio/midi"
+    elif len(content) >= 12 and content[:4] == b"FORM" and content[8:12] in (b"AIFF", b"AIFC"):
+        mime = "audio/aiff"
+    elif content.startswith(b"ID3") or (
+        len(content) >= 2 and content[0] == 0xFF and content[1] in (0xFB, 0xFA, 0xF3, 0xF2)
+    ):
+        mime = "audio/mpeg"
+    elif len(content) >= 2 and content[0] == 0xFF and content[1] in (0xF1, 0xF9):
+        mime = "audio/aac"
+    elif len(content) >= 12 and content[4:8] == b"ftyp":
+        brand = content[8:12]
+        if brand in (b"avif", b"avis"):
+            mime = "image/avif"
+        elif brand in (b"heic", b"heix", b"hevc", b"hevx", b"mif1", b"msf1"):
+            mime = "image/heic"
+        elif brand in (b"M4A ", b"M4B ", b"M4P "):
+            mime = "audio/mp4"
+        elif brand == b"qt  ":
+            mime = "video/quicktime"
+        else:
+            mime = "audio/mp4" if ext == ".m4a" else "video/mp4"
+    elif content.startswith(b"\x1a\x45\xdf\xa3"):
+        if ext == ".weba":
+            mime = "audio/webm"
+        elif ext == ".mkv":
+            mime = "video/x-matroska"
+        else:
+            mime = "video/webm"
+    elif content.startswith(b"FLV\x01"):
+        mime = "video/x-flv"
+
+    if mime is None:
+        guessed, _ = mimetypes.guess_type(filename)
+        if guessed == "audio/x-wav":
+            mime = "audio/wav"
+        elif guessed == "audio/mp3":
+            mime = "audio/mpeg"
+        else:
+            mime = guessed or "application/octet-stream"
+
+    if mime.startswith("image/") and mime != "image/svg+xml":
+        return "image", mime
+    if mime.startswith("audio/"):
+        return "audio", mime
+    if mime.startswith("video/"):
+        return "video", mime
+    return "file", mime
+
+
+def _rg_text(field: object) -> str:
+    if isinstance(field, dict):
+        if isinstance(text := field.get("text"), str):
+            return text
+        if isinstance(encoded := field.get("bytes"), str):
             try:
-                if not fp.is_symlink():
-                    os.chmod(fp, stat.S_IWUSR | stat.S_IRUSR)
-                fp.unlink()
-            except FileNotFoundError:
-                pass
-        for dn in dirs:
-            dp = rp / dn
-            if dp.is_symlink():
-                dp.unlink(missing_ok=True)
-            else:
-                try:
-                    os.chmod(dp, stat.S_IRWXU)
-                except OSError:
-                    pass
-                dp.rmdir()
-    target.rmdir()
+                return base64.b64decode(encoded).decode("utf-8", errors="replace")
+            except ValueError:
+                return ""
+    return ""
+
+
+def _clip_line(line: str) -> str:
+    return line if len(line) <= MAX_SEARCH_LINE_CHARS else line[:MAX_SEARCH_LINE_CHARS] + "…"
 
 
 class Workspace:
@@ -74,9 +259,26 @@ class Workspace:
         self.root = root.resolve()
         self._cached_bytes: int | None = None
         self._cached_at: float = 0.0
+        self._dirty_from_exec: bool = False
 
     def invalidate_usage(self) -> None:
         self._cached_bytes = None
+        self._dirty_from_exec = False
+
+    def mark_exec_dirty(self) -> None:
+        """命令执行结束后仅打脏标记，避免每次 exec 触发全树扫描。"""
+        self._dirty_from_exec = True
+
+    def adjust_usage(self, delta: int) -> None:
+        if self._cached_bytes is not None:
+            self._cached_bytes = max(0, self._cached_bytes + delta)
+
+    def cached_used_bytes(self) -> int | None:
+        if self._cached_bytes is None:
+            return None
+        if (time.monotonic() - self._cached_at) >= USAGE_CACHE_TTL:
+            return None
+        return self._cached_bytes
 
     def ensure_distinct_from(self, config_root: Path | None) -> None:
         if config_root is None:
@@ -85,36 +287,28 @@ class Workspace:
         if self.root == cfg or self.root.is_relative_to(cfg) or cfg.is_relative_to(self.root):
             raise WorkspaceUnavailable("工作区目录不能与配置目录重叠或互相包含")
 
-    def used_bytes(self, *, force: bool = False) -> int:
+    def used_bytes(self, *, force: bool = False, refresh_if_exec_dirty: bool = False) -> int:
         now = time.monotonic()
-        if (
-            not force
-            and self._cached_bytes is not None
-            and (now - self._cached_at) < USAGE_CACHE_TTL
-        ):
-            return self._cached_bytes
+        if not force and self._cached_bytes is not None:
+            age = now - self._cached_at
+            stale_dirty = refresh_if_exec_dirty and self._dirty_from_exec and age >= _DIRTY_STATUS_TTL
+            if age < USAGE_CACHE_TTL and not stale_dirty:
+                return self._cached_bytes
         if not self.root.exists():
             self._cached_bytes = 0
             self._cached_at = now
+            self._dirty_from_exec = False
             return 0
-        total = 0
-        for dirpath, dirnames, filenames in os.walk(self.root, topdown=True, followlinks=False):
-            current = Path(dirpath)
-            dirnames[:] = [d for d in dirnames if not (current / d).is_symlink()]
-            for fn in filenames:
-                fp = current / fn
-                try:
-                    st = fp.lstat()
-                except OSError:
-                    continue
-                if stat.S_ISREG(st.st_mode):
-                    total += st.st_size
+        total = _dir_size_fast(self.root)
         self._cached_bytes = total
         self._cached_at = now
+        self._dirty_from_exec = False
         return total
 
     def check_capacity(self, max_bytes: int, incoming_bytes: int = 0) -> int:
         used = self.used_bytes()
+        if used + incoming_bytes > max_bytes and self._dirty_from_exec:
+            used = self.used_bytes(force=True)
         if used + incoming_bytes > max_bytes:
             raise WorkspaceUnavailable("工作区已达到空间预算上限，请先清理临时文件或无用产物")
         return used
@@ -122,20 +316,27 @@ class Workspace:
     def path(
         self, relative: str, *, allow_root: bool = False, allow_leaf_symlink: bool = False
     ) -> Path:
-        if "\\" in relative or ":" in relative or "\x00" in relative:
-            raise ValueError("工作区路径必须为相对 POSIX 路径")
+        check_relative_path(relative, allow_empty=allow_root)
         parts = PurePosixPath(relative).parts
-        if PurePosixPath(relative).is_absolute() or ".." in parts:
-            raise ValueError("路径不能逃逸共享工作区")
         target = self.root
         for index, part in enumerate(parts):
             target = target / part
-            if target.is_symlink() and not (allow_leaf_symlink and index == len(parts) - 1):
-                raise ValueError("文件操作不能跟随符号链接")
-        if target == self.root and not allow_root:
-            raise ValueError("此操作需要指定工作区内的文件")
-        if not target.is_relative_to(self.root):
+            is_leaf = index == len(parts) - 1
+            if target.is_symlink():
+                if allow_leaf_symlink and is_leaf:
+                    break
+                resolved_step = _resolve_safe(target)
+                if not resolved_step.is_relative_to(self.root):
+                    raise ValueError("符号链接不能指向共享工作区外部")
+        if allow_leaf_symlink and target.is_symlink():
+            if target == self.root and not allow_root:
+                raise ValueError("此操作需要指定工作区内的文件")
+            return target
+        resolved = _resolve_safe(target)
+        if not resolved.is_relative_to(self.root):
             raise ValueError("路径不能逃逸共享工作区")
+        if resolved == self.root and not allow_root:
+            raise ValueError("此操作需要指定工作区内的文件")
         return target
 
     def files(self, relative: str = "", offset: int = 0, limit: int = 100) -> JsonObject:
@@ -174,11 +375,22 @@ class Workspace:
             }
         )
 
-    def read_text(self, relative: str, offset: int = 0, limit: int = 65_536) -> JsonObject:
+    def read_text(
+        self,
+        relative: str,
+        offset: int = 0,
+        limit: int = 65_536,
+        *,
+        start_line: int | None = None,
+        end_line: int | None = None,
+    ) -> JsonObject:
         path = self.path(relative)
-        if not stat.S_ISREG(path.lstat().st_mode):
+        st = path.stat()
+        if not stat.S_ISREG(st.st_mode):
             raise ValueError("只能读取普通文件")
-        total = path.stat().st_size
+        total = st.st_size
+        if start_line is not None or end_line is not None:
+            return self._read_lines(path, relative, total, limit, start_line, end_line)
         if offset >= total:
             return {
                 "path": relative,
@@ -190,27 +402,105 @@ class Workspace:
         with path.open("rb") as stream:
             stream.seek(offset)
             content = stream.read(max(4, limit))
+        encoding_fallback = False
         try:
             text = content.decode("utf-8")
         except UnicodeDecodeError as error:
-            if error.reason != "unexpected end of data" or offset + len(content) >= total:
-                raise ValueError(
-                    "文件不是 UTF-8 文本，或 offset 不是字符边界；可用脚本处理二进制文件"
-                ) from None
-            content = content[: error.start]
-            text = content.decode("utf-8")
+            if (
+                error.reason == "unexpected end of data"
+                and offset + len(content) < total
+                and error.start > 0
+            ):
+                content = content[: error.start]
+                text = content.decode("utf-8")
+            else:
+                if offset + len(content) < total:
+                    trimmed = trim_utf8_end(content)
+                    if trimmed:
+                        content = trimmed
+                text = content.decode("utf-8", errors="replace")
+                encoding_fallback = True
         end = offset + len(content)
-        return {
+        result: JsonObject = {
             "path": relative,
             "content": text,
             "offset": offset,
             "total_bytes": total,
             "next_offset": end if end < total else None,
         }
+        if encoding_fallback:
+            result["encoding_fallback"] = True
+        return result
+
+    @staticmethod
+    def _read_lines(
+        path: Path,
+        relative: str,
+        total_bytes: int,
+        limit: int,
+        start_line: int | None,
+        end_line: int | None,
+    ) -> JsonObject:
+        start = start_line if start_line is not None else 1
+        if start < 1:
+            raise ValueError("start_line 必须大于等于 1")
+        if end_line is not None and end_line < start:
+            raise ValueError("end_line 不能小于 start_line")
+        byte_cap = max(4, limit)
+        chunks: list[bytes] = []
+        collected = 0
+        total_lines = 0
+        last_line: int | None = None
+        first_omitted: int | None = None
+        truncated = False
+        with path.open("rb") as stream:
+            for lineno, raw_line in enumerate(stream, 1):
+                total_lines = lineno
+                if lineno < start or (end_line is not None and lineno > end_line) or truncated:
+                    continue
+                if collected + len(raw_line) > byte_cap:
+                    truncated = True
+                    if collected == 0:
+                        clipped = trim_utf8_end(raw_line[:byte_cap]) or raw_line[:byte_cap]
+                        chunks.append(clipped)
+                        last_line = lineno
+                        first_omitted = lineno + 1
+                    else:
+                        first_omitted = lineno
+                    continue
+                chunks.append(raw_line)
+                collected += len(raw_line)
+                last_line = lineno
+        raw = b"".join(chunks)
+        encoding_fallback = False
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            text = raw.decode("utf-8", errors="replace")
+            encoding_fallback = True
+        if truncated and first_omitted is not None:
+            next_line: int | None = first_omitted if first_omitted <= total_lines else None
+        elif end_line is not None and total_lines > end_line:
+            next_line = end_line + 1
+        else:
+            next_line = None
+        result: JsonObject = {
+            "path": relative,
+            "content": text,
+            "start_line": start,
+            "end_line": last_line,
+            "total_lines": total_lines,
+            "total_bytes": total_bytes,
+            "next_line": next_line,
+            "truncated": truncated,
+        }
+        if encoding_fallback:
+            result["encoding_fallback"] = True
+        return result
 
     def read(self, relative: str, max_bytes: int = 50_000_000) -> bytes:
         path = self.path(relative)
-        if not stat.S_ISREG(path.lstat().st_mode):
+        if not stat.S_ISREG(path.stat().st_mode):
             raise ValueError("只能读取普通文件，不能读取管道、设备或目录")
         with path.open("rb") as stream:
             content = stream.read(max_bytes + 1)
@@ -218,24 +508,58 @@ class Workspace:
             raise ValueError("文件超过本次读取上限")
         return content
 
+    def read_media(self, relative: str, max_bytes: int = 100_000_000) -> JsonObject:
+        """读取工作区媒体文件并返回与 qq__read_media 一致的标准媒体结构。"""
+        content = self.read(relative, max_bytes=max_bytes)
+        if not content:
+            raise ValueError("媒体文件为空，无法读取")
+        filename = PurePosixPath(relative).name or relative
+        kind, mime_type = detect_media_info(filename, content)
+        return {
+            "path": relative,
+            "media": [
+                {
+                    "type": kind,
+                    "mime_type": mime_type,
+                    "base64": base64.b64encode(content).decode("ascii"),
+                    "name": filename,
+                    "size": len(content),
+                    "source": "workspace",
+                }
+            ],
+        }
+
     def write(
         self, relative: str, content: bytes, *, overwrite: bool = False, append: bool = False
     ) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
         path = self.path(relative)
-        if path.exists() and not stat.S_ISREG(path.lstat().st_mode):
-            raise ValueError("只能写入普通文件")
+        if path.is_symlink() and not overwrite and not append:
+            raise FileExistsError(errno.EEXIST, "目标文件已存在", relative)
+        target = _resolve_safe(path)
+        if not target.is_relative_to(self.root) or target == self.root:
+            raise ValueError("路径不能逃逸共享工作区")
+        old_size = 0
+        if target.exists():
+            st = target.lstat()
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError("只能写入普通文件")
+            old_size = st.st_size
         self.make_parents(relative)
         flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
         flags |= os.O_APPEND if append else os.O_TRUNC if overwrite else os.O_EXCL
-        fd = os.open(path, flags, 0o600)
+        fd = os.open(target, flags, 0o600)
         with os.fdopen(fd, "wb") as stream:
             stream.write(content)
-        self.invalidate_usage()
+        delta = len(content) if append else len(content) - old_size
+        self.adjust_usage(delta)
 
     def open_exclusive_binary(self, relative: str) -> BinaryIO:
         self.root.mkdir(parents=True, exist_ok=True)
         path = self.path(relative)
+        if path.is_symlink():
+            raise FileExistsError(errno.EEXIST, "目标文件已存在", relative)
+        target = _resolve_safe(path)
         self.make_parents(relative)
         flags = (
             os.O_WRONLY
@@ -244,7 +568,7 @@ class Workspace:
             | getattr(os, "O_NOFOLLOW", 0)
             | getattr(os, "O_BINARY", 0)
         )
-        fd = os.open(path, flags, 0o600)
+        fd = os.open(target, flags, 0o600)
         try:
             return os.fdopen(fd, "wb")
         except Exception:
@@ -315,7 +639,6 @@ class Workspace:
             raise ValueError("搜索起始目录不存在")
         cap = max(1, min(max_results, 500))
         pattern_text = glob_pattern.strip() or "*"
-        has_slash = "/" in pattern_text
         compiled: re.Pattern[str] | None = None
         if query:
             flags = 0 if case_sensitive else re.IGNORECASE
@@ -323,23 +646,163 @@ class Workspace:
                 compiled = re.compile(query if regex else re.escape(query), flags)
             except re.error as exc:
                 raise ValueError(f"正则表达式无效：{exc}") from None
+            rg_result = self._search_with_rg(
+                base,
+                query,
+                pattern_text=pattern_text,
+                regex=regex,
+                case_sensitive=case_sensitive,
+                include_hidden=include_hidden,
+                cap=cap,
+            )
+            if rg_result is not None:
+                return rg_result
+        return self._search_python(
+            base,
+            compiled,
+            pattern_text=pattern_text,
+            case_sensitive=case_sensitive,
+            include_hidden=include_hidden,
+            cap=cap,
+        )
 
-        file_candidates: list[tuple[float, str, int]] = []
-        content_matches: list[JsonValue] = []
-        total_matches = 0
+    def _search_with_rg(
+        self,
+        base: Path,
+        query: str,
+        *,
+        pattern_text: str,
+        regex: bool,
+        case_sensitive: bool,
+        include_hidden: bool,
+        cap: int,
+    ) -> JsonObject | None:
+        rg_bin = shutil.which("rg")
+        if not rg_bin or pattern_text.startswith("!"):
+            return None
+        cmd = [
+            rg_bin,
+            "--json",
+            "--no-config",
+            "--no-ignore",
+            "--no-follow",
+            "--max-filesize",
+            str(MAX_SEARCH_FILE_BYTES),
+            "--case-sensitive" if case_sensitive else "--ignore-case",
+        ]
+        if include_hidden:
+            cmd.append("--hidden")
+        else:
+            for skip_dir in sorted(SKIP_SEARCH_DIRS):
+                cmd.extend(["--glob", f"!{skip_dir}/**", "--glob", f"!**/{skip_dir}/**"])
+        if not regex:
+            cmd.append("--fixed-strings")
+        if pattern_text != "*":
+            cmd.extend(["--glob" if case_sensitive else "--iglob", pattern_text])
+        cmd.extend(["--", query, "."])
 
-        for dirpath, dirnames, filenames in os.walk(base, topdown=True, followlinks=False):
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(base),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            return None
+
+        matches: list[JsonValue] = []
+        truncated = False
+        base_resolved = _resolve_safe(base)
+        try:
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                try:
+                    event = json.loads(raw_line)
+                except ValueError:
+                    continue
+                if event.get("type") != "match":
+                    continue
+                if len(matches) >= cap:
+                    truncated = True
+                    proc.terminate()
+                    break
+                data = event.get("data")
+                if not isinstance(data, dict):
+                    continue
+                rel_text = _rg_text(data.get("path")).replace("\\", "/").removeprefix("./")
+                if not rel_text:
+                    continue
+                rel_root = (base_resolved / rel_text).relative_to(self.root).as_posix()
+                lineno = data.get("line_number")
+                line_text = _rg_text(data.get("lines")).rstrip("\r\n")
+                matches.append(
+                    {
+                        "path": rel_root,
+                        "line": lineno if isinstance(lineno, int) else 0,
+                        "text": _clip_line(line_text),
+                    }
+                )
+        finally:
+            if proc.stdout is not None:
+                proc.stdout.close()
+            try:
+                returncode = proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                returncode = proc.wait()
+
+        if not truncated and returncode not in (0, 1):
+            return None
+
+        payload: JsonObject = {
+            "mode": "content",
+            "matches": matches,
+            "total": len(matches),
+            "omitted": 0,
+            "truncated": truncated,
+            "engine": "rg",
+        }
+        large_count, large_samples = self._find_oversized_files(
+            base,
+            pattern_text=pattern_text,
+            case_sensitive=case_sensitive,
+            include_hidden=include_hidden,
+        )
+        if large_count > 0:
+            payload["skipped_large_files"] = large_count
+            payload["skipped_large_samples"] = [s for s in large_samples]
+            payload["note"] = (
+                f"已跳过 {large_count} 个超过 {MAX_SEARCH_FILE_BYTES} 字节的超大文件"
+            )
+        return JSON_OBJECT.validate_python(payload)
+
+    def _matches_glob(
+        self, fname: str, rel_base: str, pattern_text: str, *, case_sensitive: bool
+    ) -> bool:
+        if "/" in pattern_text:
+            return PurePosixPath(rel_base).full_match(pattern_text)
+        return fnmatch.fnmatchcase(
+            fname if case_sensitive else fname.casefold(),
+            pattern_text if case_sensitive else pattern_text.casefold(),
+        )
+
+    def _iter_search_files(
+        self,
+        base_resolved: Path,
+        *,
+        pattern_text: str,
+        case_sensitive: bool,
+        include_hidden: bool,
+    ):
+        for dirpath, dirnames, filenames in os.walk(base_resolved, topdown=True, followlinks=False):
             current_dir = Path(dirpath)
-            kept_dirs: list[str] = []
-            for dname in sorted(dirnames):
-                child = current_dir / dname
-                if child.is_symlink():
-                    continue
-                if not include_hidden and (dname.startswith(".") or dname in SKIP_SEARCH_DIRS):
-                    continue
-                kept_dirs.append(dname)
-            dirnames[:] = kept_dirs
-
+            dirnames[:] = [
+                dname
+                for dname in sorted(dirnames)
+                if not (current_dir / dname).is_symlink()
+                and (include_hidden or (not dname.startswith(".") and dname not in SKIP_SEARCH_DIRS))
+            ]
             for fname in sorted(filenames):
                 if not include_hidden and fname.startswith("."):
                     continue
@@ -350,41 +813,82 @@ class Workspace:
                     continue
                 if not stat.S_ISREG(st.st_mode):
                     continue
-                rel_base = fpath.relative_to(base).as_posix()
-                matched_glob = (
-                    PurePosixPath(rel_base).full_match(pattern_text)
-                    if has_slash
-                    else fnmatch.fnmatchcase(
-                        fname if case_sensitive else fname.casefold(),
-                        pattern_text if case_sensitive else pattern_text.casefold(),
+                rel_base = fpath.relative_to(base_resolved).as_posix()
+                if self._matches_glob(fname, rel_base, pattern_text, case_sensitive=case_sensitive):
+                    yield fpath, st, fpath.relative_to(self.root).as_posix()
+
+    def _find_oversized_files(
+        self,
+        base: Path,
+        *,
+        pattern_text: str,
+        case_sensitive: bool,
+        include_hidden: bool,
+    ) -> tuple[int, list[str]]:
+        count = 0
+        samples: list[str] = []
+        for _, st, rel_root in self._iter_search_files(
+            _resolve_safe(base),
+            pattern_text=pattern_text,
+            case_sensitive=case_sensitive,
+            include_hidden=include_hidden,
+        ):
+            if st.st_size > MAX_SEARCH_FILE_BYTES:
+                count += 1
+                if len(samples) < _MAX_SKIPPED_SAMPLES:
+                    samples.append(rel_root)
+        return count, samples
+
+    def _search_python(
+        self,
+        base: Path,
+        compiled: re.Pattern[str] | None,
+        *,
+        pattern_text: str,
+        case_sensitive: bool,
+        include_hidden: bool,
+        cap: int,
+    ) -> JsonObject:
+        file_candidates: list[tuple[float, str, int]] = []
+        content_matches: list[JsonValue] = []
+        skipped_large_count = 0
+        skipped_large_samples: list[str] = []
+        truncated = False
+
+        for fpath, st, rel_root in self._iter_search_files(
+            _resolve_safe(base),
+            pattern_text=pattern_text,
+            case_sensitive=case_sensitive,
+            include_hidden=include_hidden,
+        ):
+            if compiled is None:
+                file_candidates.append((st.st_mtime, rel_root, st.st_size))
+                continue
+            if st.st_size > MAX_SEARCH_FILE_BYTES:
+                skipped_large_count += 1
+                if len(skipped_large_samples) < _MAX_SKIPPED_SAMPLES:
+                    skipped_large_samples.append(rel_root)
+                continue
+            try:
+                with fpath.open("rb") as stream:
+                    sample = stream.read(8192)
+                    if b"\x00" in sample:
+                        continue
+                    raw = sample + stream.read(MAX_SEARCH_FILE_BYTES - len(sample))
+            except OSError:
+                continue
+            for lineno, line in enumerate(
+                raw.decode("utf-8", errors="replace").splitlines(), 1
+            ):
+                if compiled.search(line):
+                    if len(content_matches) >= cap:
+                        truncated = True
+                        break
+                    content_matches.append(
+                        {"path": rel_root, "line": lineno, "text": _clip_line(line)}
                     )
-                )
-                if not matched_glob:
-                    continue
-                rel_root = fpath.relative_to(self.root).as_posix()
-                if compiled is None:
-                    file_candidates.append((st.st_mtime, rel_root, st.st_size))
-                    continue
-                if st.st_size > MAX_SEARCH_FILE_BYTES:
-                    continue
-                try:
-                    with fpath.open("rb") as stream:
-                        sample = stream.read(8192)
-                        if b"\x00" in sample:
-                            continue
-                        raw = sample + stream.read(MAX_SEARCH_FILE_BYTES - len(sample))
-                except OSError:
-                    continue
-                for lineno, line in enumerate(
-                    raw.decode("utf-8", errors="replace").splitlines(), 1
-                ):
-                    if compiled.search(line):
-                        total_matches += 1
-                        if len(content_matches) < cap:
-                            preview = line if len(line) <= 240 else line[:240] + "…"
-                            content_matches.append(
-                                {"path": rel_root, "line": lineno, "text": preview}
-                            )
+            if truncated:
+                break
 
         if compiled is None:
             file_candidates.sort(key=lambda item: (-item[0], item[1]))
@@ -402,15 +906,20 @@ class Workspace:
                     "truncated": total_files > cap,
                 }
             )
-        return JSON_OBJECT.validate_python(
-            {
-                "mode": "content",
-                "matches": content_matches,
-                "total": total_matches,
-                "omitted": max(0, total_matches - len(content_matches)),
-                "truncated": total_matches > cap,
-            }
-        )
+        payload: JsonObject = {
+            "mode": "content",
+            "matches": content_matches,
+            "total": len(content_matches),
+            "omitted": 0,
+            "truncated": truncated,
+        }
+        if skipped_large_count > 0:
+            payload["skipped_large_files"] = skipped_large_count
+            payload["skipped_large_samples"] = [s for s in skipped_large_samples]
+            payload["note"] = (
+                f"已跳过 {skipped_large_count} 个超过 {MAX_SEARCH_FILE_BYTES} 字节的超大文件"
+            )
+        return JSON_OBJECT.validate_python(payload)
 
     def delete(self, relative: str, *, recursive: bool = False) -> JsonObject:
         normalized = PurePosixPath(relative).as_posix()
@@ -419,21 +928,22 @@ class Workspace:
         target = self.path(relative, allow_root=False, allow_leaf_symlink=True)
         if target.is_symlink():
             target.unlink()
-            self.invalidate_usage()
             return {"removed": normalized}
         if not target.exists():
             raise FileNotFoundError(errno.ENOENT, "文件或目录不存在", relative)
         if target.is_dir():
             if not recursive and any(target.iterdir()):
                 raise ValueError("目录非空；如需连同内部文件删除请设置 recursive=true")
-            _remove_tree_force(target)
+            _remove_tree(target)
+            self.invalidate_usage()
         else:
+            old_size = target.lstat().st_size
             target.unlink()
-        self.invalidate_usage()
+            self.adjust_usage(-old_size)
         return {"removed": normalized}
 
     def make_parents(self, relative: str) -> None:
-        destination = self.path(relative)
+        destination = _resolve_safe(self.path(relative))
         parent = self.root
         for component in destination.parent.relative_to(self.root).parts:
             parent = parent / component
@@ -442,8 +952,7 @@ class Workspace:
 
     def create_exec_tmp(self, execution_id: str) -> Path:
         self.prepare_dirs()
-        rel = f".tmp/exec-{execution_id}"
-        target = self.path(rel)
+        target = self.path(f".tmp/exec-{execution_id}")
         target.mkdir(mode=0o700, exist_ok=True)
         return target
 
@@ -457,35 +966,39 @@ class Workspace:
         return target
 
     def remove_exec_tmp(self, execution_id: str) -> None:
-        rel = f".tmp/exec-{execution_id}"
         try:
-            target = self.path(rel, allow_leaf_symlink=True)
+            target = self.path(f".tmp/exec-{execution_id}", allow_leaf_symlink=True)
         except ValueError:
             return
         if target.is_symlink():
             target.unlink(missing_ok=True)
         elif target.exists():
             shutil.rmtree(target, ignore_errors=True)
-        self.invalidate_usage()
 
     def prune_outputs(self, max_files: int = MAX_OUTPUT_FILES) -> None:
         outputs_dir = self.root / ".outputs"
         if not outputs_dir.is_dir() or outputs_dir.is_symlink():
             return
-        entries: list[tuple[float, Path]] = []
+        entries: list[tuple[float, int, Path]] = []
         for item in outputs_dir.iterdir():
             try:
                 st = item.lstat()
             except OSError:
                 continue
             if stat.S_ISREG(st.st_mode):
-                entries.append((st.st_mtime, item))
+                entries.append((st.st_mtime, st.st_size, item))
         if len(entries) <= max_files:
             return
-        entries.sort(key=lambda pair: pair[0])
-        for _, old_path in entries[: len(entries) - max_files]:
-            old_path.unlink(missing_ok=True)
-        self.invalidate_usage()
+        entries.sort(key=lambda item: item[0])
+        freed = 0
+        for _, size, old_path in entries[: len(entries) - max_files]:
+            try:
+                old_path.unlink()
+                freed += size
+            except FileNotFoundError:
+                pass
+        if freed:
+            self.adjust_usage(-freed)
 
     def cleanup(self, mode: str, paths: list[str]) -> list[str]:
         self.root.mkdir(parents=True, exist_ok=True)
@@ -508,10 +1021,7 @@ class Workspace:
                 continue
             if not path.exists():
                 continue
-            if path.is_dir():
-                _remove_tree_force(path)
-            else:
-                path.unlink()
+            _remove_tree(path)
             removed.append(name)
         if mode in ("temp", "cache"):
             self.prepare_dirs()
@@ -536,4 +1046,4 @@ class Workspace:
                         shutil.rmtree(child, ignore_errors=True)
                     else:
                         child.unlink(missing_ok=True)
-        self.invalidate_usage()
+            self.invalidate_usage()

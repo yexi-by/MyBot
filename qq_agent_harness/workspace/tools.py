@@ -1,7 +1,6 @@
-"""共享工作区工具目录：文件读写改搜删与本地受控命令执行。"""
+"""共享工作区工具目录：文件读写改搜删、多模态媒体读取与本地受控命令执行。"""
 
 import asyncio
-import os
 
 from pydantic import Field, field_validator, model_validator
 
@@ -13,17 +12,9 @@ from ..contracts import (
     model_binding,
 )
 from .executor import ExecuteRequest, WorkspaceBusyError, WorkspaceOverloadedError, WorkspaceService
-from .storage import WorkspaceUnavailable
+from .storage import WorkspaceUnavailable, check_relative_path
 
 CATEGORY_LABELS = {"workspace": "共享工作区"}
-
-
-def _check_relative(value: str) -> str:
-    if "\\" in value or ":" in value or "\x00" in value or value.startswith("/"):
-        raise ValueError("必须使用工作区内的相对 POSIX 路径")
-    if ".." in value.split("/"):
-        raise ValueError("路径不能包含 ..")
-    return value
 
 
 class ExecInput(Model):
@@ -43,7 +34,7 @@ class ExecInput(Model):
     @field_validator("cwd")
     @classmethod
     def valid_cwd(cls, value: str) -> str:
-        return _check_relative(value) if value else value
+        return check_relative_path(value, allow_empty=True)
 
 
 class FileInput(Model):
@@ -52,12 +43,32 @@ class FileInput(Model):
     @field_validator("path")
     @classmethod
     def valid_path(cls, value: str) -> str:
-        return _check_relative(value)
+        return check_relative_path(value)
 
 
 class ReadInput(FileInput):
-    offset: int = Field(default=0, ge=0, description="读取起始字节偏移（UTF-8 安全分页）")
+    offset: int = Field(default=0, ge=0, description="读取起始字节偏移（UTF-8 容错分页）")
     limit: int = Field(default=65_536, ge=1, le=1_048_576, description="单次最多读取的字节数")
+    start_line: int | None = Field(
+        default=None,
+        ge=1,
+        description="按行分页的起始行号（从 1 开始，包含）；提供时忽略 offset",
+    )
+    end_line: int | None = Field(
+        default=None,
+        ge=1,
+        description="按行分页的结束行号（包含）；留空读至文件末尾或达到 limit 字节上限",
+    )
+
+    @model_validator(mode="after")
+    def valid_line_range(self) -> ReadInput:
+        if self.start_line is not None and self.end_line is not None and self.end_line < self.start_line:
+            raise ValueError("end_line 不能小于 start_line")
+        return self
+
+
+class ReadMediaInput(FileInput):
+    pass
 
 
 class WriteInput(FileInput):
@@ -90,7 +101,7 @@ class ListInput(Model):
     @field_validator("path")
     @classmethod
     def valid_dir(cls, value: str) -> str:
-        return _check_relative(value) if value else value
+        return check_relative_path(value, allow_empty=True)
 
 
 class SearchInput(Model):
@@ -113,7 +124,7 @@ class SearchInput(Model):
     @field_validator("path")
     @classmethod
     def valid_search_dir(cls, value: str) -> str:
-        return _check_relative(value) if value else value
+        return check_relative_path(value, allow_empty=True)
 
 
 class DeleteInput(FileInput):
@@ -123,7 +134,14 @@ class DeleteInput(FileInput):
 
 
 type WorkspaceRequest = (
-    ExecInput | ReadInput | WriteInput | EditInput | ListInput | SearchInput | DeleteInput
+    ExecInput
+    | ReadInput
+    | ReadMediaInput
+    | WriteInput
+    | EditInput
+    | ListInput
+    | SearchInput
+    | DeleteInput
 )
 
 
@@ -135,11 +153,6 @@ def build_tools(service: WorkspaceService) -> list[ToolDefinition]:
             return denied
         try:
             if isinstance(request, ExecInput):
-                cpu_budget = (
-                    min(64, max(1, (os.cpu_count() or 2) // max(1, service.startup_concurrency)))
-                    if context.is_subagent
-                    else None
-                )
                 task = asyncio.create_task(
                     service.execute(
                         ExecuteRequest(
@@ -149,7 +162,6 @@ def build_tools(service: WorkspaceService) -> list[ToolDefinition]:
                             owner=context.turn_id,
                             priority=1 if context.is_subagent else 0,
                             subagent_id=context.subagent_id if context.is_subagent else "",
-                            cpu_budget=cpu_budget,
                         )
                     )
                 )
@@ -185,8 +197,16 @@ def build_tools(service: WorkspaceService) -> list[ToolDefinition]:
 
             if isinstance(request, ReadInput):
                 return ToolResult.success(
-                    await service.read_text(request.path, request.offset, request.limit)
+                    await service.read_text(
+                        request.path,
+                        request.offset,
+                        request.limit,
+                        start_line=request.start_line,
+                        end_line=request.end_line,
+                    )
                 )
+            if isinstance(request, ReadMediaInput):
+                return ToolResult.success(await service.read_media(request.path))
             if isinstance(request, WriteInput):
                 return ToolResult.success(
                     await service.write_file(
@@ -250,8 +270,7 @@ def build_tools(service: WorkspaceService) -> list[ToolDefinition]:
         ToolDefinition(
             "workspace__exec",
             (
-                "在共享工作区执行本地命令（预装 Python 3.14、uv、Node.js、git、rg、jq、ffmpeg、"
-                "中文字体及常用数据处理与绘图库；额外包可用 uv venv .venv 安装）。"
+                "在共享工作区执行本地命令（stdout 与 stderr 分别返回，output 为纯 stdout）。"
                 "单次命令临时文件写 $TMPDIR（结束自动清理），跨步骤临时素材放 .scratch/，长期保留的脚本与成果按主题放入子目录。"
             ),
             "workspace",
@@ -260,11 +279,19 @@ def build_tools(service: WorkspaceService) -> list[ToolDefinition]:
         ),
         ToolDefinition(
             "workspace__read_file",
-            "按 UTF-8 安全字节偏移分段读取共享工作区中的文本文件。",
+            "按字节偏移（offset/limit）或行号范围（start_line/end_line）读取共享工作区中的文本文件，自动容错非 UTF-8 字节。",
             "workspace",
             model_binding(ReadInput, dispatch),
             concurrency_safe=True,
             title="读取工作区文本",
+        ),
+        ToolDefinition(
+            "workspace__read_media",
+            "读取共享工作区中的图片、音频（WAV/MP3/FLAC/OGG 等）、视频或 PDF 等文件为原生多模态输入，用于查看绘图、文档或试听合成音频。",
+            "workspace",
+            model_binding(ReadMediaInput, dispatch),
+            concurrency_safe=True,
+            title="读取工作区媒体",
         ),
         ToolDefinition(
             "workspace__write_file",
@@ -290,7 +317,7 @@ def build_tools(service: WorkspaceService) -> list[ToolDefinition]:
         ),
         ToolDefinition(
             "workspace__search_files",
-            "在共享工作区中按文件名模式（glob）查找文件，或按关键词/正则表达式检索文本行（默认跳过缓存与虚拟环境目录）。",
+            "在共享工作区中按文件名模式（glob）查找文件，或按关键词/正则表达式检索文本行（优先使用 rg，默认跳过缓存与虚拟环境目录）。",
             "workspace",
             model_binding(SearchInput, dispatch),
             concurrency_safe=True,

@@ -1,7 +1,12 @@
-"""持久化共享工作区（Workspace）行为验证：路径边界、软容量预算、真实本地子进程、洁净环境与 Web 接口。"""
+"""持久化共享工作区（Workspace）行为验证：路径边界、软链接、增量配额、多模态读取、行号分页、搜索与受控子进程。"""
 
 import asyncio
+import base64
+import json
 import os
+import shutil
+import threading
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +18,7 @@ from test_napcat import Bot
 from qq_agent_harness.contracts import ConversationScope, ToolContext
 from qq_agent_harness.registry import ToolRegistry
 from qq_agent_harness.settings import WorkspaceSettings
+from qq_agent_harness.spill import _is_standard_media_list
 from qq_agent_harness.web import create_app
 from qq_agent_harness.workspace import (
     ExecuteRequest,
@@ -21,10 +27,31 @@ from qq_agent_harness.workspace import (
     WorkspaceUnavailable,
 )
 from qq_agent_harness.workspace import build_tools as workspace_tools
-from qq_agent_harness.workspace.executor import LocalSpawner
+from qq_agent_harness.workspace import storage as storage_mod
+from qq_agent_harness.workspace.executor import LocalSpawner, RunningProcess, build_clean_env
 
 
-def test_workspace_path_boundaries_and_config_overlap(tmp_path: Path) -> None:
+def _setup_workspace_registry(
+    tmp_path: Path, settings: WorkspaceSettings
+) -> tuple[WorkspaceService, ToolRegistry, ToolContext]:
+    service = WorkspaceService(lambda: settings)
+    scope = ConversationScope(bot_id="10001", kind="group", peer_id="20002")
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    store = make_store(cfg_dir)
+    store.settings.workspace = settings
+    store.settings.groups["20002"] = store.settings.groups["a"].model_copy(deep=True)
+    store.settings.groups["20002"].policy.categories["workspace"] = True
+    reg = ToolRegistry(lambda: store.settings)
+    for tool in workspace_tools(service):
+        reg.add(tool)
+    ctx = ToolContext(scope=scope, turn_id="t-ws", napcat=Bot())
+    return service, reg, ctx
+
+
+def test_workspace_path_boundaries_internal_symlinks_and_colon_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     ws_dir = tmp_path / "workspace"
     cfg_dir = tmp_path / "config"
     cfg_dir.mkdir()
@@ -40,29 +67,56 @@ def test_workspace_path_boundaries_and_config_overlap(tmp_path: Path) -> None:
     with pytest.raises(WorkspaceUnavailable):
         Workspace(tmp_path).ensure_distinct_from(cfg_dir)
 
-    # 拒绝父目录穿越、绝对路径、反斜杠与盘符
-    for invalid in ("../secret.txt", "/etc/passwd", "a\\b.txt", "C:test.txt", "a/../.."):
+    # 拒绝父目录穿越、绝对路径、反斜杠与空字节
+    for invalid in ("../secret.txt", "/etc/passwd", "a\\b.txt", "a\x00b.txt", "a/../.."):
         with pytest.raises(ValueError):
             ws.path(invalid)
+
+    # Windows 禁用 `:` 等非法字符；Linux/POSIX 允许文件名含 `:`（如 ISO 时间戳日志）
+    with monkeypatch.context() as mp:
+        mp.setattr(storage_mod.os, "name", "nt")
+        with pytest.raises(ValueError):
+            ws.path("C:test.txt")
+        with pytest.raises(ValueError):
+            ws.path("logs/2026-12-04T10:00:00.log")
+    with monkeypatch.context() as mp:
+        mp.setattr(storage_mod.os, "name", "posix")
+        colon_path = ws.path("logs/2026-12-04T10:00:00.log")
+        assert colon_path.name == "2026-12-04T10:00:00.log"
 
     # 合法包含双点的文件名可正常读写
     ws.write("notes/v1..v2.md", b"diff ok")
     assert ws.read("notes/v1..v2.md", 1024) == b"diff ok"
 
-    # 若平台支持创建符号链接，拒绝指向工作区外部的符号链接
+    # 若平台支持创建符号链接：允许指向工作区内部的软链接，拒绝逃逸到外部的软链接
     outside = tmp_path / "outside.txt"
     outside.write_text("secret", encoding="utf-8")
-    link = ws_dir / "escape_link.txt"
+    escape_link = ws_dir / "escape_link.txt"
+    internal_target = ws_dir / "singing" / ".python" / "python3.12"
+    internal_target.parent.mkdir(parents=True, exist_ok=True)
+    internal_target.write_bytes(b"py312-binary")
+    internal_link = ws_dir / "singing" / "venv" / "bin" / "python"
+    internal_link.parent.mkdir(parents=True, exist_ok=True)
     try:
-        link.symlink_to(outside)
+        escape_link.symlink_to(outside)
+        internal_link.symlink_to(internal_target)
     except OSError:
         pass
     else:
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="外部"):
             ws.read("escape_link.txt", 1024)
+        assert ws.read("singing/venv/bin/python", 1024) == b"py312-binary"
+        # 删除符号链接本身不删除其指向的目标文件
+        ws.delete("singing/venv/bin/python")
+        assert not internal_link.is_symlink()
+        assert internal_target.exists()
+        # 逃逸软链接本身可被删除清理
+        ws.delete("escape_link.txt")
+        assert not escape_link.is_symlink()
+        assert outside.exists()
 
 
-async def test_workspace_soft_budget_blocks_writes_but_keeps_read_and_cleanup(
+async def test_workspace_soft_budget_blocks_writes_but_allows_exec_with_warning(
     tmp_path: Path,
 ) -> None:
     ws_dir = tmp_path / "ws"
@@ -75,25 +129,225 @@ async def test_workspace_soft_budget_blocks_writes_but_keeps_read_and_cleanup(
     # 再次写入超出 1 MB 软上限时拒绝
     with pytest.raises(WorkspaceUnavailable, match="预算上限"):
         await service.write_file("extra.txt", "b" * 200_000)
-    # 执行命令前若已超限同样拒绝
-    settings.max_bytes = 500_000
-    with pytest.raises(WorkspaceUnavailable, match="预算上限"):
-        await service.execute(ExecuteRequest(command='python -c "print(1)"'))
 
-    # 但读取、列表、删除与清理在超限状态下全部可用
-    read_res = await service.read_text("big.txt", 0, 32)
-    assert read_res["content"] == "a" * 32
-    total_files = (await service.files())["total"]
-    assert isinstance(total_files, int) and total_files >= 1
-    await service.delete_path("big.txt")
+    # 超配额时仍允许 workspace__exec 运行（带清晰告警），方便执行清理命令
+    settings.max_bytes = 500_000
+    exec_res = await service.execute(
+        ExecuteRequest(command='python -c "import pathlib; pathlib.Path(\'big.txt\').unlink(); print(\'cleaned\')"')
+    )
+    assert exec_res["status"] == "ok"
+    assert "cleaned" in str(exec_res["output"])
+    assert "超出空间预算上限" in str(exec_res.get("warning", ""))
     assert not (ws_dir / "big.txt").exists()
 
+    # 命令清理释放空间后，下一次写入会触发脏标记复核并成功
+    await service.write_file("after_clean.txt", "ok")
+    assert (await service.read_text("after_clean.txt", 0, 32))["content"] == "ok"
+    total_files = (await service.files())["total"]
+    assert isinstance(total_files, int) and total_files >= 1
+    await service.delete_path("after_clean.txt")
+    assert not (ws_dir / "after_clean.txt").exists()
 
-async def test_real_local_subprocess_clean_env_tmpdir_and_timeout(
+
+async def test_workspace_usage_cache_avoids_repeated_walks_and_cleanup_keeps_singing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # 注入宿主敏感环境变量哨兵，确认子进程绝不可见
+    ws_dir = tmp_path / "ws_cache"
+    settings = WorkspaceSettings(enabled=True, root=str(ws_dir), max_bytes=10_000_000)
+    service = WorkspaceService(lambda: settings)
+
+    scan_calls = 0
+    real_scan = storage_mod._dir_size_fast
+
+    def counting_scan(root: Path) -> int:
+        nonlocal scan_calls
+        scan_calls += 1
+        return real_scan(root)
+
+    monkeypatch.setattr(storage_mod, "_dir_size_fast", counting_scan)
+
+    # 预置 singing/ 目录与临时文件
+    await service.write_file("singing/models/voice.txt", "model-data")
+    await service.write_file("singing/venv/bin/py.txt", "venv-data")
+    await service.write_file("notes/a.txt", "hello")
+    await service.write_file("notes/b.txt", "world")
+    await service.delete_path("notes/a.txt")
+    await service.execute(ExecuteRequest(command='python -c "print(1)"'))
+    await service.write_file("notes/c.txt", "again")
+    # 多次小文件写入、删除与命令执行仅触发 1 次初始全树扫描
+    assert scan_calls == 1
+
+    (ws_dir / ".tmp" / "t.tmp").write_text("x", encoding="utf-8")
+    (ws_dir / ".outputs" / "o.log").write_text("x", encoding="utf-8")
+    (ws_dir / ".scratch" / "s.dat").write_text("x", encoding="utf-8")
+    (ws_dir / ".cache" / "c.bin").write_text("x", encoding="utf-8")
+
+    await service.cleanup("temp", [], confirmed=True)
+    await service.cleanup("cache", [], confirmed=True)
+    assert (ws_dir / "singing/models/voice.txt").exists()
+    assert (ws_dir / "singing/venv/bin/py.txt").exists()
+    assert (ws_dir / "notes/b.txt").exists()
+    assert list((ws_dir / ".tmp").iterdir()) == []
+    assert list((ws_dir / ".outputs").iterdir()) == []
+    assert list((ws_dir / ".scratch").iterdir()) == []
+    assert list((ws_dir / ".cache").iterdir()) == []
+
+
+async def test_workspace_read_media_detects_formats_and_enforces_limits(tmp_path: Path) -> None:
+    ws_dir = tmp_path / "ws_media"
+    settings = WorkspaceSettings(
+        enabled=True, root=str(ws_dir), transfer_max_bytes=1024
+    )
+    _, reg, ctx = _setup_workspace_registry(tmp_path, settings)
+    ws_dir.mkdir(parents=True, exist_ok=True)
+
+    samples = [
+        ("art/plot.png", b"\x89PNG\r\n\x1a\n" + b"\x00" * 16, "image", "image/png"),
+        ("art/photo.bin", b"\xff\xd8\xff\xe0" + b"\x00" * 16, "image", "image/jpeg"),
+        ("art/pic.webp", b"RIFF\x10\x00\x00\x00WEBP" + b"\x00" * 8, "image", "image/webp"),
+        ("singing/song.wav", b"RIFF\x24\x00\x00\x00WAVEfmt ", "audio", "audio/wav"),
+        ("singing/song.mp3", b"ID3\x03\x00\x00\x00\x00\x00\x00", "audio", "audio/mpeg"),
+        ("singing/raw_frame.mp3", b"\xff\xfb\x90\x00" + b"\x00" * 8, "audio", "audio/mpeg"),
+        ("singing/lossless.flac", b"fLaC\x00\x00\x00\x22", "audio", "audio/flac"),
+        ("singing/voice.ogg", b"OggS\x00\x02", "audio", "audio/ogg"),
+        ("video/clip.mp4", b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00", "video", "video/mp4"),
+        ("docs/report.pdf", b"%PDF-1.7\n%mock\n", "file", "application/pdf"),
+    ]
+    for rel, raw, expected_type, expected_mime in samples:
+        target = ws_dir / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(raw)
+        res = await reg.execute(ctx, "workspace__read_media", {"path": rel})
+        assert res.status == "ok" and isinstance(res.data, dict)
+        media_list = res.data["media"]
+        assert _is_standard_media_list(media_list)
+        assert isinstance(media_list, list) and len(media_list) == 1
+        item = media_list[0]
+        assert isinstance(item, dict)
+        assert item["type"] == expected_type
+        assert item["mime_type"] == expected_mime
+        assert item["size"] == len(raw)
+        assert item["name"] == Path(rel).name
+        assert item["source"] == "workspace"
+        assert base64.b64decode(str(item["base64"])) == raw
+
+    # 空文件与超限文件返回清晰错误
+    (ws_dir / "empty.wav").write_bytes(b"")
+    empty_res = await reg.execute(ctx, "workspace__read_media", {"path": "empty.wav"})
+    assert empty_res.status == "error" and empty_res.error_type == "InvalidOperation"
+
+    (ws_dir / "huge.wav").write_bytes(b"RIFF\x24\x00\x00\x00WAVE" + b"\x00" * 2048)
+    huge_res = await reg.execute(ctx, "workspace__read_media", {"path": "huge.wav"})
+    assert huge_res.status == "error" and huge_res.error_type == "InvalidOperation"
+
+    # 越界路径被拦截
+    escape_res = await reg.execute(ctx, "workspace__read_media", {"path": "../secret.png"})
+    assert escape_res.status == "error" and escape_res.error_type == "InvalidArguments"
+
+
+async def test_workspace_read_file_line_pagination_and_lossy_utf8(tmp_path: Path) -> None:
+    ws_dir = tmp_path / "ws_read"
+    settings = WorkspaceSettings(enabled=True, root=str(ws_dir))
+    _, reg, ctx = _setup_workspace_registry(tmp_path, settings)
+    ws_dir.mkdir(parents=True, exist_ok=True)
+
+    (ws_dir / "lines.txt").write_text(
+        "line1\nline2\nline3\nline4\nline5\n", encoding="utf-8", newline="\n"
+    )
+    page1 = await reg.execute(
+        ctx, "workspace__read_file", {"path": "lines.txt", "start_line": 2, "end_line": 3}
+    )
+    assert page1.status == "ok" and isinstance(page1.data, dict)
+    assert page1.data["content"] == "line2\nline3\n"
+    assert page1.data["start_line"] == 2
+    assert page1.data["end_line"] == 3
+    assert page1.data["total_lines"] == 5
+    assert page1.data["next_line"] == 4
+    assert page1.data["truncated"] is False
+
+    # end_line < start_line 报错
+    bad_range = await reg.execute(
+        ctx, "workspace__read_file", {"path": "lines.txt", "start_line": 4, "end_line": 2}
+    )
+    assert bad_range.status == "error" and bad_range.error_type == "InvalidArguments"
+
+    # 非 UTF-8（GBK）与多字节中间 offset 容错解码，不直接抛错
+    (ws_dir / "gbk.txt").write_bytes("中文日志".encode("gbk"))
+    gbk_res = await reg.execute(ctx, "workspace__read_file", {"path": "gbk.txt"})
+    assert gbk_res.status == "ok" and isinstance(gbk_res.data, dict)
+    assert gbk_res.data.get("encoding_fallback") is True
+    assert "\ufffd" in str(gbk_res.data["content"])
+
+    (ws_dir / "utf8.txt").write_text("你好世界", encoding="utf-8")
+    mid_res = await reg.execute(
+        ctx, "workspace__read_file", {"path": "utf8.txt", "offset": 1, "limit": 64}
+    )
+    assert mid_res.status == "ok" and isinstance(mid_res.data, dict)
+    assert mid_res.data.get("encoding_fallback") is True
+    assert "好世界" in str(mid_res.data["content"])
+
+    # 正常 UTF-8 分页切到多字节边界时仍保持无损对齐
+    clean_res = await reg.execute(
+        ctx, "workspace__read_file", {"path": "utf8.txt", "offset": 0, "limit": 5}
+    )
+    assert clean_res.status == "ok" and isinstance(clean_res.data, dict)
+    assert clean_res.data["content"] == "你"
+    assert clean_res.data["next_offset"] == 3
+    assert "encoding_fallback" not in clean_res.data
+
+
+@pytest.mark.parametrize("use_rg", [True, False])
+async def test_workspace_search_early_stop_long_line_and_large_file_note(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_rg: bool
+) -> None:
+    if use_rg and shutil.which("rg") is None:
+        pytest.skip("当前环境未安装 rg")
+    if not use_rg:
+        monkeypatch.setattr(storage_mod.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(storage_mod, "MAX_SEARCH_FILE_BYTES", 2048)
+
+    ws_dir = tmp_path / f"ws_search_{use_rg}"
+    ws = Workspace(ws_dir)
+    ws.prepare()
+    # 长行：600 字符应完整保留（旧版 240 截断），1200 字符在 1000 处截断
+    long_600 = "NEEDLE_" + "x" * 593
+    long_1200 = "NEEDLE_" + "y" * 1193
+    ws.write("src/long.txt", (long_600 + "\n" + long_1200 + "\n").encode("utf-8"))
+    ws.write("src/many.txt", ("hit line\n" * 20).encode("utf-8"))
+    ws.write("src/oversized.txt", ("hit " * 800).encode("utf-8"))
+    ws.write("singing/venv/lib.py", b"hit inside venv\n")
+
+    long_res = ws.search("NEEDLE_")
+    matches = long_res["matches"]
+    assert isinstance(matches, list) and len(matches) == 2
+    texts = sorted((str(m["text"]) for m in matches if isinstance(m, dict)), key=len)
+    assert len(texts[0]) == 600
+    assert len(texts[1]) == 1001 and texts[1].endswith("…")
+    assert long_res.get("skipped_large_files") == 1
+    assert "src/oversized.txt" in (long_res.get("skipped_large_samples") or [])  # type: ignore[operator]
+    assert "跳过 1 个" in str(long_res.get("note", ""))
+
+    # 达到 max_results 立即早停并标记 truncated=True，且跳过 venv/
+    capped = ws.search("hit", max_results=5)
+    capped_matches = capped["matches"]
+    assert isinstance(capped_matches, list) and len(capped_matches) == 5
+    assert capped["truncated"] is True
+    assert all("venv" not in str(m["path"]) for m in capped_matches if isinstance(m, dict))
+
+
+async def test_real_local_subprocess_clean_env_split_streams_and_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 注入敏感凭据与允许透传的环境配置
     monkeypatch.setenv("HARNESS_TEST_SECRET_TOKEN", "SUPER_SECRET_SENTINEL_999")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-secret-do-not-leak-1234567890")
+    monkeypatch.setenv("ALL_PROXY", "socks5://127.0.0.1:1080")
+    monkeypatch.setenv("SSL_CERT_FILE", "/etc/ssl/certs/ca-bundle.crt")
+    monkeypatch.setenv("TZ", "Asia/Shanghai")
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg_cfg"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg_data"))
+
     ws_dir = tmp_path / "real_ws"
     settings = WorkspaceSettings(
         enabled=True,
@@ -101,29 +355,42 @@ async def test_real_local_subprocess_clean_env_tmpdir_and_timeout(
         command_timeout=10.0,
         output_limit=65_536,
     )
-    service = WorkspaceService(lambda: settings)
-    scope = ConversationScope(bot_id="10001", kind="group", peer_id="20002")
-    cfg_dir = tmp_path / "cfg"
-    cfg_dir.mkdir(parents=True, exist_ok=True)
-    store = make_store(cfg_dir)
-    store.settings.workspace = settings
-    store.settings.groups["20002"] = store.settings.groups["a"].model_copy(deep=True)
-    store.settings.groups["20002"].policy.categories["workspace"] = True
-    reg = ToolRegistry(lambda: store.settings)
-    for tool in workspace_tools(service):
-        reg.add(tool)
-    ctx = ToolContext(scope=scope, turn_id="t-real", napcat=Bot())
+    service, reg, ctx = _setup_workspace_registry(tmp_path, settings)
 
-    # 1. 真实 Python 子进程读写工作区、检查洁净环境与独占 TMPDIR
+    # build_clean_env 不再包含 PYTHONSAFEPATH / UV_PYTHON_DOWNLOADS，且保留安全透传变量
+    built_env = build_clean_env(ws_dir, ws_dir / ".tmp")
+    assert "PYTHONSAFEPATH" not in built_env
+    assert "UV_PYTHON_DOWNLOADS" not in built_env
+    assert built_env["ALL_PROXY"] == "socks5://127.0.0.1:1080"
+    assert built_env["SSL_CERT_FILE"] == "/etc/ssl/certs/ca-bundle.crt"
+    assert built_env["TZ"] == "Asia/Shanghai"
+    assert built_env["TERM"] == "xterm-256color"
+    assert built_env["XDG_CONFIG_HOME"] == str(tmp_path / "xdg_cfg")
+    assert built_env["XDG_DATA_HOME"] == str(tmp_path / "xdg_data")
+    assert "HARNESS_TEST_SECRET_TOKEN" not in built_env
+    assert "OPENAI_API_KEY" not in built_env
+
+    # 动态修改 concurrent_executions 不再触发 restart_required；修改 root 才触发
+    assert service.restart_required is False
+    settings.concurrent_executions = 8
+    assert service.restart_required is False
+    settings.root = str(tmp_path / "other_ws")
+    assert service.restart_required is True
+    settings.root = str(ws_dir)
+
+    # 1. 同目录 Python 模块 import 可用（移除 PYTHONSAFEPATH 后），且 stdout/stderr 拆分不互相污染
+    await service.write_file("local_helper.py", "VALUE = 42\n")
     script = (
-        "import json, os, pathlib, tempfile; "
+        "import json, os, pathlib, sys, tempfile, local_helper; "
         "tmp = pathlib.Path(tempfile.gettempdir()); "
         "(tmp / 'scratch.tmp').write_text('ephemeral', encoding='utf-8'); "
         "pathlib.Path('hello.txt').write_text('persisted-ok', encoding='utf-8'); "
+        "print('WARN: deprecating soon', file=sys.stderr); "
         "print(json.dumps({"
         "'secret': os.environ.get('HARNESS_TEST_SECRET_TOKEN'), "
-        "'tmpdir': str(tmp), "
-        "'cwd': os.getcwd()"
+        "'api_key': os.environ.get('OPENAI_API_KEY'), "
+        "'proxy': os.environ.get('ALL_PROXY'), "
+        "'helper': local_helper.VALUE"
         "}))"
     )
     exec_res = await reg.execute(
@@ -133,22 +400,28 @@ async def test_real_local_subprocess_clean_env_tmpdir_and_timeout(
     )
     assert exec_res.status == "ok" and isinstance(exec_res.data, dict)
     assert exec_res.data["exit_code"] == 0
-    out = str(exec_res.data["output"])
-    assert '"secret": null' in out
-    assert "SUPER_SECRET_SENTINEL_999" not in out
+    parsed = json.loads(str(exec_res.data["output"]).strip())
+    assert parsed == {
+        "secret": None,
+        "api_key": None,
+        "proxy": "socks5://127.0.0.1:1080",
+        "helper": 42,
+    }
+    assert "WARN: deprecating soon" in str(exec_res.data["stderr"])
+    assert "SUPER_SECRET_SENTINEL_999" not in str(exec_res.data)
     assert (ws_dir / "hello.txt").read_text(encoding="utf-8") == "persisted-ok"
-    # 单次命令结束后 .tmp/exec-* 已被自动清理
     assert list((ws_dir / ".tmp").glob("exec-*")) == []
 
     # 2. 非零退出码返回 NonZeroExit 错误且保留输出与退出码
     fail_res = await reg.execute(
         ctx,
         "workspace__exec",
-        {"command": "python -c \"import sys; print('boom'); sys.exit(7)\""},
+        {"command": "python -c \"import sys; print('boom'); print('err-detail', file=sys.stderr); sys.exit(7)\""},
     )
     assert fail_res.status == "error" and fail_res.error_type == "NonZeroExit"
     assert isinstance(fail_res.data, dict) and fail_res.data["exit_code"] == 7
     assert "boom" in str(fail_res.data["output"])
+    assert "err-detail" in str(fail_res.data["stderr"])
 
     # 3. 真实子进程超时强杀整棵进程树并回收锁
     timeout_res = await reg.execute(
@@ -159,6 +432,51 @@ async def test_real_local_subprocess_clean_env_tmpdir_and_timeout(
     assert timeout_res.status == "error" and timeout_res.error_type == "CommandTimeout"
     assert not service.is_busy
     assert list((ws_dir / ".tmp").glob("exec-*")) == []
+
+
+async def test_workspace_prespawn_inspect_and_cancel_with_single_table(tmp_path: Path) -> None:
+    ws_dir = tmp_path / "ws_gap"
+    ws_dir.mkdir()
+    entered = threading.Event()
+    release = threading.Event()
+    spawned = False
+
+    class GuardSpawner:
+        async def spawn(self, command: str, cwd: Path, env: dict[str, str]) -> RunningProcess:
+            nonlocal spawned
+            _ = (command, cwd, env)
+            spawned = True
+            raise AssertionError("取消后不应 spawn")
+
+    svc = WorkspaceService(
+        lambda: WorkspaceSettings(enabled=True, root=str(ws_dir), command_timeout=15.0),
+        spawner=GuardSpawner(),
+    )
+    ws = svc._prepared_workspace()
+    orig_create = ws.create_exec_tmp
+
+    def slow_create(execution_id: str) -> Path:
+        entered.set()
+        release.wait(timeout=3.0)
+        return orig_create(execution_id)
+
+    ws.create_exec_tmp = slow_create  # type: ignore[method-assign]
+    task = asyncio.create_task(
+        svc.execute(ExecuteRequest(command="echo slow", owner="sub_prep", priority=1))
+    )
+    async with asyncio.timeout(2.0):
+        while not entered.is_set():
+            await asyncio.sleep(0.01)
+
+    live = svc.inspect_active("sub_prep")
+    assert len(live) == 1 and live[0]["state"] == "running"
+    cancel_res = await svc.cancel("sub_prep")
+    assert cancel_res["cancelled"] is True
+    release.set()
+    res = await task
+    assert res["status"] == "cancelled"
+    assert spawned is False
+    assert not svc.is_busy and not svc.waiting
 
 
 def test_web_workspace_endpoints_status_files_and_cleanup(tmp_path: Path) -> None:
@@ -212,6 +530,7 @@ async def test_workspace_posix_spawner_omits_uvloop_incompatible_uid_kwargs(
 
     class FakeProc:
         stdout = None
+        stderr = None
         returncode = 0
         pid = 12345
 
@@ -230,6 +549,77 @@ async def test_workspace_posix_spawner_omits_uvloop_incompatible_uid_kwargs(
     assert len(captured) == 1
     spawn_kwargs = captured[0][1]
     assert spawn_kwargs["start_new_session"] is True
+    assert spawn_kwargs["stdout"] == asyncio.subprocess.PIPE
+    assert spawn_kwargs["stderr"] == asyncio.subprocess.PIPE
     # uvloop 的 subprocess_exec 不支持 user/group/extra_groups，单 UID 模式下严禁传入。
     for forbidden in ("user", "group", "extra_groups"):
         assert forbidden not in spawn_kwargs
+
+
+async def test_workspace_windows_path_preserves_host_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from qq_agent_harness.workspace import executor as executor_mod
+
+    custom_tool_dir = str(tmp_path / "custom_tools")
+    with monkeypatch.context() as mp:
+        mp.setattr(executor_mod.os, "name", "nt")
+        mp.setenv("PATH", custom_tool_dir + os.pathsep + os.environ.get("PATH", ""))
+        env = build_clean_env(tmp_path, tmp_path / ".tmp")
+    assert custom_tool_dir in env["PATH"].split(os.pathsep)
+
+
+async def test_workspace_spill_sink_batches_disk_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from qq_agent_harness.workspace import executor as executor_mod
+
+    write_calls = 0
+
+    class CountingFile:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def write(self, data: bytes) -> int:
+            nonlocal write_calls
+            write_calls += 1
+            return self._inner.write(data)
+
+        def close(self) -> None:
+            self._inner.close()
+
+    class ChunkyProc:
+        def output(self) -> AsyncIterator[bytes]:
+            async def _gen() -> AsyncIterator[bytes]:
+                for _ in range(20):
+                    yield b"x" * 16_384
+
+            return _gen()
+
+        async def wait(self) -> int:
+            return 0
+
+        async def terminate(self) -> None:
+            return None
+
+    class ChunkySpawner:
+        async def spawn(self, command: str, cwd: Path, env: dict[str, str]) -> RunningProcess:
+            _ = (command, cwd, env)
+            return ChunkyProc()
+
+    ws_dir = tmp_path / "ws_batch"
+    svc = WorkspaceService(
+        lambda: WorkspaceSettings(enabled=True, root=str(ws_dir), output_limit=4096),
+        spawner=ChunkySpawner(),
+    )
+    ws = svc._prepared_workspace()
+    orig_open = ws.open_exclusive_binary
+    monkeypatch.setattr(ws, "open_exclusive_binary", lambda rel: CountingFile(orig_open(rel)))
+    monkeypatch.setattr(executor_mod, "_SPILL_FLUSH_BYTES", 262_144)
+
+    res = await svc.execute(ExecuteRequest(command="big"))
+    assert res["status"] == "ok" and res["truncated"] is True
+    # 20 * 16KB = 320KB，按 256KB 批量落盘仅需 2 次 write，而非 20 次
+    assert write_calls <= 3
+    out_file = ws_dir / str(res["output_path"])
+    assert out_file.stat().st_size == 20 * 16_384

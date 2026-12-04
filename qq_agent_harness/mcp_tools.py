@@ -1,24 +1,35 @@
 """MCP 接入；远端注解不赋予权限，所有调用经过统一目录。"""
 
 import asyncio
+import hashlib
+import json
 import os
 import re
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
+from dataclasses import replace
 from datetime import timedelta
+from typing import BinaryIO
 
 import anyio
 import httpx
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
-from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import McpError
 from mcp.shared.message import SessionMessage
-from mcp.types import CONNECTION_CLOSED, CallToolResult
+from mcp.shared.session import RequestResponder
+from mcp.types import (
+    CONNECTION_CLOSED,
+    CallToolResult,
+    ClientResult,
+    ServerNotification,
+    ServerRequest,
+    ToolListChangedNotification,
+)
 
 from .contracts import (
     JSON_OBJECT,
@@ -27,7 +38,9 @@ from .contracts import (
     ToolContext,
     ToolDefinition,
     ToolResult,
+    check_tool_schema,
     json_binding,
+    sanitize_error_text,
 )
 from .registry import ToolRegistry
 from .settings import MCPSettings
@@ -35,6 +48,66 @@ from .settings import MCPSettings
 RETRY_INITIAL = 1.0
 RETRY_MAX = 30.0
 REFRESH_INTERVAL = 30.0
+DEFAULT_DEFER_THRESHOLD = 40
+_STDERR_BUFFER_BYTES = 8_192
+_RAW_TOOL_NAME_RE = re.compile(r"[A-Za-z0-9_./-]+")
+_HAS_ALNUM_RE = re.compile(r"[A-Za-z0-9]")
+
+
+class _BoundedStderrBuffer:
+    """有界内存 stderr 尾部缓冲；不直接透传到主进程 stdout/stderr，避免凭据泄露。"""
+
+    def __init__(self, limit: int = _STDERR_BUFFER_BYTES) -> None:
+        self.limit = max(256, limit)
+        self._buf = bytearray()
+
+    def push(self, chunk: bytes) -> None:
+        if not chunk:
+            return
+        if len(chunk) >= self.limit:
+            self._buf = bytearray(chunk[-self.limit :])
+            return
+        overflow = len(self._buf) + len(chunk) - self.limit
+        if overflow > 0:
+            del self._buf[:overflow]
+        self._buf.extend(chunk)
+
+    def text(self, *, max_chars: int = 500) -> str:
+        if not self._buf:
+            return ""
+        raw = bytes(self._buf).decode("utf-8", errors="replace").strip()
+        if not raw:
+            return ""
+        return sanitize_error_text(raw, limit=max_chars)
+
+
+def _drain_fd(stream: BinaryIO, target: _BoundedStderrBuffer) -> None:
+    try:
+        while True:
+            chunk = stream.read(4096)
+            if not chunk:
+                break
+            target.push(chunk)
+    except OSError:
+        pass
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
+def normalize_mcp_tool_name(raw_name: str) -> str | None:
+    """将含 `.` 或 `/` 的 MCP 工具名规范化为 `[A-Za-z0-9_-]+`；非法字符返回 None。"""
+    if not raw_name or not _RAW_TOOL_NAME_RE.fullmatch(raw_name):
+        return None
+    if not _HAS_ALNUM_RE.search(raw_name):
+        return None
+    return raw_name.replace(".", "_").replace("/", "_")
+
+
+def _short_hash(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:6]
 
 
 class MCPManager:
@@ -45,6 +118,12 @@ class MCPManager:
         self.statuses: dict[str, JsonObject] = {}
         self.directories: dict[str, dict[str, ToolDefinition]] = {}
         self.connections: dict[str, asyncio.Event] = {}
+        self._digests: dict[str, str] = {}
+        self._stderr_buffers: dict[str, _BoundedStderrBuffer] = {}
+
+    def stderr_tail(self, name: str, *, max_chars: int = 500) -> str:
+        buf = self._stderr_buffers.get(name)
+        return buf.text(max_chars=max_chars) if buf is not None else ""
 
     async def start(self) -> None:
         for name, config in self.configs.items():
@@ -63,25 +142,57 @@ class MCPManager:
         retry_delay = RETRY_INITIAL
         while True:
             disconnected = asyncio.Event()
+            list_changed = asyncio.Event()
             self.connections[name] = disconnected
             self.statuses[name] = {"state": "connecting"}
             connected_at: float | None = None
+            stderr_buf = _BoundedStderrBuffer()
+            self._stderr_buffers[name] = stderr_buf
 
             def disconnect(event: asyncio.Event = disconnected) -> None:
                 # 旧连接中尚未返回的调用不能撤掉重连后的新目录。
                 event.set()
                 if self.connections.get(name) is event:
                     self._withdraw(name)
-                    self.statuses[name] = {
+                    status: JsonObject = {
                         "state": "reconnecting",
                         "message": "MCP 连接中断，已撤下工具；等待重新连接",
                     }
+                    if tail := stderr_buf.text():
+                        status["stderr_tail"] = tail
+                    self.statuses[name] = status
+
+            async def on_message(
+                message: RequestResponder[ServerRequest, ClientResult]
+                | ServerNotification
+                | Exception,
+            ) -> None:
+                if isinstance(message, ServerNotification) and isinstance(
+                    message.root, ToolListChangedNotification
+                ):
+                    list_changed.set()
 
             try:
                 async with AsyncExitStack() as stack:
                     if config.transport == "stdio":
-                        # 子进程输出可能含凭据、聊天或工具正文，不转储到主服务日志。
-                        errlog = stack.enter_context(open(os.devnull, "w", encoding="utf-8"))
+                        r_fd, w_fd = os.pipe()
+                        try:
+                            r_stream = os.fdopen(r_fd, "rb", buffering=0)
+                        except Exception:
+                            os.close(r_fd)
+                            os.close(w_fd)
+                            raise
+                        try:
+                            errlog = os.fdopen(w_fd, "w", encoding="utf-8", errors="replace")
+                        except Exception:
+                            r_stream.close()
+                            os.close(w_fd)
+                            raise
+                        drain_task = asyncio.create_task(
+                            asyncio.to_thread(_drain_fd, r_stream, stderr_buf)
+                        )
+                        stack.push_async_callback(self._finish_stderr_drain, drain_task, r_stream)
+                        stack.enter_context(errlog)
                         read, write = await stack.enter_async_context(
                             stdio_client(
                                 StdioServerParameters(
@@ -91,9 +202,14 @@ class MCPManager:
                             )
                         )
                     else:
+                        raw_proxy = getattr(config, "proxy", "")
+                        proxy = raw_proxy.strip() if isinstance(raw_proxy, str) and raw_proxy.strip() else None
                         client = await stack.enter_async_context(
                             httpx.AsyncClient(
-                                headers=config.headers, timeout=config.timeout, trust_env=False
+                                headers=config.headers,
+                                timeout=config.timeout,
+                                proxy=proxy,
+                                trust_env=False,
                             )
                         )
                         read, write, _ = await stack.enter_async_context(
@@ -110,6 +226,7 @@ class MCPManager:
                             observed_read,
                             write,
                             read_timeout_seconds=timedelta(seconds=config.timeout),
+                            message_handler=on_message,
                         )
                     )
                     stack.push_async_callback(self._stop_relay, relay)
@@ -119,21 +236,37 @@ class MCPManager:
                         raise ConnectionError("MCP connection closed")
                     connected_at = time.monotonic()
                     self.statuses[name] = {**self.statuses[name], "state": "connected"}
-                    # EOF 立即唤醒；目录的定期刷新不承担断线探测职责。
+                    # 优先响应 notifications/tools/list_changed，并保留兜底周期校对（无变化时不重建工具）。
                     while True:
+                        disc_task = asyncio.create_task(disconnected.wait())
+                        changed_task = asyncio.create_task(list_changed.wait())
                         try:
-                            await asyncio.wait_for(disconnected.wait(), REFRESH_INTERVAL)
-                        except TimeoutError:
-                            try:
-                                await self._refresh(name, config, session, disconnected, disconnect)
-                            except McpError, ValueError:
-                                self.statuses[name] = {
-                                    **self.statuses[name],
-                                    "state": "connected",
-                                    "message": "工具目录刷新失败，保留上次可用目录；稍后重新刷新",
-                                }
-                            continue
-                        raise ConnectionError("MCP connection closed")
+                            done, pending = await asyncio.wait(
+                                {disc_task, changed_task},
+                                timeout=REFRESH_INTERVAL,
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                        finally:
+                            for t in (disc_task, changed_task):
+                                if not t.done():
+                                    t.cancel()
+                            await asyncio.gather(disc_task, changed_task, return_exceptions=True)
+                        if disconnected.is_set() or disc_task in done:
+                            raise ConnectionError("MCP connection closed")
+                        if list_changed.is_set():
+                            list_changed.clear()
+                        try:
+                            await self._refresh(name, config, session, disconnected, disconnect)
+                        except (McpError, ValueError) as exc:
+                            detail = sanitize_error_text(
+                                exc.error.message if isinstance(exc, McpError) else str(exc)
+                            )
+                            suffix = f"（{detail}）" if detail else ""
+                            self.statuses[name] = {
+                                **self.statuses[name],
+                                "state": "connected",
+                                "message": f"工具目录刷新失败{suffix}，保留上次可用目录；稍后重试",
+                            }
             except asyncio.CancelledError:
                 self.statuses[name] = {"state": "stopped"}
                 raise
@@ -141,18 +274,38 @@ class MCPManager:
                 # 连接稳定运行过后重置退避；快速反复掉线继续增加间隔。
                 if connected_at is not None and time.monotonic() - connected_at >= REFRESH_INTERVAL:
                     retry_delay = RETRY_INITIAL
-                self.statuses[name] = {
+                detail = sanitize_error_text(str(error))
+                status_info: JsonObject = {
                     "state": "reconnecting",
-                    "message": "MCP 连接断开，正在自动重连",
+                    "message": f"MCP 连接断开（{detail}），正在自动重连"
+                    if detail
+                    else "MCP 连接断开，正在自动重连",
                     "error_type": type(error).__name__,
                     "retry_in": retry_delay,
                 }
+                if tail := stderr_buf.text():
+                    status_info["stderr_tail"] = tail
+                self.statuses[name] = status_info
             finally:
                 self._withdraw(name)
                 if self.connections.get(name) is disconnected:
                     del self.connections[name]
             await asyncio.sleep(retry_delay)
             retry_delay = min(retry_delay * 2, RETRY_MAX)
+
+    @staticmethod
+    async def _finish_stderr_drain(task: asyncio.Task[None], stream: BinaryIO) -> None:
+        try:
+            await asyncio.wait_for(task, timeout=1.0)
+        except TimeoutError:
+            try:
+                stream.close()
+            except OSError:
+                pass
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        except Exception:
+            pass
 
     @staticmethod
     async def _relay(
@@ -181,9 +334,16 @@ class MCPManager:
 
     def _withdraw(self, name: str) -> None:
         # 精确移除自己登记的对象，服务名互为前缀时也不会删除别人的工具。
+        self._digests.pop(name, None)
         for tool_name, definition in self.directories.pop(name, {}).items():
             if self.registry.tools.get(tool_name) is definition:
                 del self.registry.tools[tool_name]
+
+    def _directory_intact(self, name: str) -> bool:
+        owned = self.directories.get(name)
+        if owned is None:
+            return False
+        return all(self.registry.tools.get(tname) is defn for tname, defn in owned.items())
 
     async def _refresh(
         self,
@@ -194,18 +354,24 @@ class MCPManager:
         disconnect: Callable[[], None],
     ) -> None:
         cursor: str | None = None
-        definitions: list[ToolDefinition] = []
         seen_cursors: set[str] = set()
+        seen_raw_names: set[str] = set()
+        raw_items: list[tuple[str, str, str, str, bool, JsonObject]] = []
         excluded: list[JsonValue] = []
         while True:
             page = await session.list_tools(cursor)
             for item in page.tools:
-                if not re.fullmatch(r"[A-Za-z0-9_-]+", item.name):
+                if item.name in seen_raw_names:
+                    excluded.append({"name": item.name, "reason": "工具名称重复"})
+                    continue
+                seen_raw_names.add(item.name)
+                normalized = normalize_mcp_tool_name(item.name)
+                if normalized is None:
                     excluded.append({"name": item.name, "reason": "工具名称不符合调用协议"})
                     continue
                 try:
                     parameters = JSON_OBJECT.validate_python(item.inputSchema)
-                    Draft202012Validator.check_schema(parameters)
+                    check_tool_schema(parameters)
                 except ValueError, SchemaError:
                     excluded.append({"name": item.name, "reason": "工具参数 schema 无效"})
                     continue
@@ -219,24 +385,9 @@ class MCPManager:
                 # 远端标题只用于控制台展示，不参与授权判断；readOnlyHint 仅用于允许同批只读并发。
                 title = item.title or (item.annotations.title if item.annotations else None)
                 read_only = bool(item.annotations and item.annotations.readOnlyHint is True)
-                definitions.append(
-                    ToolDefinition(
-                        f"mcp__{name}__{item.name}",
-                        item.description or f"调用 MCP 服务 {name} 的 {item.name} 工具。",
-                        f"mcp.{name}",
-                        json_binding(
-                            parameters,
-                            self._handler(
-                                session,
-                                item.name,
-                                config.timeout,
-                                disconnected,
-                                disconnect,
-                            ),
-                        ),
-                        concurrency_safe=read_only,
-                        title=title or item.name,
-                    )
+                description = item.description or f"调用 MCP 服务 {name} 的 {item.name} 工具。"
+                raw_items.append(
+                    (item.name, normalized, description, title or item.name, read_only, parameters)
                 )
             cursor = page.nextCursor
             if cursor is None:
@@ -246,31 +397,62 @@ class MCPManager:
             seen_cursors.add(cursor)
         if disconnected.is_set():
             raise ConnectionError("MCP connection closed")
-        auto_defer = config.defer_threshold > 0 and len(definitions) > config.defer_threshold
+
+        # 规范化后若不同原始名发生冲突（如 a.b 与 a_b），追加短哈希避免静默丢弃。
+        norm_counts: dict[str, int] = {}
+        for _, norm, *_ in raw_items:
+            norm_counts[norm] = norm_counts.get(norm, 0) + 1
+
+        defer_threshold = int(getattr(config, "defer_threshold", DEFAULT_DEFER_THRESHOLD))
+        auto_defer = defer_threshold > 0 and len(raw_items) > defer_threshold
         eager_set = {entry.strip() for entry in config.eager_tools if entry.strip()}
-        final_definitions: list[ToolDefinition] = []
-        for definition in definitions:
-            raw_name = definition.name.removeprefix(f"mcp__{name}__")
+
+        resolved_specs: list[tuple[str, str, str, str, bool, bool, JsonObject]] = []
+        for raw_name, norm, description, title, read_only, parameters in raw_items:
+            exposed_suffix = f"{norm}_{_short_hash(raw_name)}" if norm_counts[norm] > 1 else norm
+            full_name = f"mcp__{name}__{exposed_suffix}"
             should_defer = (
-                auto_defer and raw_name not in eager_set and definition.name not in eager_set
+                auto_defer
+                and raw_name not in eager_set
+                and norm not in eager_set
+                and exposed_suffix not in eager_set
+                and full_name not in eager_set
             )
-            if should_defer:
-                final_definitions.append(
-                    ToolDefinition(
-                        definition.name,
-                        definition.description,
-                        definition.category,
-                        definition.binding,
-                        scope=definition.scope,
-                        cross_scope=definition.cross_scope,
-                        deferred=True,
-                        concurrency_safe=definition.concurrency_safe,
-                        requires=definition.requires,
-                        title=definition.title,
-                    )
-                )
-            else:
-                final_definitions.append(definition)
+            resolved_specs.append(
+                (raw_name, full_name, description, title, read_only, should_defer, parameters)
+            )
+
+        digest = hashlib.sha256(
+            json.dumps(
+                {"tools": resolved_specs, "excluded": excluded},
+                sort_keys=True,
+                ensure_ascii=False,
+            ).encode("utf-8")
+        ).hexdigest()
+        if self._digests.get(name) == digest and self._directory_intact(name):
+            return
+
+        final_definitions: list[ToolDefinition] = []
+        for raw_name, full_name, description, title, read_only, should_defer, parameters in resolved_specs:
+            base_def = ToolDefinition(
+                full_name,
+                description,
+                f"mcp.{name}",
+                json_binding(
+                    parameters,
+                    self._handler(
+                        session,
+                        raw_name,
+                        config.timeout,
+                        disconnected,
+                        disconnect,
+                    ),
+                ),
+                concurrency_safe=read_only,
+                title=title,
+            )
+            final_definitions.append(replace(base_def, deferred=True) if should_defer else base_def)
+
         self._withdraw(name)
         owned: dict[str, ToolDefinition] = {}
         self.directories[name] = owned
@@ -280,6 +462,7 @@ class MCPManager:
                 continue
             self.registry.add(definition)
             owned[definition.name] = definition
+        self._digests[name] = digest
         deferred_count = sum(1 for item in owned.values() if item.deferred)
         self.statuses[name] = {
             **self.statuses.get(name, {}),
@@ -343,21 +526,20 @@ class MCPManager:
             except asyncio.CancelledError:
                 raise
             except McpError as error:
+                detail = sanitize_error_text(error.error.message)
                 # -32000 也可能是服务端普通错误；是否断线由接收通道确认。
                 if error.error.code in (CONNECTION_CLOSED, 408, -32001):
-                    return ToolResult.failure(
-                        f"MCP 未收到响应（JSON-RPC {error.error.code}）",
-                        "MCPTransportError",
-                    )
+                    msg = f"MCP 未收到响应（JSON-RPC {error.error.code}）"
+                    return ToolResult.failure(f"{msg}：{detail}" if detail else msg, "MCPTransportError")
+                msg = f"MCP 调用被拒绝（JSON-RPC {error.error.code}）"
                 return ToolResult.failure(
-                    f"MCP 调用被拒绝（JSON-RPC {error.error.code}），请检查工具参数",
+                    f"{msg}：{detail}" if detail else f"{msg}，请检查工具参数",
                     "MCPRemoteError",
                 )
-            except TimeoutError, httpx.TimeoutException:
-                return ToolResult.failure(
-                    "MCP 调用超时",
-                    "MCPTimeout",
-                )
+            except (TimeoutError, httpx.TimeoutException) as error:
+                detail = sanitize_error_text(str(error))
+                msg = f"MCP 调用超时（{type(error).__name__}）"
+                return ToolResult.failure(f"{msg}：{detail}" if detail else msg, "MCPTimeout")
             except (
                 ConnectionError,
                 OSError,
@@ -365,17 +547,16 @@ class MCPManager:
                 anyio.EndOfStream,
                 anyio.BrokenResourceError,
                 anyio.ClosedResourceError,
-            ):
+            ) as error:
                 disconnect()
                 return ToolResult.failure(
-                    "MCP 连接已断开",
+                    f"MCP 连接已断开（{type(error).__name__}）",
                     "MCPError",
                 )
             except Exception as error:
-                return ToolResult.failure(
-                    f"MCP 调用失败（{type(error).__name__}）",
-                    type(error).__name__,
-                )
+                detail = sanitize_error_text(str(error))
+                msg = f"MCP 调用失败（{type(error).__name__}）"
+                return ToolResult.failure(f"{msg}：{detail}" if detail else msg, type(error).__name__)
             finally:
                 pending = [task for task in (operation, connection_lost) if task is not None]
                 for task in pending:

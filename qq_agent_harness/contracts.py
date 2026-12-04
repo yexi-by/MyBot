@@ -1,5 +1,6 @@
 """协议边界和共享工具契约。"""
 
+import re
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from copy import deepcopy
@@ -7,7 +8,8 @@ from dataclasses import dataclass, field
 from typing import Literal, Protocol
 from urllib.parse import unquote
 
-from jsonschema import Draft202012Validator
+from jsonschema import Draft7Validator, Draft202012Validator
+from jsonschema.exceptions import SchemaError as JsonSchemaError
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter
 
 JsonObject = dict[str, JsonValue]
@@ -551,8 +553,55 @@ def model_binding[Arguments: BaseModel](
     return ToolBinding(parameters, prepare)
 
 
+_SECRET_URL_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/@:]+:[^\s/@]+)@")
+_SECRET_AUTH_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}")
+_SECRET_TOKEN_RE = re.compile(
+    r"\b(sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{20,}"
+    r"|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b"
+)
+_SECRET_KV_RE = re.compile(
+    r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token"
+    r"|secret|password|passwd|authorization|cookie)\b(\s*[:=]\s*)"
+    r"(?:\"[^\"]*\"|'[^']*'|[^\s,;}\]]+)"
+)
+_DATA_URI_RE = re.compile(r"data:[^;\s]+;base64,[A-Za-z0-9+/=]{32,}")
+
+
+def sanitize_error_text(text: str, *, limit: int = 300) -> str:
+    """脱敏报错摘要中的凭据与超长 data URI，并压缩空白与长度。"""
+    cleaned = " ".join(text.split())
+    if not cleaned:
+        return ""
+    cleaned = _DATA_URI_RE.sub("data:[REDACTED]", cleaned)
+    cleaned = _SECRET_URL_RE.sub(r"\1***@", cleaned)
+    cleaned = _SECRET_AUTH_RE.sub(r"\1 [REDACTED]", cleaned)
+    cleaned = _SECRET_TOKEN_RE.sub("[REDACTED]", cleaned)
+    cleaned = _SECRET_KV_RE.sub(r"\1\2[REDACTED]", cleaned)
+    return cleaned if len(cleaned) <= limit else cleaned[:limit] + "…"
+
+
+def check_tool_schema(
+    parameters: JsonObject,
+) -> type[Draft202012Validator] | type[Draft7Validator]:
+    """校验工具 JSON Schema，优先 Draft 2020-12，宽松兼容 Draft-07。"""
+    raw_meta = parameters.get("$schema")
+    if isinstance(raw_meta, str) and ("draft-07" in raw_meta or "draft/07" in raw_meta):
+        Draft7Validator.check_schema(parameters)
+        return Draft7Validator
+    try:
+        Draft202012Validator.check_schema(parameters)
+        return Draft202012Validator
+    except JsonSchemaError as first_error:
+        try:
+            Draft7Validator.check_schema(parameters)
+            return Draft7Validator
+        except JsonSchemaError:
+            raise first_error from None
+
+
 def json_binding(parameters: JsonObject, handler: ToolHandler) -> ToolBinding:
-    validator = Draft202012Validator(parameters)
+    validator_cls = check_tool_schema(parameters)
+    validator = validator_cls(parameters)
 
     def prepare(arguments: JsonObject) -> PreparedToolCall:
         validator.validate(arguments)
