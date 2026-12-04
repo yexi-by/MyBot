@@ -32,6 +32,16 @@ class Policy(Model):
 
 
 ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+_HIGH_REASONING_SUFFIXES = ("-medium", "-high", "-xhigh", "-max")
+
+
+def compaction_reasoning_effort(model: str) -> ReasoningEffort | None:
+    """未单独指定压缩模型时计算思考等级：模型名带高思考后缀时显式传 low 覆盖上游默认，其余省略。"""
+    if model.strip().lower().endswith(_HIGH_REASONING_SUFFIXES):
+        return "low"
+    return None
+
+
 Modality = Literal["text", "image", "audio", "video"]
 ImageProtocol = Literal[
     "openai_images",
@@ -50,7 +60,7 @@ class ModelChoice(Model):
     provider: str = ""
     name: str = ""
     reasoning_effort: ReasoningEffort | None = None
-    max_context_tokens: int = Field(default=200_000, ge=4096)
+    max_context_tokens: int = Field(default=400_000, ge=4096)
 
 
 class SessionModelSettings(ModelChoice):
@@ -65,8 +75,8 @@ class IdleCompactionSettings(Model):
     """会话闲置后的深度摘要压缩；先执行零模型开销的冷缓存瘦身，仍超阈值时再调用摘要模型。"""
 
     enabled: bool = False
-    after_minutes: int = Field(default=50, ge=1, le=10_080)
-    min_tokens: int = Field(default=20_000, ge=0)
+    after_minutes: int = Field(default=75, ge=1, le=10_080)
+    min_tokens: int = Field(default=120_000, ge=0)
     keep_recent_turns: int = Field(default=2, ge=0, le=20)
     model: ModelChoice = Field(default_factory=ModelChoice)
     fallback_models: list[ModelChoice] = Field(default_factory=list)
@@ -75,7 +85,7 @@ class IdleCompactionSettings(Model):
 class ContextSettings(Model):
     """上下文工具入库溢写、冷缓存无损瘦身与闲时深度压缩策略。"""
 
-    tool_output_max_chars: int = Field(default=32_000, ge=1000, le=1_000_000)
+    tool_output_max_chars: int = Field(default=20_000, ge=1000, le=1_000_000)
     cache_cold_seconds: int = Field(default=3_600, ge=0, le=86_400)
     idle_compaction: IdleCompactionSettings = Field(default_factory=IdleCompactionSettings)
 
@@ -177,10 +187,10 @@ class ModelEndpoint(ProviderSettings):
     model: str = ""
     provider_name: str = ""
     reasoning_effort: ReasoningEffort | None = None
-    max_context_tokens: int = Field(default=200_000, ge=4096)
+    max_context_tokens: int = Field(default=400_000, ge=4096)
     compaction_trigger_percent: int = Field(default=COMPACTION_TRIGGER_PERCENT, ge=20, le=95)
     compaction_target_percent: int = Field(default=COMPACTION_TARGET_PERCENT, ge=10, le=79)
-    tool_output_max_chars: int = Field(default=32_000, ge=1000, le=1_000_000)
+    tool_output_max_chars: int = Field(default=20_000, ge=1000, le=1_000_000)
     cache_cold_seconds: int = Field(default=3_600, ge=0, le=86_400)
     modalities: list[Modality] = Field(default_factory=lambda: ["text", "image"])
 
@@ -220,7 +230,7 @@ class MCPSettings(Model):
     headers: dict[str, str] = Field(default_factory=dict)
     timeout: float = Field(default=600, gt=0)
     # 单个 MCP 服务暴露的工具超过该数量时自动走静态延迟代理，避免数十个 schema 撑爆上下文；0 表示关闭。
-    defer_threshold: int = Field(default=20, ge=0, le=500)
+    defer_threshold: int = Field(default=12, ge=0, le=500)
     # 即使触发自动延迟代理，仍保持常驻顶层工具列表的高频工具名称（原始名或 mcp__<srv>__<name>）。
     eager_tools: list[str] = Field(default_factory=list)
 
@@ -462,7 +472,9 @@ class HarnessSettings(Model):
                     resolved.append(endpoint)
             return self._dedupe_endpoints(resolved)
         for ep in self.session_endpoints(scope):
-            resolved.append(ep.model_copy(update={"reasoning_effort": None}))
+            resolved.append(
+                ep.model_copy(update={"reasoning_effort": compaction_reasoning_effort(ep.model)})
+            )
         return self._dedupe_endpoints(resolved)
 
     def compaction_endpoint(self, scope: ConversationScope) -> ModelEndpoint | None:
@@ -470,7 +482,8 @@ class HarnessSettings(Model):
         return endpoints[0] if endpoints else None
 
     def turn_compaction_endpoints(self, scope: ConversationScope) -> list[ModelEndpoint]:
-        """轮内摘要压缩模型链：沿用会话模型链并始终不发送思考等级。"""
+        """轮内摘要压缩模型链：沿用会话模型链，普通模型省略思考等级，带高思考后缀时显式降为 low。"""
         return [
-            ep.model_copy(update={"reasoning_effort": None}) for ep in self.session_endpoints(scope)
+            ep.model_copy(update={"reasoning_effort": compaction_reasoning_effort(ep.model)})
+            for ep in self.session_endpoints(scope)
         ]

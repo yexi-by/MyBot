@@ -56,27 +56,27 @@ provider = "default"
 name = ""
 # 思考等级未配置时不发送；按接口实际支持可选 none/minimal/low/medium/high/xhigh/max。
 # reasoning_effort = "high"
-max_context_tokens = 200000
+max_context_tokens = 400000
 modalities = ["text", "image"]
 
 # 上下文工具入库溢写与冷缓存无损瘦身策略（轮内压缩内置 80% 触发并压至约 20%）。
 [private.context]
-tool_output_max_chars = 32000
+tool_output_max_chars = 20000
 cache_cold_seconds = 3600
 
 # 闲时深度压缩：连续无活跃达到 after_minutes 且可压缩对话 >= min_tokens 时自动触发。
 [private.context.idle_compaction]
 enabled = false
-after_minutes = 50
-min_tokens = 20000
+after_minutes = 75
+min_tokens = 120000
 keep_recent_turns = 2
 fallback_models = []
 
-# 压缩模型；provider 留空时沿用会话模型链并自动关闭思考等级。
+# 压缩模型；provider 留空时沿用会话模型链并自动降思考。
 [private.context.idle_compaction.model]
 provider = ""
 name = ""
-max_context_tokens = 200000
+max_context_tokens = 400000
 
 # 后台子代理与多节点编排默认参数；model 留空时继承当前会话模型链。
 [private.subagent]
@@ -89,7 +89,7 @@ fallback_models = []
 [private.subagent.model]
 provider = ""
 name = ""
-max_context_tokens = 200000
+max_context_tokens = 400000
 
 [private.policy]
 allow_at_all = false
@@ -104,7 +104,7 @@ members = true
 
 [private.policy.parameters]
 
-# 外部 MCP 服务；可选配置 defer_threshold（默认 20，超过自动折叠为静态代理）与 eager_tools（常驻工具名列表）。
+# 外部 MCP 服务；可选配置 defer_threshold（默认 12，超过自动折叠为静态代理）与 eager_tools（常驻工具名列表）。
 [mcp]
 
 [workspace]

@@ -8,7 +8,7 @@ import copy
 import json
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from datetime import datetime, timedelta
 from typing import Literal, Never
 
@@ -51,7 +51,7 @@ from .resilience import (
     retry_after_seconds,
     retry_delay,
 )
-from .settings import ModelEndpoint
+from .settings import ModelEndpoint, compaction_reasoning_effort
 from .spill import OutputSpillStore, gate_tool_output
 
 __all__ = [
@@ -465,6 +465,7 @@ class ModelSession:
         self.coordinator: ProviderCoordinator | None = coordinator
         self.default_request_kind: Literal["model", "subagent"] = default_request_kind
         self.spill_store: OutputSpillStore = spill_store or OutputSpillStore()
+        self._session_seed: str = uuid.uuid4().hex
         self.ledger = ContextLedger(system, conversation)
         self.pending_media: list[MediaInput] = []
         self.media_limit = 50_000_000
@@ -502,6 +503,15 @@ class ModelSession:
     @property
     def version(self) -> int:
         return self.ledger.version
+
+    def cache_session_id(self) -> str:
+        """当前上下文前缀对应的稳定规范 UUID；热缓存期内恒定，改写历史后自动轮换。"""
+        return str(
+            uuid.uuid5(
+                uuid.NAMESPACE_URL,
+                f"qq-agent-harness:session:{self._session_seed}:e{self.ledger.epoch}:p{self.ledger.prunes}",
+            )
+        )
 
     @property
     def media_bytes(self) -> int:
@@ -868,6 +878,9 @@ class ModelSession:
                 resp.summary = self._summary_text(config, data)
             return resp
 
+        session_headers = (
+            {"Session-Id": self.cache_session_id()} if kind in ("model", "subagent") else None
+        )
         for retry in range(max_retries + 1):
             if kind != "idle_compaction":
                 self.request_count += 1
@@ -886,7 +899,11 @@ class ModelSession:
                     async with self.coordinator.acquire(config, kind) as lease:
                         try:
                             data = await self._post(
-                                client, config, body, on_activity=self.on_activity
+                                client,
+                                config,
+                                body,
+                                on_activity=self.on_activity,
+                                extra_headers=session_headers,
                             )
                             response = parse_and_validate(data)
                         except QuotaExhaustedError as error:
@@ -917,7 +934,13 @@ class ModelSession:
                             return response
                 else:
                     try:
-                        data = await self._post(client, config, body, on_activity=self.on_activity)
+                        data = await self._post(
+                            client,
+                            config,
+                            body,
+                            on_activity=self.on_activity,
+                            extra_headers=session_headers,
+                        )
                         response = parse_and_validate(data)
                     except QuotaExhaustedError as error:
                         self._request_event(
@@ -972,11 +995,19 @@ class ModelSession:
         body: JsonObject,
         *,
         on_activity: Callable[[], None] | None = None,
+        extra_headers: Mapping[str, str] | None = None,
     ) -> JsonObject:
         base_url = config.endpoint_base()
         endpoint = "/chat/completions" if config.protocol == "chat_completions" else "/responses"
         url = base_url + endpoint
         idle_limit = min(config.timeout, config.idle_timeout)
+        request_headers = config.request_headers()
+        if extra_headers:
+            existing_lower = {key.lower() for key in request_headers}
+            for key, value in extra_headers.items():
+                if key.lower() not in existing_lower:
+                    request_headers[key] = value
+                    existing_lower.add(key.lower())
         use_stream_opts = (
             config.protocol == "chat_completions"
             and bool(body.get("stream"))
@@ -991,7 +1022,7 @@ class ModelSession:
                     async with client.stream(
                         "POST",
                         url,
-                        headers=config.request_headers(),
+                        headers=request_headers,
                         json=wire_body,
                         timeout=config.timeout,
                     ) as response:
@@ -1196,7 +1227,7 @@ class ModelSession:
                     switched_route = True
 
                 compaction_chain = [
-                    ep.model_copy(update={"reasoning_effort": None})
+                    ep.model_copy(update={"reasoning_effort": compaction_reasoning_effort(ep.model)})
                     for ep in (candidate, *(candidates[idx + 1 :]))
                 ]
                 await self._ensure_budget(tools, compaction_endpoints=compaction_chain)
@@ -1613,7 +1644,11 @@ class ModelSession:
         summary_endpoints = (
             list(endpoints)
             if endpoints
-            else [self.settings.model_copy(update={"reasoning_effort": None})]
+            else [
+                self.settings.model_copy(
+                    update={"reasoning_effort": compaction_reasoning_effort(self.settings.model)}
+                )
+            ]
         )
 
         summary_text = ""

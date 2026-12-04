@@ -404,7 +404,7 @@ export const idleCompactionSection: SectionDef = {
       max: 10080,
       integer: true,
       unit: "分钟",
-      help: "自由调配闲置触发时长（默认 50 分钟）；例如模型前缀缓存有效期为 1 小时，可设为 50 分钟在缓存过期前触发压缩。",
+      help: "自由调配闲置触发时长（默认 75 分钟）；例如模型前缀缓存有效期约 1 小时，建议略晚于缓存失效时间触发，避免热期砸碎缓存。",
       hidden: idleOff,
     },
     {
@@ -414,7 +414,7 @@ export const idleCompactionSection: SectionDef = {
       min: 0,
       integer: true,
       unit: "token",
-      help: "扣除系统提示、知识库、工具定义与保留的近期轮次后，可压缩对话达到该阈值时触发（默认 20000；填 0 表示只要有历史就压缩）。",
+      help: "扣除系统提示、知识库、工具定义与保留的近期轮次后，可压缩对话达到该阈值时触发（默认 120000；填 0 表示只要有历史就压缩）。",
       hidden: idleOff,
     },
     {
@@ -880,7 +880,7 @@ export function defaultSessionModel(): ObjectValue {
     provider: "",
     name: "",
     reasoning_effort: null,
-    max_context_tokens: 200000,
+    max_context_tokens: 400000,
     modalities: ["text", "image"],
   };
 }
@@ -889,14 +889,14 @@ export function defaultModelChoice(): ObjectValue {
     provider: "",
     name: "",
     reasoning_effort: null,
-    max_context_tokens: 200000,
+    max_context_tokens: 400000,
   };
 }
 export function defaultIdleCompaction(): ObjectValue {
   return {
     enabled: false,
-    after_minutes: 50,
-    min_tokens: 20000,
+    after_minutes: 75,
+    min_tokens: 120000,
     keep_recent_turns: 2,
     model: defaultModelChoice(),
     fallback_models: [],
@@ -904,7 +904,7 @@ export function defaultIdleCompaction(): ObjectValue {
 }
 export function defaultContext(): ObjectValue {
   return {
-    tool_output_max_chars: 32000,
+    tool_output_max_chars: 20000,
     cache_cold_seconds: 3600,
     idle_compaction: defaultIdleCompaction(),
   };
@@ -957,7 +957,7 @@ export function defaultMcp(): ObjectValue {
     env: {},
     headers: {},
     timeout: 600,
-    defer_threshold: 20,
+    defer_threshold: 12,
     eager_tools: [],
   };
 }

@@ -668,3 +668,94 @@ async def test_many_consecutive_steps_and_media_budget_recovery_after_compaction
         assert session.media_bytes == 0
         assert session.add_media([MediaInput("image", "image/png", small_png)]) == []
         assert session.media_bytes == 150
+
+
+async def test_session_id_header_stability_rotation_and_override():
+    import uuid
+
+    seen_headers: list[tuple[bool, str | None]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        is_summary = "tools" not in body
+        seen_headers.append((is_summary, request.headers.get("session-id")))
+        if is_summary:
+            return httpx.Response(200, json=answer("chat_completions", "压缩摘要"))
+        if len(seen_headers) == 1:
+            return httpx.Response(200, json=call_answer("chat_completions", "c1"))
+        return httpx.Response(200, json=answer("chat_completions", "ok"))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        ep = ModelEndpoint(protocol="chat_completions", model="gemini-4-neon-xhigh")
+        session = ModelSession(ep, "固定人格", "第一轮", client=client)
+        other = ModelSession(ep, "固定人格", "第一轮", client=client)
+        assert session.cache_session_id() != other.cache_session_id()
+
+        # 同轮多步与跨轮热续聊保持同一规范小写 UUID
+        reply = await session.step([])
+        session.result(reply.calls[0], ToolResult.success({"payload": "大段资料" * 600}))
+        await session.step([])
+        session.end_turn("completed")
+        session.begin_turn("第二轮")
+        await session.step([])
+
+        warm_ids = [sid for _, sid in seen_headers]
+        assert warm_ids[0] is not None
+        assert warm_ids[0] == str(uuid.UUID(warm_ids[0]))
+        assert warm_ids == [warm_ids[0], warm_ids[0], warm_ids[0]]
+
+        # cold_trim 改写历史后自动轮换 Session-Id
+        changed, _, _ = session.cold_trim(idle=False)
+        assert changed
+        await session.step([])
+        post_trim_id = seen_headers[-1][1]
+        assert post_trim_id is not None and post_trim_id != warm_ids[0]
+
+        # 闲时摘要请求不带 Session-Id，压缩切换 epoch 后再次轮换
+        session.end_turn("completed")
+        await session.compact_idle(ep, keep_recent_turns=0)
+        assert seen_headers[-1] == (True, None)
+        session.begin_turn("第三轮")
+        await session.step([])
+        post_compact_id = seen_headers[-1][1]
+        assert post_compact_id is not None and post_compact_id not in (warm_ids[0], post_trim_id)
+
+        # 服务商显式配置了 session-id 时不覆盖
+        custom_ep = ModelEndpoint(
+            protocol="chat_completions",
+            model="gemini-4-neon-xhigh",
+            headers={"session-id": "custom-fixed-id"},
+        )
+        custom_session = ModelSession(custom_ep, "固定人格", "首轮", client=client)
+        await custom_session.step([])
+        assert seen_headers[-1] == (False, "custom-fixed-id")
+
+
+async def test_turn_compaction_overrides_high_reasoning_model_suffix():
+    summary_reqs: list[tuple[dict[str, object], str | None]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if "tools" not in body:
+            summary_reqs.append((body, request.headers.get("session-id")))
+            return httpx.Response(200, json=answer("chat_completions", "精简摘要"))
+        return httpx.Response(200, json=answer("chat_completions", "ok"))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        session = ModelSession(
+            ModelEndpoint(
+                protocol="chat_completions",
+                model="gemini-4-neon-xhigh",
+                reasoning_effort="xhigh",
+                max_context_tokens=4096,
+            ),
+            "固定人格",
+            "当前消息",
+            client=client,
+        )
+        session.add_background("旧群聊内容" * 3000)
+        await session.step([])
+        assert summary_reqs
+        body, sid = summary_reqs[0]
+        assert body.get("reasoning_effort") == "low"
+        assert sid is None
