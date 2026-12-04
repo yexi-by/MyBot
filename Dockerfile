@@ -1,4 +1,4 @@
-FROM node:24.22.1-bookworm-slim AS node_base
+FROM node:26-bookworm-slim AS node_base
 
 FROM node_base AS webui_build
 WORKDIR /webui
@@ -8,8 +8,8 @@ RUN pnpm install --frozen-lockfile
 COPY webui/ ./
 RUN pnpm run build
 
-FROM ghcr.io/astral-sh/uv:0.13.4 AS uv
-FROM python:3.14.8-slim-bookworm
+FROM ghcr.io/astral-sh/uv:0.13 AS uv
+FROM python:3.14-slim-bookworm
 COPY --from=uv /uv /uvx /usr/local/bin/
 COPY --from=node_base /usr/local/bin/node /usr/local/bin/node
 COPY --from=node_base /usr/local/lib/node_modules /usr/local/lib/node_modules
@@ -32,6 +32,7 @@ RUN apt-get update \
       7zip \
       ffmpeg \
       fluidsynth \
+      libatomic1 \
       libcairo2 \
       poppler-utils \
       qpdf \

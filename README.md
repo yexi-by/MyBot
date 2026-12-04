@@ -39,7 +39,7 @@
 
 ### 本地开发
 
-依赖 Python 3.14、`uv`、Node.js 24 与 `npm`。
+依赖 Python 3.14、`uv`、Node.js 26 与 `npm`。
 
 ```powershell
 uv sync --locked
@@ -53,7 +53,7 @@ uv run --locked python -m qq_agent_harness --config config/harness.toml
 
 ### 单容器部署
 
-单镜像内置后端、WebUI 静态产物与工作区工具链（Python 3.14、`uv`、Node.js 24、Git、FFmpeg、ripgrep/fd/jq、Poppler、CJK/Emoji 字体及常用数据处理/绘图库），以非特权 `1000:1000` 用户运行。
+单镜像内置后端、WebUI 静态产物与工作区工具链（Python 3.14、`uv`、Node.js 26、Git、FFmpeg、ripgrep/fd/jq、Poppler、CJK/Emoji 字体及常用数据处理/绘图库），以非特权 `1000:1000` 用户运行。
 
 ```bash
 docker build -t qq-agent-harness:1.0.0 .

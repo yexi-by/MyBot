@@ -372,7 +372,7 @@ function WorkspaceOverview() {
             <p className="muted small">
               {data.reason
                 ? data.reason
-                : "支持持久化文件读写、精确修改、全文搜索，以及 Python 3.14（uv）、Node.js 24、FFmpeg 与 Git 命令执行。"}
+                : "支持持久化文件读写、精确修改、全文搜索，以及 Python 3.14（uv）、Node.js 26、FFmpeg 与 Git 命令执行。"}
             </p>
           </div>
           <div className="row wrap">

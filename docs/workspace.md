@@ -31,7 +31,7 @@ QQ Agent Harness 采用单容器持久化共享工作区（`[workspace]`），�
 
 - **洁净环境变量**：`workspace__exec` 仅向子进程注入 `HOME`、`PATH`、`TMPDIR`、编码及显式系统代理变量，不会把宿主或进程环境中的凭据泄漏给子进程；若工作区内存在 `.venv/`，自动将其加入 `PATH` 首位。
 - **预装工具链（单镜像内置）**：
-  - 语言与包管理：Python 3.14、`uv` / `uvx`、Node.js 24、`npm` / `npx`
+  - 语言与包管理：Python 3.14、`uv` / `uvx`、Node.js 26、`npm` / `npx`
   - 命令行工具：`bash`、`git`、`rg`（ripgrep）、`fd`、`jq`、`curl`、`ffmpeg` / `ffprobe`、`pdftotext` / `pdftoppm`（poppler）、`qpdf`、`sqlite3`、`7z` / `zip` / `unzip` / `zstd`
   - 字体与排版：Noto Sans/Serif CJK（中日韩字体）、Noto Color Emoji
   - 预装全局 Python 库：`requests`、`httpx`、`beautifulsoup4`、`lxml`、`pyyaml`、`pillow`、`matplotlib`、`cairosvg`、`resvg-py`、`numpy`、`pandas`、`pypdf`、`pdfplumber`、`openpyxl`、`reportlab`、`markdown`、`qrcode`、`imageio`
