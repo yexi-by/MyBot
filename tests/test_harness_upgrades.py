@@ -818,7 +818,7 @@ async def test_skills_subagent_timer_and_console_auth(tmp_path: Path) -> None:
         assert loaded.status == "ok" and isinstance(loaded.data, dict)
         assert "放入 /tmp" in str(loaded.data["instructions"])
 
-        # 2. Subagent 异步隔离执行：剥离 qq__send_message / timer__* / subagent__*，完成后唤醒并回传 generated_media
+        # 2. Subagent 异步隔离执行：屏蔽 qq__send_message 与写定时工具，允许受控嵌套与只读 timer__list，完成后唤醒并回传 generated_media
         spawn_res = await registry.execute(
             ctx,
             "subagent__spawn",
@@ -840,9 +840,11 @@ async def test_skills_subagent_timer_and_console_auth(tmp_path: Path) -> None:
         assert "子代理已完成图表生成" in sub_wakes[-1][1]
         exposed = sub_tool_names[0]
         assert "image__mock_gen" in exposed
+        assert "subagent__spawn" in exposed
+        assert "timer__list" in exposed
         assert "qq__send_message" not in exposed
-        assert "subagent__spawn" not in exposed
         assert "timer__schedule" not in exposed
+        assert "timer__cancel" not in exposed
         await sub_manager.close()
 
         # 3. Timer 工具注册/列举/取消 + 极短延迟到期触发验证

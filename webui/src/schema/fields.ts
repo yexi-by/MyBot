@@ -809,7 +809,6 @@ export const workspaceSection: SectionDef = {
       min: 1,
       max: 32,
       integer: true,
-      restart: true,
       help: "允许同时运行的命令子进程上限；不同会话可并行执行命令。",
     },
     {

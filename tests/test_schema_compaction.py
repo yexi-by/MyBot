@@ -7,7 +7,6 @@ import pytest
 from jsonschema import Draft202012Validator, FormatChecker
 from pydantic import BaseModel
 
-from qq_agent_harness.blackboard import local_board_definitions
 from qq_agent_harness.contracts import (
     JSON_OBJECT,
     ConversationScope,
@@ -252,7 +251,6 @@ def test_all_builtin_tool_provider_schemas_are_flat_and_valid() -> None:
             registry.definition(tool_def, scope)["parameters"]
         )
     for raw in [
-        *local_board_definitions(),
         _SEARCH_TOOL_DEFINITION,
         _CALL_TOOL_DEFINITION,
         _READ_SPILL_TOOL_DEFINITION,
@@ -285,7 +283,7 @@ def test_all_builtin_tool_provider_schemas_are_flat_and_valid() -> None:
                 found.extend(find_hazards(item, f"{path}[{idx}]"))
         return found
 
-    assert len(all_defs) >= 120
+    assert len(all_defs) >= 100
     for name, params in all_defs.items():
         Draft202012Validator.check_schema(params)
         hazards = find_hazards(params)
@@ -296,16 +294,12 @@ def test_all_builtin_tool_provider_schemas_are_flat_and_valid() -> None:
     assert {"type", "text", "qq", "message_id", "workspace_path", "generated_id", "message_ids"} <= set(
         send_props  # type: ignore[arg-type]
     )
-    orch_props = all_defs["subagent__orchestrate"]["properties"]["nodes"]["items"]["properties"]  # type: ignore[index]
-    assert {"key", "task", "profile", "depends_on", "max_steps", "timeout_seconds"} <= set(
-        orch_props  # type: ignore[arg-type]
-    )
+    spawn_props = all_defs["subagent__spawn"]["properties"]  # type: ignore[index]
+    assert {"title", "task", "max_steps", "timeout_seconds"} <= set(spawn_props)  # type: ignore[arg-type]
     img_props = all_defs["image__generate"]["properties"]["images"]["items"]["properties"]  # type: ignore[index]
     assert {"message_id", "user_id", "group_avatar", "workspace_path", "generated_id"} <= set(
         img_props  # type: ignore[arg-type]
     )
-    cp_props = all_defs["board__checkpoint"]["properties"]["artifacts"]["items"]["properties"]  # type: ignore[index]
-    assert {"path", "generated_id", "kind", "description"} <= set(cp_props)  # type: ignore[arg-type]
 
 
 def test_provider_schema_handles_recursive_refs_and_non_discriminated_unions() -> None:

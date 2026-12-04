@@ -3,7 +3,8 @@
 from fastapi.testclient import TestClient
 from test_harness_core import make_store
 
-from qq_agent_harness.contracts import JsonObject
+from qq_agent_harness.contracts import ConversationScope
+from qq_agent_harness.subagent import SubagentRecord
 from qq_agent_harness.web import create_app
 
 DEPRECATED_SUBAGENT_KEYS = (
@@ -44,80 +45,73 @@ def test_removed_workflow_and_compact_routes_absent(tmp_path):
         ).status_code in (404, 405)
 
 
-def test_runtime_and_subagent_detail_project_nested_fields(tmp_path, monkeypatch):
+def test_runtime_and_subagent_detail_project_nested_fields(tmp_path):
     store = make_store(tmp_path)
     app = create_app(store.path, connect_mcp=False)
-
-    root_payload: JsonObject = {
-        "subagent_id": "sub_root",
-        "scope_key": "bot:group:10001",
-        "title": "顶层任务",
-        "parent_subagent_id": "",
-        "depth": 0,
-        "state": "running",
-        "step": 2,
-        "max_steps": 80,
-        "profile": "engineer",
-        "workflow_id": "wf_legacy",
-        "stall_warning": True,
-        "retained_bytes": 1024,
-        "artifacts": [{"kind": "file", "path": "a.txt"}],
-    }
-    child_payload: JsonObject = {
-        "subagent_id": "sub_child",
-        "scope_key": "bot:group:10001",
-        "title": "嵌套子任务",
-        "parent_subagent_id": "sub_root",
-        "depth": 1,
-        "state": "completed",
-        "step": 4,
-        "max_steps": 0,
-        "checkpoints": [{"stage": "done"}],
-        "blackboard": {"entries": []},
-    }
-    legacy_payload: JsonObject = {
-        "subagent_id": "sub_legacy",
-        "scope_key": "bot:group:10001",
-        "title": "缺省层级任务",
-        "state": "completed",
-        "step": 1,
-        "max_steps": 50,
-    }
-
-    monkeypatch.setattr(
-        app.state.subagents,
-        "snapshot",
-        lambda: [root_payload, child_payload, legacy_payload],
+    scope = ConversationScope(bot_id="bot", kind="group", peer_id="10001")
+    root = SubagentRecord(
+        id="sub_root",
+        scope=scope,
+        parent_session_id="sess_1",
+        title="顶层任务",
+        task="执行顶层分析",
+        context_hint="",
+        model=None,
+        state="running",
+        created_at=100.0,
+        started_at=100.0,
+        updated_at=101.0,
+        last_activity_at=101.0,
+        max_steps=80,
+        timeout_seconds=1800.0,
+        steps=2,
+        total_steps=2,
     )
-    monkeypatch.setattr(
-        app.state.subagents,
-        "inspect_detail",
-        lambda sub_id, since=None: (
-            {**child_payload, "task": "子任务", "version": 1, "entries": []}
-            if sub_id == "sub_child"
-            else None
-        ),
+    child = SubagentRecord(
+        id="sub_child",
+        scope=scope,
+        parent_session_id="sess_1",
+        title="嵌套子任务",
+        task="子任务",
+        context_hint="",
+        model=None,
+        state="completed",
+        created_at=102.0,
+        started_at=102.0,
+        updated_at=105.0,
+        last_activity_at=105.0,
+        max_steps=0,
+        timeout_seconds=1800.0,
+        parent_subagent_id="sub_root",
+        depth=1,
+        steps=4,
+        total_steps=4,
+        report="已完成子任务",
     )
+    app.state.subagents.records[root.id] = root
+    app.state.subagents.records[child.id] = child
 
     with TestClient(app) as client:
         runtime_resp = client.get("/api/runtime")
         assert runtime_resp.status_code == 200
         runtime = runtime_resp.json()
         assert "workflows" not in runtime
-        subs = runtime["subagents"]
-        assert len(subs) == 3
-        for item in subs:
+        subs = {item["subagent_id"]: item for item in runtime["subagents"]}
+        assert set(subs) == {"sub_root", "sub_child"}
+        for item in subs.values():
             for key in DEPRECATED_SUBAGENT_KEYS:
                 assert key not in item
-        assert subs[0]["parent_subagent_id"] == "" and subs[0]["depth"] == 0
-        assert subs[1]["parent_subagent_id"] == "sub_root" and subs[1]["depth"] == 1
-        assert subs[2]["parent_subagent_id"] == "" and subs[2]["depth"] == 0
+        assert subs["sub_root"]["parent_subagent_id"] == "" and subs["sub_root"]["depth"] == 0
+        assert subs["sub_child"]["parent_subagent_id"] == "sub_root" and subs["sub_child"]["depth"] == 1
 
         detail_resp = client.get("/api/subagents/detail", params={"id": "sub_child"})
         assert detail_resp.status_code == 200
         detail = detail_resp.json()
         assert detail["parent_subagent_id"] == "sub_root"
         assert detail["depth"] == 1
+        assert detail["report"] == "已完成子任务"
+        for key in DEPRECATED_SUBAGENT_KEYS:
+            assert key not in detail
         for key in DEPRECATED_SUBAGENT_KEYS:
             assert key not in detail
 

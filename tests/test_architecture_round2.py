@@ -1,11 +1,8 @@
 """Round 2 架构重构与缺陷闭环测试：
-1. 纠偏入队不误刷新 last_activity_at（单子代理与工作流广播）
-2. 步骤内非并发顺序工具调用的纠偏让出与安全闭合
-3. 子代理模型重试结构化日志、consecutive_retries / last_request_error 追踪与唤醒可见性
-4. workspace__exec 实时输出观测（含脱敏）、主会话前景防饿死优先级与 SUBAGENT_SCRATCH / CPU 预算隔离
-5. 服务商端点级共享 429 冷却、请求优先级并发控制与闲时压缩背压/重试封顶
-6. qq_agent_harness.subagent 子包模块化与完整向后兼容导出
-7. 控制台 Web API 工作流详情/广播纠偏与子代理实时命令/重试字段契约
+1. 步骤内非并发顺序工具调用的让出与安全闭合
+2. 子代理模型重试结构化日志、consecutive_retries / last_request_error 追踪与终止失败观测
+3. workspace__exec 实时输出观测（含脱敏）、溢写尾部 UTF-8 安全裁剪与主会话前景防饿死优先级
+4. 服务商端点级共享 429 冷却、动态并发上限与 PUT /api/config 热同步
 """
 
 import asyncio
@@ -18,10 +15,9 @@ from pathlib import Path
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from test_harness_core import Empty, FakeHub, make_store
+from test_harness_core import make_store
 from test_napcat import Bot
 from test_provider_context import answer
-from test_runtime_sessions import message, wake
 
 from qq_agent_harness.contracts import (
     ConversationScope,
@@ -30,44 +26,24 @@ from qq_agent_harness.contracts import (
     ToolContext,
     ToolDefinition,
     ToolResult,
-    json_binding,
     model_binding,
-    schema,
 )
 from qq_agent_harness.diagnostics import DiagnosticFormatter
 from qq_agent_harness.engine import ExecutionHooks, LoopGuard, execute_tool_calls
 from qq_agent_harness.providers import (
-    IDLE_COMPACTION_MAX_RETRIES,
     ModelSession,
     ProviderCoordinator,
     ToolCall,
 )
 from qq_agent_harness.registry import ToolRegistry
-from qq_agent_harness.runtime import AgentRuntime
 from qq_agent_harness.settings import (
-    IdleCompactionSettings,
-    ModelChoice,
     ModelEndpoint,
     ProviderSettings,
     WorkspaceSettings,
 )
 from qq_agent_harness.subagent import (
-    CATEGORY_LABELS,
-    MAX_MAX_STEPS,
-    MAX_TIMEOUT_SECONDS,
-    MIN_MAX_STEPS,
-    MIN_TIMEOUT_SECONDS,
-    PROFILE_SPECS,
-    SUBAGENT_SYSTEM_PREFIX,
-    OrchestrateWorkflowInput,
     SpawnSubagentInput,
-    SubagentBusyError,
     SubagentManager,
-    SubagentNotFound,
-    SubagentRecord,
-    WorkflowRecord,
-    _build_profile_filter,
-    _topological_order,
 )
 from qq_agent_harness.subagent import (
     build_tools as subagent_tools,
@@ -109,157 +85,6 @@ async def _wait_until(predicate, *, timeout: float = 4.0) -> None:
         if time.monotonic() >= deadline:
             raise TimeoutError("等待条件超时")
         await asyncio.sleep(0.01)
-
-
-# ---------------------------------------------------------------------------
-# 1. Steer enqueue must NOT refresh last_activity_at
-# ---------------------------------------------------------------------------
-
-
-async def test_steer_enqueue_does_not_reset_last_activity_or_defeat_stall_watchdog(
-    tmp_path: Path,
-) -> None:
-    store = make_store(tmp_path)
-    store.settings.providers["test"].protocol = "chat_completions"
-    store.settings.providers["test"].stream = False
-    store.settings.groups["a"].policy.categories["subagent"] = True
-    registry = ToolRegistry(lambda: store.settings)
-
-    stuck_entered = asyncio.Event()
-    release_stuck = asyncio.Event()
-
-    async def stuck_tool(_ctx: ToolContext, _args: JsonObject) -> ToolResult:
-        stuck_entered.set()
-        await release_stuck.wait()
-        return ToolResult.success({"done": True})
-
-    registry.add(
-        ToolDefinition("work__stuck", "阻塞工具", "messages", json_binding(schema(Empty), stuck_tool))
-    )
-
-    step = 0
-
-    def transport(_request: httpx.Request) -> httpx.Response:
-        nonlocal step
-        step += 1
-        if step == 1:
-            return httpx.Response(200, json=_chat_tool_calls(("c1", "work__stuck", {})))
-        return httpx.Response(200, json=answer("chat_completions", "已完成"))
-
-    wakes: list[tuple[str, str]] = []
-
-    async def on_wake(_s, _sid, _eid, etype: str, _title: str, text: str) -> bool:
-        wakes.append((etype, text))
-        return True
-
-    scope = ConversationScope(bot_id="bot", kind="group", peer_id="a")
-    ctx = ToolContext(scope=scope, turn_id="t-1", napcat=Bot())
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
-        mgr = SubagentManager(
-            lambda: store,
-            registry,
-            session_factory=lambda *args: ModelSession(*args, client=client),
-            on_wake=on_wake,
-            stall_notice_seconds=0.12,
-            watchdog_poll_seconds=0.03,
-        )
-        try:
-            rec = mgr.spawn(ctx, SpawnSubagentInput(task="测试卡死告警", title="卡死检测"))
-            await asyncio.wait_for(stuck_entered.wait(), 2.0)
-
-            # 模拟已经静默 60 秒
-            aged = time.time() - 60.0
-            rec.last_activity_at = aged
-            rec.last_stall_notice_at = aged
-
-            # 向运行中的子代理写入纠偏指令，绝不能刷新 last_activity_at
-            await mgr.send_message(rec.id, "加快进度", source="main_agent")
-            assert rec.last_activity_at == aged
-            assert rec.idle_seconds() >= 59.0
-            assert len(rec.inbox) == 1
-
-            # 看门狗仍然能够正常触发 stall_warning
-            await _wait_until(lambda: any(et == "stall_warning" for et, _ in wakes), timeout=2.0)
-
-            # 解除阻塞后，子代理真正消费 inbox 才刷新 last_activity_at
-            release_stuck.set()
-            await _wait_until(lambda: not mgr.has_active(scope.key))
-            assert rec.last_activity_at > aged
-            assert rec.state == "completed"
-        finally:
-            await mgr.close()
-
-
-async def test_workflow_broadcast_steer_does_not_refresh_last_activity_at(tmp_path: Path) -> None:
-    store = make_store(tmp_path)
-    store.settings.providers["test"].protocol = "chat_completions"
-    store.settings.providers["test"].stream = False
-    store.settings.groups["a"].policy.categories["subagent"] = True
-    registry = ToolRegistry(lambda: store.settings)
-
-    entered = asyncio.Event()
-    release = asyncio.Event()
-
-    async def slow(_ctx: ToolContext, _args: JsonObject) -> ToolResult:
-        entered.set()
-        await release.wait()
-        return ToolResult.success({"ok": True})
-
-    registry.add(
-        ToolDefinition("work__slow", "慢工具", "messages", json_binding(schema(Empty), slow))
-    )
-
-    calls = 0
-
-    def transport(_request: httpx.Request) -> httpx.Response:
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            return httpx.Response(200, json=_chat_tool_calls(("c1", "work__slow", {})))
-        return httpx.Response(200, json=answer("chat_completions", "节点完成"))
-
-    scope = ConversationScope(bot_id="bot", kind="group", peer_id="a")
-    ctx = ToolContext(scope=scope, turn_id="t-wf", napcat=Bot())
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
-        mgr = SubagentManager(
-            lambda: store,
-            registry,
-            session_factory=lambda *args: ModelSession(*args, client=client),
-        )
-        try:
-            wf = mgr.orchestrate(
-                ctx,
-                OrchestrateWorkflowInput.model_validate(
-                    {
-                        "title": "广播不刷新测试",
-                        "nodes": [
-                            {"key": "a", "task": "先执行"},
-                            {"key": "b", "task": "后执行", "depends_on": ["a"]},
-                        ],
-                    }
-                ),
-            )
-            node_a = mgr.records[wf.key_to_id["a"]]
-            node_b = mgr.records[wf.key_to_id["b"]]
-            await asyncio.wait_for(entered.wait(), 2.0)
-
-            old_a = time.time() - 120.0
-            old_b = time.time() - 120.0
-            node_a.last_activity_at = old_a
-            node_b.last_activity_at = old_b
-
-            await mgr.broadcast_workflow_steer(wf.id, "统一收敛", source="operator")
-            assert node_a.last_activity_at == old_a
-            assert node_b.last_activity_at == old_b
-            assert len(node_a.inbox) == 1 and len(node_b.inbox) == 1
-
-            release.set()
-            await _wait_until(lambda: not wf.active)
-            assert wf.state == "completed"
-        finally:
-            await mgr.close()
 
 
 # ---------------------------------------------------------------------------
@@ -360,83 +185,6 @@ async def test_execute_tool_calls_yields_between_sequential_calls_and_respects_c
         )
 
 
-async def test_subagent_mid_step_steer_preempts_remaining_sequential_tools(tmp_path: Path) -> None:
-    store = make_store(tmp_path)
-    store.settings.providers["test"].protocol = "chat_completions"
-    store.settings.providers["test"].stream = False
-    store.settings.groups["a"].policy.categories["subagent"] = True
-    registry = ToolRegistry(lambda: store.settings)
-
-    first_started = asyncio.Event()
-    release_first = asyncio.Event()
-    executed_labels: list[str] = []
-
-    async def heavy(_ctx: ToolContext, args: _LabelArg) -> ToolResult:
-        executed_labels.append(args.label)
-        if args.label == "heavy_1":
-            first_started.set()
-            await release_first.wait()
-        return ToolResult.success({"label": args.label})
-
-    registry.add(
-        ToolDefinition("work__heavy", "耗时独占", "messages", model_binding(_LabelArg, heavy))
-    )
-
-    seen_bodies: list[JsonObject] = []
-
-    def transport(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content)
-        seen_bodies.append(body)
-        if len(seen_bodies) == 1:
-            return httpx.Response(
-                200,
-                json=_chat_tool_calls(
-                    ("call-1", "work__heavy", {"label": "heavy_1"}),
-                    ("call-2", "work__heavy", {"label": "heavy_2"}),
-                    ("call-3", "work__heavy", {"label": "heavy_3"}),
-                ),
-            )
-        return httpx.Response(200, json=answer("chat_completions", "已按最新纠偏立即响应"))
-
-    scope = ConversationScope(bot_id="bot", kind="group", peer_id="a")
-    ctx = ToolContext(scope=scope, turn_id="t-preempt", napcat=Bot())
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
-        mgr = SubagentManager(
-            lambda: store,
-            registry,
-            session_factory=lambda *args: ModelSession(*args, client=client),
-        )
-        try:
-            rec = mgr.spawn(ctx, SpawnSubagentInput(task="执行三步重操作", title="顺序抢占测试"))
-            await asyncio.wait_for(first_started.wait(), 2.0)
-
-            await mgr.send_message(rec.id, "停止后续步骤，立刻改查目录 B", source="main_agent")
-            release_first.set()
-            await _wait_until(lambda: not mgr.has_active(scope.key))
-
-            # heavy_2 与 heavy_3 绝未启动
-            assert executed_labels == ["heavy_1"]
-            assert rec.state == "completed"
-            assert rec.report == "已按最新纠偏立即响应"
-            assert rec.last_tool == "work__heavy"
-
-            # 第 2 步请求体中，3 个 tool_call ID 全部合法闭合，且紧跟实时纠偏指令
-            assert len(seen_bodies) == 2
-            msgs = seen_bodies[1]["messages"]
-            assert isinstance(msgs, list)
-            tool_msgs = [m for m in msgs if isinstance(m, dict) and m.get("role") == "tool"]
-            assert [m["tool_call_id"] for m in tool_msgs] == ["call-1", "call-2", "call-3"]
-            assert json.loads(str(tool_msgs[0]["content"]))["status"] == "ok"
-            c2_payload = json.loads(str(tool_msgs[1]["content"]))
-            c3_payload = json.loads(str(tool_msgs[2]["content"]))
-            assert c2_payload["status"] == "cancelled" and "收到新纠偏指令" in c2_payload["message"]
-            assert c3_payload["status"] == "cancelled" and "收到新纠偏指令" in c3_payload["message"]
-            assert "停止后续步骤，立刻改查目录 B" in json.dumps(msgs, ensure_ascii=False)
-        finally:
-            await mgr.close()
-
-
 # ---------------------------------------------------------------------------
 # 3. Subagent model retry/error observability (logs, summary, action_summary, wakeup)
 # ---------------------------------------------------------------------------
@@ -463,7 +211,12 @@ async def test_subagent_retry_logging_and_observability_across_attempt_and_recov
             return httpx.Response(
                 429,
                 headers={"Retry-After": "0.02"},
-                json={"error": {"message": "SECRET_UPSTREAM_BODY", "code": "rate_limit_exceeded"}},
+                json={
+                    "error": {
+                        "message": "rate limited Bearer sk-secret-upstream-token-999",
+                        "code": "rate_limit_exceeded",
+                    }
+                },
             )
         if calls == 2:
             attempt2_started.set()
@@ -487,20 +240,12 @@ async def test_subagent_retry_logging_and_observability_across_attempt_and_recov
             registry,
             session_factory=lambda *args: ModelSession(*args, client=client),
             on_wake=on_wake,
-            stall_notice_seconds=0.1,
-            watchdog_poll_seconds=0.03,
         )
         try:
-            wf = mgr.orchestrate(
+            rec = mgr.spawn(
                 ctx,
-                OrchestrateWorkflowInput.model_validate(
-                    {
-                        "title": "重试可观测工作流",
-                        "nodes": [{"key": "n1", "task": "触发一次 429 重试", "profile": "researcher"}],
-                    }
-                ),
+                SpawnSubagentInput(title="重试可观测任务", task="触发一次 429 重试"),
             )
-            rec = mgr.records[wf.key_to_id["n1"]]
             await asyncio.wait_for(attempt2_started.wait(), 3.0)
 
             # attempt 已将 state 翻回 running，但 retry_count / consecutive_retries / last_request_error 必须仍清晰可见
@@ -517,24 +262,16 @@ async def test_subagent_retry_logging_and_observability_across_attempt_and_recov
             act = mgr.action_summary(scope)
             assert len(act) == 1 and isinstance(act[0], dict)
             assert act[0]["retry_count"] == 1
-            assert act[0]["consecutive_retries"] == 1
-            assert "429" in str(act[0]["last_request_error"])
-
-            # 等待停滞巡检触发，确认唤醒文本暴露重试次数与最近错误
-            await _wait_until(lambda: any(et == "stall_warning" for et, _ in wakes), timeout=2.5)
-            stall_text = next(txt for et, txt in wakes if et == "stall_warning")
-            assert "模型重试：累计 1 次" in stall_text
-            assert "当前连续重试 1 次" in stall_text
-            assert "429" in stall_text
 
             release_attempt2.set()
-            await _wait_until(lambda: not wf.active)
+            await _wait_until(lambda: not mgr.has_active(scope.key))
             assert rec.state == "completed"
             assert rec.retry_count == 1
             assert rec.consecutive_retries == 0
             assert "429" in rec.last_request_error
+            assert wakes and "重试：1 次" in wakes[-1][1]
 
-            # 验证容器结构化日志字段完整且不含上游原文泄露
+            # 验证容器结构化日志字段完整且脱敏敏感凭据
             formatter = DiagnosticFormatter()
             model_logs = [
                 json.loads(formatter.format(entry))
@@ -548,7 +285,6 @@ async def test_subagent_retry_logging_and_observability_across_attempt_and_recov
             ]
             retry_log = model_logs[0]
             assert retry_log["subagent_id"] == rec.id
-            assert retry_log["workflow_id"] == wf.id
             assert retry_log["scope_key"] == scope.key
             assert retry_log["request_kind"] == "subagent"
             assert retry_log["http_status"] == 429
@@ -557,7 +293,7 @@ async def test_subagent_retry_logging_and_observability_across_attempt_and_recov
             assert retry_log["max_retries"] == 3
             assert retry_log["attempt"] == 2
             assert retry_log["delay_seconds"] == pytest.approx(0.02)
-            assert "SECRET_UPSTREAM_BODY" not in json.dumps(model_logs)
+            assert "sk-secret-upstream-token-999" not in json.dumps(model_logs)
         finally:
             await mgr.close()
 
@@ -655,8 +391,6 @@ async def test_workspace_live_exec_inspection_scrubbed_in_subagent_inspect_and_w
             session_factory=lambda *args: ModelSession(*args, client=client),
             on_wake=on_wake,
             workspace_inspector=ws_service,
-            stall_notice_seconds=0.1,
-            watchdog_poll_seconds=0.03,
         )
         for t in subagent_tools(mgr):
             registry.add(t)
@@ -685,13 +419,6 @@ async def test_workspace_live_exec_inspection_scrubbed_in_subagent_inspect_and_w
             detail = mgr.inspect_detail(rec.id)
             assert detail is not None and isinstance(detail.get("live_execution"), dict)
             assert "SENSITIVE_INLINE_TOKEN_99999" not in json.dumps(detail)
-
-            # 3. 停滞巡检唤醒中也包含实时命令预览与输出尾部
-            await _wait_until(lambda: any(et == "stall_warning" for et, _ in wakes), timeout=2.5)
-            stall_text = next(txt for et, txt in wakes if et == "stall_warning")
-            assert "transcribe.py" in stall_text
-            assert "已完成 42%" in stall_text
-            assert "SENSITIVE_INLINE_TOKEN_99999" not in stall_text
 
             release_proc.set()
             await _wait_until(lambda: not mgr.has_active(scope.key))
@@ -832,72 +559,8 @@ async def test_workspace_main_session_priority_queue_and_starvation_protection(
     assert not svc2.is_busy and not svc2.waiting
 
 
-async def test_workspace_subagent_scratch_and_cpu_budget_isolation(tmp_path: Path) -> None:
-    ws_dir = tmp_path / "ws_iso"
-    cfg_dir = tmp_path / "cfg_iso"
-    cfg_dir.mkdir()
-    store = make_store(cfg_dir)
-    settings = WorkspaceSettings(
-        enabled=True,
-        root=str(ws_dir),
-        concurrent_executions=2,
-        command_timeout=15.0,
-    )
-    store.settings.workspace = settings
-    store.settings.groups["a"].policy.categories["workspace"] = True
-    svc = WorkspaceService(lambda: store.settings.workspace)
-    registry = ToolRegistry(lambda: store.settings)
-    for t in workspace_tools(svc):
-        registry.add(t)
-
-    scope = ConversationScope(bot_id="bot", kind="group", peer_id="a")
-    ctx_sub1 = ToolContext(
-        scope=scope, turn_id="sub_alpha", napcat=Bot(), is_subagent=True, subagent_id="sub_alpha"
-    )
-    ctx_sub2 = ToolContext(
-        scope=scope, turn_id="sub_beta", napcat=Bot(), is_subagent=True, subagent_id="sub_beta"
-    )
-    ctx_main = ToolContext(scope=scope, turn_id="turn-main", napcat=Bot(), is_subagent=False)
-
-    probe_py = (
-        "import json, os, pathlib; "
-        "sc = os.environ.get('SUBAGENT_SCRATCH'); "
-        "sc and (pathlib.Path(sc) / 'marker.txt').write_text(os.environ.get('SUBAGENT_ID', ''), encoding='utf-8'); "
-        "print(json.dumps({"
-        "'id': os.environ.get('SUBAGENT_ID'), "
-        "'scratch': sc, "
-        "'cpu': os.environ.get('SUBAGENT_CPU_BUDGET')"
-        "}))"
-    )
-    res1 = await registry.execute(ctx_sub1, "workspace__exec", {"command": f'python -c "{probe_py}"'})
-    res2 = await registry.execute(ctx_sub2, "workspace__exec", {"command": f'python -c "{probe_py}"'})
-    res_m = await registry.execute(ctx_main, "workspace__exec", {"command": f'python -c "{probe_py}"'})
-
-    assert res1.status == "ok" and isinstance(res1.data, dict)
-    assert res2.status == "ok" and isinstance(res2.data, dict)
-    assert res_m.status == "ok" and isinstance(res_m.data, dict)
-
-    out1 = json.loads(str(res1.data["output"]).strip())
-    out2 = json.loads(str(res2.data["output"]).strip())
-    out_m = json.loads(str(res_m.data["output"]).strip())
-
-    assert out1["id"] == "sub_alpha"
-    assert out2["id"] == "sub_beta"
-    assert Path(out1["scratch"]) == (ws_dir / ".scratch" / "sub_alpha").resolve()
-    assert Path(out2["scratch"]) == (ws_dir / ".scratch" / "sub_beta").resolve()
-    assert (ws_dir / ".scratch" / "sub_alpha" / "marker.txt").read_text(encoding="utf-8") == "sub_alpha"
-    assert (ws_dir / ".scratch" / "sub_beta" / "marker.txt").read_text(encoding="utf-8") == "sub_beta"
-    assert int(out1["cpu"]) >= 1 and int(out2["cpu"]) >= 1
-
-    assert out_m["id"] is None
-    assert out_m["scratch"] is None
-    assert out_m["cpu"] is None
-    assert "$SUBAGENT_SCRATCH" in SUBAGENT_SYSTEM_PREFIX
-    assert "$SUBAGENT_CPU_BUDGET" in SUBAGENT_SYSTEM_PREFIX
-
-
 # ---------------------------------------------------------------------------
-# 5. Provider shared 429 cooldown, priority concurrency limiting, & idle_compaction backpressure
+# 5. Provider shared 429 cooldown & endpoint isolation
 # ---------------------------------------------------------------------------
 
 
@@ -952,251 +615,6 @@ async def test_provider_coordinator_shared_429_cooldown_and_endpoint_isolation()
         reply_a = await task_a
         assert reply_a.text == "A_OK" and reply_b.text == "B_OK"
         assert timestamps["b"][0] - timestamps["a"][0] >= 0.20
-
-
-async def test_provider_coordinator_priority_concurrency_and_cancel_safety() -> None:
-    coord = ProviderCoordinator()
-    cfg = ProviderSettings(
-        base_url="https://limited.example/v1",
-        max_concurrent_requests=1,
-    )
-    order: list[str] = []
-    holder_entered = asyncio.Event()
-    release_holder = asyncio.Event()
-
-    async def hold() -> None:
-        async with coord.acquire(cfg, "model"):
-            holder_entered.set()
-            await release_holder.wait()
-
-    async def worker(kind: str) -> None:
-        async with coord.acquire(cfg, kind):  # type: ignore[arg-type]
-            order.append(kind)
-
-    t_hold = asyncio.create_task(hold())
-    await asyncio.wait_for(holder_entered.wait(), 2.0)
-
-    # 逆序入队，验证释放槽位后严格按 model > subagent > compaction > idle_compaction 唤醒
-    t_idle = asyncio.create_task(worker("idle_compaction"))
-    t_comp = asyncio.create_task(worker("compaction"))
-    t_sub = asyncio.create_task(worker("subagent"))
-    t_cancel = asyncio.create_task(worker("subagent"))
-    t_model = asyncio.create_task(worker("model"))
-    await _wait_until(
-        lambda: int(coord.status()["endpoints"][coord.endpoint_key(cfg)]["queued"]) == 5  # type: ignore[index]
-    )
-
-    # 取消其中一个排队等待者，不能泄漏槽位
-    t_cancel.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await t_cancel
-
-    release_holder.set()
-    await asyncio.gather(t_hold, t_idle, t_comp, t_sub, t_model)
-    assert order == ["model", "subagent", "compaction", "idle_compaction"]
-    assert coord.status()["endpoints"][coord.endpoint_key(cfg)]["active"] == 0  # type: ignore[index]
-
-
-async def test_idle_compaction_defers_during_429_cooldown_and_caps_retries(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    store = make_store(tmp_path)
-    store.settings.providers["test"].max_retries = 10
-    store.settings.groups["a"].context.idle_compaction = IdleCompactionSettings(
-        enabled=True, after_minutes=5, min_tokens=0, keep_recent_turns=0, model=ModelChoice()
-    )
-    monkeypatch.setattr("qq_agent_harness.providers.retry_delay", lambda *_: 0)
-
-    summary_attempts = 0
-
-    def respond(request: httpx.Request) -> httpx.Response:
-        nonlocal summary_attempts
-        body = json.loads(request.content)
-        if "tools" not in body:
-            summary_attempts += 1
-            return httpx.Response(429)
-        return httpx.Response(200, json=answer("responses", "TURN_OK"))
-
-    key = "bot:group:a"
-    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        runtime = AgentRuntime(
-            store,
-            ToolRegistry(lambda: store.settings),
-            FakeHub(),
-            session_factory=lambda *args: ModelSession(*args, client=client),
-        )
-        try:
-            await wake(runtime, message("hello", "a", "group", "member"))
-            ended = runtime.sessions[key].updated_at
-            endpoint = store.settings.compaction_endpoint(runtime.sessions[key].scope)
-            assert endpoint is not None
-
-            # 1. 目标服务商处于 429 冷却期：compact_idle_sessions 延后且不标记已完成压缩
-            runtime.provider_coordinator.record_rate_limit(endpoint, 30.0)
-            assert runtime.compact_idle_sessions(now=ended + 600) == []
-            assert runtime.sessions[key].idle_compacted_turn == 0
-            assert summary_attempts == 0
-
-            # 2. 冷却结束后放行闲时压缩；尽管 provider.max_retries=10，闲时压缩重试被封顶在 IDLE_COMPACTION_MAX_RETRIES
-            runtime.provider_coordinator.record_success(endpoint, time.monotonic() + 1.0)
-            assert runtime.compact_idle_sessions(now=ended + 600) == [key]
-            await asyncio.gather(*list(runtime.workers.values()))
-            assert summary_attempts == IDLE_COMPACTION_MAX_RETRIES + 1
-            assert summary_attempts < 11
-        finally:
-            await runtime.close()
-
-
-# ---------------------------------------------------------------------------
-# 6. Subagent package modularization & backward-compatible exports
-# ---------------------------------------------------------------------------
-
-
-def test_subagent_package_structure_and_backward_compatible_exports() -> None:
-    import qq_agent_harness.subagent as subagent_pkg
-    from qq_agent_harness.subagent import dag, manager, models, profiles, runner, tools
-
-    assert hasattr(subagent_pkg, "__path__")
-    assert SubagentManager is manager.SubagentManager
-    assert SubagentRecord is models.SubagentRecord
-    assert WorkflowRecord is models.WorkflowRecord
-    assert SpawnSubagentInput is models.SpawnSubagentInput
-    assert OrchestrateWorkflowInput is models.OrchestrateWorkflowInput
-    assert SubagentNotFound is models.SubagentNotFound
-    assert SubagentBusyError is models.SubagentBusyError
-    assert CATEGORY_LABELS is models.CATEGORY_LABELS
-    assert (MIN_MAX_STEPS, MAX_MAX_STEPS) == (models.MIN_MAX_STEPS, models.MAX_MAX_STEPS)
-    assert (MIN_TIMEOUT_SECONDS, MAX_TIMEOUT_SECONDS) == (
-        models.MIN_TIMEOUT_SECONDS,
-        models.MAX_TIMEOUT_SECONDS,
-    )
-    assert SUBAGENT_SYSTEM_PREFIX is profiles.SUBAGENT_SYSTEM_PREFIX
-    assert PROFILE_SPECS is profiles.PROFILE_SPECS
-    assert _build_profile_filter is profiles._build_profile_filter
-    assert _topological_order is dag._topological_order
-    assert subagent_tools is tools.build_tools
-    assert callable(runner.run_subagent)
-
-
-# ---------------------------------------------------------------------------
-# 7. Web API closure for workflow detail / broadcast steer & subagent retry/live fields
-# ---------------------------------------------------------------------------
-
-
-def test_web_api_workflow_detail_broadcast_and_subagent_observability_fields(
-    tmp_path: Path,
-) -> None:
-    cfg_dir = tmp_path / "cfg_web"
-    cfg_dir.mkdir()
-    store = make_store(cfg_dir)
-    data = store.settings.model_dump(mode="json")
-    data["groups"]["a"]["policy"]["categories"]["subagent"] = True
-    data["providers"]["test"]["protocol"] = "chat_completions"
-    data["providers"]["test"]["stream"] = False
-    store.save(data, store.last_sha)
-
-    app = create_app(store.path, connect_mcp=False)
-    # 确认 create_app 已将共享 ProviderCoordinator 与 WorkspaceService 接入 SubagentManager
-    assert app.state.subagents.provider_coordinator is app.state.runtime.provider_coordinator
-    assert app.state.subagents.workspace_inspector is app.state.workspace
-
-    entered = asyncio.Event()
-    release = asyncio.Event()
-
-    async def slow(_ctx: ToolContext, _args: JsonObject) -> ToolResult:
-        entered.set()
-        await release.wait()
-        return ToolResult.success({"ok": True})
-
-    app.state.registry.add(
-        ToolDefinition("work__hold", "挂起", "messages", json_binding(schema(Empty), slow))
-    )
-
-    with TestClient(app) as client:
-        scope = ConversationScope(bot_id="bot", kind="group", peer_id="a")
-        ctx = ToolContext(scope=scope, turn_id="t-web", napcat=Bot())
-
-        calls = 0
-
-        def transport(_request: httpx.Request) -> httpx.Response:
-            nonlocal calls
-            calls += 1
-            if calls == 1:
-                return httpx.Response(
-                    200,
-                    json=_chat_tool_calls(
-                        (
-                            "b1",
-                            "board__write",
-                            {"key": "plan", "value": {"step": 1, "items": ["x", "y"]}, "summary": "初始计划"},
-                        ),
-                        ("h1", "work__hold", {}),
-                    ),
-                )
-            return httpx.Response(200, json=answer("chat_completions", "全部完成"))
-
-        mock_client = httpx.AsyncClient(transport=httpx.MockTransport(transport))
-        app.state.runtime.session_factory = lambda *args, **kwargs: ModelSession(
-            *args, client=mock_client, **kwargs
-        )
-
-        # 通过 manager.orchestrate 启动两节点工作流（在事件循环内调用）
-        async def _start() -> str:
-            wf = app.state.subagents.orchestrate(
-                ctx,
-                OrchestrateWorkflowInput.model_validate(
-                    {
-                        "title": "前端详情验证流",
-                        "description": "验证 /api/workflows/detail 与 /api/workflows/send",
-                        "nodes": [
-                            {"key": "fetch", "task": "写入黑板并等待"},
-                            {"key": "summarize", "task": "汇总", "depends_on": ["fetch"]},
-                        ],
-                    }
-                ),
-            )
-            await asyncio.wait_for(entered.wait(), 3.0)
-            return wf.id
-
-        assert client.portal is not None
-        wf_id = client.portal.call(_start)
-        fetch_id = app.state.subagents.workflows[wf_id].key_to_id["fetch"]
-
-        # GET /api/workflows/detail 返回完整黑板值与节点依赖边
-        wf_detail_resp = client.get(f"/api/workflows/detail?id={wf_id}")
-        assert wf_detail_resp.status_code == 200
-        wf_detail = wf_detail_resp.json()
-        assert wf_detail["workflow_id"] == wf_id
-        by_key = {node["key"]: node for node in wf_detail["nodes"]}
-        assert by_key["summarize"]["depends_on"] == ["fetch"]
-        entries = wf_detail["blackboard"]["entries"]
-        assert len(entries) == 1
-        assert entries[0]["key"] == "plan"
-        assert entries[0]["value"] == {"step": 1, "items": ["x", "y"]}
-
-        # POST /api/workflows/send 广播纠偏
-        steer_resp = client.post(
-            "/api/workflows/send", json={"workflow_id": wf_id, "message": "保持简洁输出"}
-        )
-        assert steer_resp.status_code == 200
-        assert steer_resp.json()["mode"] == "broadcast_steered"
-        assert fetch_id in steer_resp.json()["affected_subagents"]
-
-        # GET /api/subagents/detail 包含重试与实时执行字段契约
-        sub_detail_resp = client.get(f"/api/subagents/detail?id={fetch_id}")
-        assert sub_detail_resp.status_code == 200
-        sub_detail = sub_detail_resp.json()
-        assert "retry_count" in sub_detail
-        assert "consecutive_retries" in sub_detail
-        assert "last_request_error" in sub_detail
-        assert "live_execution" in sub_detail
-
-        async def _finish() -> None:
-            release.set()
-            await _wait_until(lambda: not app.state.subagents.workflows[wf_id].active, timeout=4.0)
-            await mock_client.aclose()
-
-        client.portal.call(_finish)
 
 
 def test_head_tail_retainer_tail_text_handles_multibyte_utf8_boundaries() -> None:
@@ -1394,100 +812,6 @@ async def test_model_session_429_retry_honors_longer_shared_cooldown() -> None:
     assert retry_delays[0] >= 0.24
 
 
-async def test_workspace_exec_clamps_cpu_budget_on_high_core_hosts(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    ws_dir = tmp_path / "ws_cores"
-    cfg_dir = tmp_path / "cfg_cores"
-    cfg_dir.mkdir()
-    store = make_store(cfg_dir)
-    store.settings.workspace = WorkspaceSettings(
-        enabled=True, root=str(ws_dir), concurrent_executions=1, command_timeout=15.0
-    )
-    store.settings.groups["a"].policy.categories["workspace"] = True
-    svc = WorkspaceService(lambda: store.settings.workspace)
-    registry = ToolRegistry(lambda: store.settings)
-    for t in workspace_tools(svc):
-        registry.add(t)
-
-    monkeypatch.setattr("qq_agent_harness.workspace.tools.os.cpu_count", lambda: 128)
-    scope = ConversationScope(bot_id="bot", kind="group", peer_id="a")
-    ctx = ToolContext(
-        scope=scope, turn_id="sub_bigbox", napcat=Bot(), is_subagent=True, subagent_id="sub_bigbox"
-    )
-    res = await registry.execute(
-        ctx,
-        "workspace__exec",
-        {"command": 'python -c "import os; print(os.environ.get(\'SUBAGENT_CPU_BUDGET\'))"'},
-    )
-    assert res.status == "ok" and isinstance(res.data, dict)
-    assert str(res.data["output"]).strip() == "64"
-
-
-async def test_workspace_prespawn_cancel_and_inspect_gap_closed(tmp_path: Path) -> None:
-    import threading
-
-    ws_dir = tmp_path / "ws_gap"
-    ws_dir.mkdir()
-    scan_entered = threading.Event()
-    release_scan = threading.Event()
-    spawned = False
-
-    class GuardSpawner:
-        async def spawn(self, command: str, cwd: Path, env: dict[str, str]) -> RunningProcess:
-            nonlocal spawned
-            _ = (command, cwd, env)
-            spawned = True
-
-            class _Proc:
-                def output(self) -> AsyncIterator[bytes]:
-                    async def _gen() -> AsyncIterator[bytes]:
-                        yield b"should_not_run"
-
-                    return _gen()
-
-                async def wait(self) -> int:
-                    return 0
-
-                async def terminate(self) -> None:
-                    return None
-
-            return _Proc()
-
-    svc = WorkspaceService(
-        lambda: WorkspaceSettings(enabled=True, root=str(ws_dir), command_timeout=15.0),
-        spawner=GuardSpawner(),
-    )
-    ws = svc._prepared_workspace()
-    orig_check = ws.check_capacity
-
-    def slow_check(max_bytes: int, incoming_bytes: int = 0) -> int:
-        scan_entered.set()
-        release_scan.wait(timeout=3.0)
-        return orig_check(max_bytes, incoming_bytes)
-
-    ws.check_capacity = slow_check  # type: ignore[method-assign]
-
-    task = asyncio.create_task(
-        svc.execute(ExecuteRequest(command="echo slow_prep", owner="sub_prep", priority=1))
-    )
-    await _wait_until(scan_entered.is_set, timeout=2.0)
-
-    # 即使尚未注册 self.active，inspect_active 仍能看到命令，cancel 也能立即命中并阻止 spawn
-    live = svc.inspect_active("sub_prep")
-    assert len(live) == 1
-    assert live[0]["state"] == "running"
-    assert "echo slow_prep" in str(live[0]["command_preview"])
-
-    cancel_res = await svc.cancel("sub_prep")
-    assert cancel_res["cancelled"] is True
-    release_scan.set()
-    exec_res = await task
-    assert exec_res["status"] == "cancelled"
-    assert spawned is False
-    assert not svc.is_busy and not svc.waiting
-
-
 async def test_workspace_spilled_output_live_tail_and_invalid_prefix_utf8_trim(
     tmp_path: Path,
 ) -> None:
@@ -1674,93 +998,6 @@ async def test_execute_tool_calls_yield_before_first_mixed_batch_and_cancel_prec
     assert got[0][1].status == "cancelled"
     assert got[0][1].message == "本轮已停止"
     assert "收到新纠偏指令" not in got[0][1].message
-
-
-def test_subagent_compaction_retry_preserves_compacting_state_and_wakeup_shows_pending_steers(
-    tmp_path: Path,
-) -> None:
-    from qq_agent_harness.subagent.dag import format_wakeup
-    from qq_agent_harness.subagent.runner import wire_session_events
-
-    store = make_store(tmp_path)
-    registry = ToolRegistry(lambda: store.settings)
-    mgr = SubagentManager(lambda: store, registry)
-    scope = ConversationScope(bot_id="bot", kind="group", peer_id="a")
-    now = time.time()
-    rec = SubagentRecord(
-        id="sub_comp1",
-        scope=scope,
-        parent_session_id="",
-        title="压缩重试测试",
-        task="task",
-        context_hint="",
-        model=None,
-        state="compacting",
-        created_at=now,
-        started_at=now,
-        updated_at=now,
-        last_activity_at=now - 30.0,
-        max_steps=10,
-        timeout_seconds=300.0,
-        check_in_seconds=None,
-    )
-    ep = ModelEndpoint(base_url="https://example.invalid/v1", model="m1")
-    sess = ModelSession(ep, "sys", "task")
-    wire_session_events(mgr, rec, sess)
-    assert sess.on_request_event is not None
-
-    sess.on_request_event(
-        {
-            "phase": "retry",
-            "request_kind": "compaction",
-            "attempt": 2,
-            "retry": 1,
-            "max_retries": 3,
-            "delay_seconds": 1.0,
-            "http_status": 429,
-            "error_type": "http_error",
-            "reason": "模型接口返回 HTTP 429",
-        }
-    )
-    assert rec.state == "retrying"
-    assert rec.consecutive_retries == 1
-
-    sess.on_request_event(
-        {
-            "phase": "attempt",
-            "request_kind": "compaction",
-            "attempt": 2,
-            "retry": 1,
-            "max_retries": 3,
-            "delay_seconds": 0,
-            "http_status": 0,
-            "error_type": "",
-            "reason": "",
-        }
-    )
-    assert rec.state == "compacting"
-    assert rec.consecutive_retries == 1
-
-    sess.on_request_event(
-        {
-            "phase": "recovered",
-            "request_kind": "compaction",
-            "attempt": 2,
-            "retry": 1,
-            "max_retries": 3,
-            "delay_seconds": 0,
-            "http_status": 0,
-            "error_type": "",
-            "reason": "",
-        }
-    )
-    assert rec.state == "compacting"
-    assert rec.consecutive_retries == 0
-
-    rec.inbox.append(("main_agent", "尽快汇总"))
-    wakeup_text = format_wakeup(rec, "stall_warning")
-    assert "待消费纠偏：1 条" in wakeup_text
-    assert "模型重试：累计 1 次" in wakeup_text
 
 
 def test_put_api_config_syncs_provider_concurrency_limits(tmp_path: Path) -> None:

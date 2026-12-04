@@ -138,8 +138,7 @@ class SubagentManager:
     def _max_depth_for(self, scope: ConversationScope) -> int:
         if self._max_depth is not None:
             return max(0, self._max_depth)
-        raw = getattr(self.get_store().settings.conversation(scope).subagent, "max_depth", m.DEFAULT_MAX_DEPTH)
-        return max(0, raw) if isinstance(raw, int) else m.DEFAULT_MAX_DEPTH
+        return max(0, self.get_store().settings.conversation(scope).subagent.max_depth)
 
     def _emit(self, record: SubagentRecord, message: str, status: str) -> None:
         if self.on_record is not None:
@@ -195,6 +194,19 @@ class SubagentManager:
                     json.dumps({"可用技能目录": [{"名称": n, "说明": d} for n, d in skills]}, ensure_ascii=False),
                     "background",
                 )
+        if deferred_builtin := self.registry.deferred_builtin_summary(scope, tool_filter=tool_filter):
+            session.add_background(
+                json.dumps(
+                    {
+                        "按需内置工具目录": [
+                            {"分类": cat, "工具": names} for cat, names in deferred_builtin
+                        ],
+                        "说明": "调用 qq__search_tools 查看定义，再用 qq__call_tool 调用。",
+                    },
+                    ensure_ascii=False,
+                ),
+                "background",
+            )
         if deferred := self.registry.deferred_mcp_summary(scope, tool_filter=tool_filter):
             session.add_background(
                 json.dumps({"按需MCP工具目录": [{"服务": s, "工具数": c} for s, c in deferred]}, ensure_ascii=False),

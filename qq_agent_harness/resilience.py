@@ -214,16 +214,26 @@ def classify_provider_error(
 @dataclass
 class _EndpointLimiter:
     limit: int = 0
-    semaphore: asyncio.Semaphore | None = None
     active: int = 0
     queued: int = 0
     managed: bool = False
+    _wake: asyncio.Event | None = None
+
+    def notify(self) -> None:
+        if self._wake is not None:
+            self._wake.set()
+            self._wake = None
+
+    def wait_event(self) -> asyncio.Event:
+        if self._wake is None:
+            self._wake = asyncio.Event()
+        return self._wake
 
     def set_limit(self, limit: int) -> None:
         normalized = max(0, limit)
         if normalized != self.limit:
             self.limit = normalized
-            self.semaphore = asyncio.Semaphore(normalized) if normalized > 0 else None
+            self.notify()
 
 
 @dataclass
@@ -419,32 +429,24 @@ class ProviderCoordinator:
             lim.set_limit(config.max_concurrent_requests)
         state = self._route(config)
         label = f"{state.provider_name or base}/{self.model_key(config)[3] or '*'}"
-        held_sem: asyncio.Semaphore | None = None
         counted = False
         try:
             while True:
                 if (wait := self._check_cooldown(state, label)) > 0.0:
                     await asyncio.sleep(wait)
                     continue
-                if (sem := lim.semaphore) is not None:
+                if lim.limit > 0 and lim.active >= lim.limit:
+                    ev = lim.wait_event()
                     lim.queued += 1
                     try:
-                        await sem.acquire()
+                        await ev.wait()
                     finally:
                         lim.queued = max(0, lim.queued - 1)
-                    held_sem = sem
-                lim.active, counted = lim.active + 1, True
-                if (wait := self._check_cooldown(state, label)) > 0.0:
-                    lim.active, counted = max(0, lim.active - 1), False
-                    if held_sem is not None:
-                        held_sem.release()
-                        held_sem = None
-                    await asyncio.sleep(wait)
                     continue
+                lim.active, counted = lim.active + 1, True
                 break
             yield time.monotonic()
         finally:
             if counted:
                 lim.active = max(0, lim.active - 1)
-            if held_sem is not None:
-                held_sem.release()
+                lim.notify()

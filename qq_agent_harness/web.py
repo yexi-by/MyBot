@@ -56,41 +56,6 @@ SESSION_COOKIE = "qah_console_session"
 PUBLIC_API_PATHS = frozenset(
     {"/api/health", "/api/auth/status", "/api/auth/login", "/api/auth/logout"}
 )
-_DEPRECATED_SUBAGENT_FIELDS = frozenset(
-    {
-        "profile",
-        "workflow_id",
-        "node_key",
-        "depends_on",
-        "check_in_seconds",
-        "retained_bytes",
-        "progress",
-        "artifacts",
-        "checkpoints",
-        "blackboard",
-        "stall_warning",
-    }
-)
-
-
-def _project_subagent(payload: JsonObject) -> JsonObject:
-    """剔除已移除的编排/黑板/角色/停滞字段，并确保透出嵌套层级字段。"""
-    cleaned: JsonObject = {
-        key: value for key, value in payload.items() if key not in _DEPRECATED_SUBAGENT_FIELDS
-    }
-    cleaned.setdefault("parent_subagent_id", "")
-    cleaned.setdefault("depth", 0)
-    return cleaned
-
-
-def _project_subagents(items: JsonValue) -> list[JsonValue]:
-    if not isinstance(items, list):
-        return []
-    return [_project_subagent(item) for item in items if isinstance(item, dict)]
-
-
-def _project_session_summary(payload: JsonObject) -> JsonObject:
-    return {key: value for key, value in payload.items() if key not in ("idle", "idle_compaction")}
 
 
 class SaveConfig(Model):
@@ -495,20 +460,9 @@ def create_app(config_path: Path, *, connect_mcp: bool = True) -> FastAPI:
     @app.get("/api/runtime")
     async def status() -> JsonObject:
         result = runtime.snapshot()
-        result.pop("workflows", None)
-        if isinstance(raw_turns := result.get("turns"), list):
-            result["turns"] = [
-                {key: value for key, value in item.items() if key != "idle"}
-                for item in raw_turns
-                if isinstance(item, dict)
-            ]
-        if isinstance(raw_sessions := result.get("sessions"), list):
-            result["sessions"] = [
-                _project_session_summary(item) for item in raw_sessions if isinstance(item, dict)
-            ]
         result["started_at"] = started_at
         result["timers"] = timers.snapshot()
-        result["subagents"] = _project_subagents(subagents.snapshot())
+        result["subagents"] = subagents.snapshot()
         result["napcat"] = {**hub.status(), "expected_bot_id": startup.napcat.expected_bot_id}
         servers: JsonObject = {}
         for name, config in store.settings.mcp.items():
@@ -529,7 +483,7 @@ def create_app(config_path: Path, *, connect_mcp: bool = True) -> FastAPI:
         detail = subagents.inspect_detail(id, since=since)
         if detail is None:
             raise HTTPException(404, "子代理不存在或已被回收")
-        return _project_subagent(detail)
+        return detail
 
     @app.post("/api/subagents/cancel")
     async def cancel_subagent(request: CancelSubagentRequest) -> JsonObject:
@@ -638,14 +592,7 @@ def create_app(config_path: Path, *, connect_mcp: bool = True) -> FastAPI:
         detail = runtime.inspect(key, since=since, session_id=session)
         if detail is None:
             raise HTTPException(404, "会话尚未建立或已被回收")
-        cleaned = {
-            name: value
-            for name, value in detail.items()
-            if name not in ("idle", "idle_compaction", "workflows", "blackboard")
-        }
-        if "subagents" in cleaned:
-            cleaned["subagents"] = _project_subagents(cleaned["subagents"])
-        return cleaned
+        return detail
 
     @app.post("/api/sessions/reset")
     async def reset_session(request: ResetSession) -> JsonObject:
@@ -680,7 +627,7 @@ def create_app(config_path: Path, *, connect_mcp: bool = True) -> FastAPI:
     async def workspace_status() -> JsonObject:
         result = await workspace_service.status()
         if result.get("restart_required"):
-            result["configuration_notice"] = "工作区目录或并发上限已改动，重启服务后完全生效"
+            result["configuration_notice"] = "工作区目录已改动，重启服务后完全生效"
         return result
 
     @app.get("/api/workspace/files")

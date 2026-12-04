@@ -202,8 +202,7 @@ class MCPManager:
                             )
                         )
                     else:
-                        raw_proxy = getattr(config, "proxy", "")
-                        proxy = raw_proxy.strip() if isinstance(raw_proxy, str) and raw_proxy.strip() else None
+                        proxy = config.proxy.strip() or None
                         client = await stack.enter_async_context(
                             httpx.AsyncClient(
                                 headers=config.headers,
@@ -403,7 +402,7 @@ class MCPManager:
         for _, norm, *_ in raw_items:
             norm_counts[norm] = norm_counts.get(norm, 0) + 1
 
-        defer_threshold = int(getattr(config, "defer_threshold", DEFAULT_DEFER_THRESHOLD))
+        defer_threshold = config.defer_threshold
         auto_defer = defer_threshold > 0 and len(raw_items) > defer_threshold
         eager_set = {entry.strip() for entry in config.eager_tools if entry.strip()}
 

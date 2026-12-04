@@ -307,10 +307,11 @@ async def test_mcp_name_normalization_draft07_digest_diff_and_sanitized_errors()
                 raise httpx.ReadTimeout("timed out calling https://user:pass@api.example/x")
             return CallToolResult(content=[TextContent(type="text", text="ok")])
 
-    # 省略 defer_threshold 属性时默认按 40 处理（4 个工具不延迟）
-    cfg_without_threshold = cast(
-        MCPSettings, SimpleNamespace(timeout=10.0, eager_tools=[], transport="streamable_http")
+    # MCPSettings 默认 defer_threshold 为 40（4 个工具不延迟）
+    cfg_without_threshold = MCPSettings(
+        timeout=10.0, eager_tools=[], transport="streamable_http", url="https://example.invalid/mcp"
     )
+    assert cfg_without_threshold.defer_threshold == 40
     manager = MCPManager({}, registry)
     disconnected = asyncio.Event()
     await manager._refresh(

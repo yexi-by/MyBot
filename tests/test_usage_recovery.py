@@ -202,13 +202,19 @@ async def test_mcp_bad_tool_and_individual_errors_leave_other_tools_available():
             self, _name: str, arguments: JsonObject, **_options: object
         ) -> CallToolResult:
             if arguments.get("mode") == "reject":
-                raise McpError(ErrorData(code=-32602, message="PRIVATE_ERROR"))
+                raise McpError(
+                    ErrorData(code=-32602, message="bad param Bearer sk-secret-token-12345")
+                )
             if arguments.get("mode") == "timeout":
-                raise McpError(ErrorData(code=408, message="PRIVATE_ERROR"))
+                raise McpError(
+                    ErrorData(code=408, message="upstream slow Bearer sk-secret-token-12345")
+                )
             if arguments.get("mode") == "server":
-                raise McpError(ErrorData(code=-32000, message="PRIVATE_ERROR"))
+                raise McpError(
+                    ErrorData(code=-32000, message="server busy Bearer sk-secret-token-12345")
+                )
             if arguments.get("mode") == "read_timeout":
-                raise httpx.ReadTimeout("PRIVATE_ERROR")
+                raise httpx.ReadTimeout("read timed out Bearer sk-secret-token-12345")
             return CallToolResult(content=[])
 
     manager = MCPManager({}, tools)
@@ -223,9 +229,15 @@ async def test_mcp_bad_tool_and_individual_errors_leave_other_tools_available():
     )
     assert "mcp__fixture__bad" not in tools.tools
     assert manager.statuses["fixture"]["excluded_tools"]
-    for mode in ("reject", "timeout", "server", "read_timeout"):
+    for mode, hint in (
+        ("reject", "bad param"),
+        ("timeout", "upstream slow"),
+        ("server", "server busy"),
+        ("read_timeout", "read timed out"),
+    ):
         result = await tools.execute(context, "mcp__fixture__read", {"mode": mode})
-        assert result.status == "error" and "PRIVATE_ERROR" not in result.message
+        assert result.status == "error"
+        assert hint in result.message and "sk-secret-token-12345" not in result.message
         assert not disconnected.is_set()
     assert (await tools.execute(context, "mcp__fixture__read", {})).status == "ok"
 
@@ -257,7 +269,16 @@ async def test_media_selection_can_read_twenty_first_item_and_resume_page():
 
 async def test_media_refresh_has_time_after_original_url_fails():
     class ExpiredURL(MediaReader):
-        async def download(self, source: str) -> tuple[bytes, str]:
+        async def download(
+            self,
+            source: str,
+            *,
+            client: httpx.AsyncClient | None = None,
+            proxy: str | None = None,
+            timeout: float | None = None,
+            max_redirects: int = 20,
+            allow_private: bool | None = None,
+        ) -> tuple[bytes, str]:
             await asyncio.sleep(0.02)
             raise httpx.ReadTimeout("expired URL")
 

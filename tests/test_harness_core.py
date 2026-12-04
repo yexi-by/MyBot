@@ -977,7 +977,7 @@ def test_null_enum_is_rejected_without_overwriting_toml(tmp_path):
     assert store.path.read_bytes() == original
 
 
-def test_workspace_restart_required_only_for_root_or_concurrency_changes(tmp_path):
+def test_workspace_restart_required_only_for_root_changes(tmp_path):
     store = make_store(tmp_path)
     data = store.settings.model_dump(mode="json")
     data["workspace"]["enabled"] = True
@@ -988,17 +988,18 @@ def test_workspace_restart_required_only_for_root_or_concurrency_changes(tmp_pat
     with TestClient(app) as client:
         assert client.get("/api/workspace/status").json()["restart_required"] is False
         current = client.get("/api/config").json()
-        # 修改动态参数（如 max_bytes、command_timeout）立即生效，无需重启
+        # 修改动态参数（含 max_bytes、command_timeout、concurrent_executions）立即生效，无需重启
         current["config"]["workspace"]["max_bytes"] = 20_000_000
         current["config"]["workspace"]["command_timeout"] = 600
+        current["config"]["workspace"]["concurrent_executions"] = 8
         saved = client.put("/api/config", json={"config": current["config"], "sha": current["sha"]})
         assert saved.status_code == 200
         assert client.get("/api/workspace/status").json()["restart_required"] is False
         assert "workspace" not in saved.json()["meta"]["restart_sections"]
 
-        # 修改并发上限或目录路径时标记 workspace 需重启
+        # 仅修改目录路径时标记 workspace 需重启
         next_cfg = saved.json()
-        next_cfg["config"]["workspace"]["concurrent_executions"] = 8
+        next_cfg["config"]["workspace"]["root"] = str(tmp_path / "ws-b")
         updated = client.put(
             "/api/config", json={"config": next_cfg["config"], "sha": next_cfg["sha"]}
         )

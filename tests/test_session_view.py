@@ -209,7 +209,7 @@ async def test_compacted_context_shows_summary_in_place_of_original_text(protoco
         session = ModelSession(
             ModelEndpoint(protocol=protocol, model="test", max_context_tokens=4096),
             "SYSTEM",
-            "FIRST_INPUT_" * 500,
+            "FIRST_INPUT_" * 550,
             client=client,
         )
         await session.step([])

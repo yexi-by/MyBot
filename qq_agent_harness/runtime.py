@@ -867,27 +867,21 @@ class AgentRuntime:
                 )
                 retained.skills_catalog = skills
 
-        builtin_summary_fn = getattr(self.registry, "deferred_builtin_summary", None)
-        if callable(builtin_summary_fn):
-            deferred_builtin = builtin_summary_fn(scope)
-            if (
-                isinstance(deferred_builtin, list)
-                and deferred_builtin
-                and deferred_builtin != retained.deferred_builtin_catalog
-            ):
-                session.add_background(
-                    json.dumps(
-                        {
-                            "按需内置工具目录": [
-                                {"分类": cat, "工具": names} for cat, names in deferred_builtin
-                            ],
-                            "说明": "调用 qq__search_tools 查看定义，再用 qq__call_tool 调用。",
-                        },
-                        ensure_ascii=False,
-                    ),
-                    "background",
-                )
-                retained.deferred_builtin_catalog = deferred_builtin
+        deferred_builtin = self.registry.deferred_builtin_summary(scope)
+        if deferred_builtin and deferred_builtin != retained.deferred_builtin_catalog:
+            session.add_background(
+                json.dumps(
+                    {
+                        "按需内置工具目录": [
+                            {"分类": cat, "工具": names} for cat, names in deferred_builtin
+                        ],
+                        "说明": "调用 qq__search_tools 查看定义，再用 qq__call_tool 调用。",
+                    },
+                    ensure_ascii=False,
+                ),
+                "background",
+            )
+            retained.deferred_builtin_catalog = deferred_builtin
 
         deferred_mcp = self.registry.deferred_mcp_summary(scope)
         if deferred_mcp and deferred_mcp != retained.deferred_mcp_catalog:

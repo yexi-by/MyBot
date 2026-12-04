@@ -198,12 +198,10 @@ class MediaReader:
         self.settings = settings or NapCatSettings()
         self.local_roots = tuple(path.resolve() for path in local_roots)
         self.client = client
-        raw_proxy = proxy if proxy is not None else getattr(self.settings, "proxy", "")
-        self.proxy: str | None = (
-            raw_proxy.strip() if isinstance(raw_proxy, str) and raw_proxy.strip() else None
-        )
+        raw_proxy = proxy if proxy is not None else self.settings.proxy
+        self.proxy: str | None = raw_proxy.strip() or None
         self.allow_private_media_urls = bool(
-            getattr(self.settings, "allow_private_media_urls", False)
+            self.settings.allow_private_media_urls
             if allow_private_media_urls is None
             else allow_private_media_urls
         )
