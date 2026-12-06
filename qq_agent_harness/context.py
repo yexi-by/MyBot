@@ -304,6 +304,7 @@ class ContextEntry:
     payload: JsonObject
     pinned: bool = False
     pruned: bool = False
+    accepted: bool = False
     spill_ref: str | None = None
     call_id: str | None = None
     tool_name: str | None = None
@@ -792,6 +793,7 @@ class ContextLedger:
                             epoch=entry.epoch,
                             at=entry.at,
                             payload=converted_payload,
+                            accepted=entry.accepted,
                             group_id=entry.group_id,
                             media_bytes=converted_bytes,
                         )
@@ -864,6 +866,7 @@ class ContextLedger:
                             epoch=self.epoch,
                             at=entry.at,
                             payload=converted_payload,
+                            accepted=entry.accepted,
                             media_bytes=converted_bytes,
                         )
                     )
@@ -876,6 +879,7 @@ class ContextLedger:
                         epoch=self.epoch,
                         at=entry.at,
                         payload=copy.deepcopy(entry.payload),
+                        accepted=entry.accepted,
                         media_bytes=entry.media_bytes,
                     )
                 )
@@ -947,6 +951,84 @@ class ContextLedger:
                 else max(0, post_step_est - sent_body_est)
             )
             self.usage_anchor = (details.input_tokens + output_tokens, post_step_est)
+
+    @staticmethod
+    def _unload_media_entry(
+        entry: ContextEntry, *, text_type: str, reason: str | None = None
+    ) -> bool:
+        parts = entry.payload.get("content")
+        if not isinstance(parts, list):
+            return False
+        new_parts: list[JsonValue] = []
+        item_changed = False
+
+        def _placeholder(kind_label: str, kb: int, name_suffix: str = "") -> JsonObject:
+            if reason is None:
+                text = f"[历史{kind_label}{name_suffix}（约 {kb} KB）已冷缓存卸载；需要时可重新读取]"
+            else:
+                text = f"[{kind_label}{name_suffix}（约 {kb} KB）未能被模型接口解析，已卸载：{reason}]"
+            return {"type": text_type, "text": text}
+
+        for part in parts:
+            if not isinstance(part, dict):
+                new_parts.append(part)
+                continue
+            pkind = part.get("type")
+            if pkind in ("image_url", "input_image"):
+                url = part.get("image_url")
+                if isinstance(url, dict):
+                    url = url.get("url")
+                kb = max(1, _data_uri_b64_bytes(url if isinstance(url, str) else "") // 1024)
+                new_parts.append(_placeholder("图片", kb))
+                item_changed = True
+            elif pkind == "input_audio" and isinstance(aud := part.get("input_audio"), dict):
+                encoded = aud.get("data")
+                kb = max(1, _b64_bytes(encoded) // 1024) if isinstance(encoded, str) else 1
+                new_parts.append(_placeholder("音频", kb))
+                item_changed = True
+            elif pkind in ("input_file", "file"):
+                fobj = part.get("file") if pkind == "file" else part
+                fdata = fobj.get("file_data") if isinstance(fobj, dict) else None
+                fname = fobj.get("filename") if isinstance(fobj, dict) else None
+                kb = max(1, _data_uri_b64_bytes(fdata) // 1024) if isinstance(fdata, str) else 1
+                label = f" {fname}" if isinstance(fname, str) and fname else ""
+                new_parts.append(_placeholder("文件", kb, label))
+                item_changed = True
+            elif pkind in ("input_video", "video_url"):
+                url = part.get("video_url")
+                if isinstance(url, dict):
+                    url = url.get("url")
+                kb = max(1, _data_uri_b64_bytes(url if isinstance(url, str) else "") // 1024)
+                new_parts.append(_placeholder("视频", kb))
+                item_changed = True
+            else:
+                new_parts.append(part)
+        if not item_changed:
+            return False
+        entry.payload["content"] = new_parts
+        entry.pruned = True
+        entry.media_bytes = 0
+        entry.recompute_tokens()
+        return True
+
+    def mark_media_accepted(self) -> None:
+        """标记当前账本中已成功通过模型请求校验的媒体条目。"""
+        for entry in self.entries:
+            if entry.kind == "media" and not entry.accepted:
+                entry.accepted = True
+
+    def unload_unaccepted_media(self, *, protocol: str, reason: str) -> int:
+        """卸载尚未被模型接受的媒体载荷并替换为错误说明，避免坏媒体永久阻塞后续对话。"""
+        text_type = "text" if protocol == "chat_completions" else "input_text"
+        unloaded = 0
+        for entry in self.entries:
+            if entry.kind == "media" and not entry.pruned and not entry.accepted:
+                if self._unload_media_entry(entry, text_type=text_type, reason=reason):
+                    unloaded += 1
+        if unloaded:
+            self.version += 1
+            self.usage_anchor = None
+        return unloaded
 
     def cold_trim(
         self,
@@ -1033,72 +1115,8 @@ class ContextLedger:
 
             # 2. 卸载历史轮次内联媒体 base64（图片/音频/文件/视频）。
             if entry.kind == "media" and not entry.pruned:
-                parts = entry.payload.get("content")
-                if isinstance(parts, list):
-                    new_parts: list[JsonValue] = []
-                    item_changed = False
-                    for part in parts:
-                        if not isinstance(part, dict):
-                            new_parts.append(part)
-                            continue
-                        pkind = part.get("type")
-                        if pkind in ("image_url", "input_image"):
-                            url = part.get("image_url")
-                            if isinstance(url, dict):
-                                url = url.get("url")
-                            kb = max(1, _data_uri_b64_bytes(url if isinstance(url, str) else "") // 1024)
-                            new_parts.append(
-                                {
-                                    "type": text_type,
-                                    "text": f"[历史图片（约 {kb} KB）已冷缓存卸载；需要时可重新读取]",
-                                }
-                            )
-                            item_changed = True
-                        elif pkind == "input_audio" and isinstance(
-                            aud := part.get("input_audio"), dict
-                        ):
-                            encoded = aud.get("data")
-                            kb = max(1, _b64_bytes(encoded) // 1024) if isinstance(encoded, str) else 1
-                            new_parts.append(
-                                {
-                                    "type": text_type,
-                                    "text": f"[历史音频（约 {kb} KB）已冷缓存卸载；需要时可重新读取]",
-                                }
-                            )
-                            item_changed = True
-                        elif pkind in ("input_file", "file"):
-                            fobj = part.get("file") if pkind == "file" else part
-                            fdata = fobj.get("file_data") if isinstance(fobj, dict) else None
-                            fname = fobj.get("filename") if isinstance(fobj, dict) else None
-                            kb = max(1, _data_uri_b64_bytes(fdata) // 1024) if isinstance(fdata, str) else 1
-                            label = f" {fname}" if isinstance(fname, str) and fname else ""
-                            new_parts.append(
-                                {
-                                    "type": text_type,
-                                    "text": f"[历史文件{label}（约 {kb} KB）已冷缓存卸载；需要时可重新读取]",
-                                }
-                            )
-                            item_changed = True
-                        elif pkind in ("input_video", "video_url"):
-                            url = part.get("video_url")
-                            if isinstance(url, dict):
-                                url = url.get("url")
-                            kb = max(1, _data_uri_b64_bytes(url if isinstance(url, str) else "") // 1024)
-                            new_parts.append(
-                                {
-                                    "type": text_type,
-                                    "text": f"[历史视频（约 {kb} KB）已冷缓存卸载；需要时可重新读取]",
-                                }
-                            )
-                            item_changed = True
-                        else:
-                            new_parts.append(part)
-                    if item_changed:
-                        entry.payload["content"] = new_parts
-                        entry.pruned = True
-                        entry.media_bytes = 0
-                        entry.recompute_tokens()
-                        changed = True
+                if self._unload_media_entry(entry, text_type=text_type):
+                    changed = True
                 new_entries.append(entry)
                 continue
 

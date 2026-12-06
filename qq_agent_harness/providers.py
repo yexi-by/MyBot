@@ -11,11 +11,13 @@ import mimetypes
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import nullcontext
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Literal, Never
 
 import httpx
@@ -218,8 +220,56 @@ def _in_running_event_loop() -> bool:
     return True
 
 
-def _transcode_audio_to_mp3(encoded_b64: str) -> str | None:
-    """使用系统 ffmpeg 将非 wav/mp3 音频轻量转为 mp3；不可用或失败时返回 None。"""
+_SAFE_AUDIO_SUFFIX_RE = re.compile(r"^\.[a-z0-9]{1,8}$")
+
+
+def _audio_input_suffix(mime_type: str) -> str:
+    clean = mime_type.split(";", 1)[0].strip().lower()
+    if ext := _AUDIO_TRANSCODE_FALLBACK_FORMATS.get(clean):
+        return f".{ext}"
+    guessed = (mimetypes.guess_extension(clean) or "").lower()
+    return guessed if _SAFE_AUDIO_SUFFIX_RE.fullmatch(guessed) else ".audio"
+
+
+def _has_mp3_audio_frames(data: bytes) -> bool:
+    """校验 MP3 字节流在跳过 ID3 标签后至少包含一个有效 MPEG Layer III 音频帧头。"""
+    end = len(data)
+    if end >= 128 and data[-128:-125] == b"TAG":
+        end -= 128
+    offset = 0
+    while offset + 10 <= end and data[offset : offset + 3] == b"ID3":
+        size_bytes = data[offset + 6 : offset + 10]
+        if any(byte & 0x80 for byte in size_bytes):
+            break
+        tag_size = (
+            (size_bytes[0] << 21)
+            | (size_bytes[1] << 14)
+            | (size_bytes[2] << 7)
+            | size_bytes[3]
+        )
+        footer = 10 if (data[offset + 5] & 0x10) else 0
+        offset += 10 + tag_size + footer
+    if offset + 4 > end:
+        return False
+    limit = end - 3
+    pos = offset
+    while (pos := data.find(b"\xff", pos, limit)) != -1:
+        b1 = data[pos + 1]
+        b2 = data[pos + 2]
+        if (
+            (b1 & 0xE0) == 0xE0
+            and (b1 & 0x18) != 0x08
+            and (b1 & 0x06) == 0x02
+            and (b2 & 0xF0) not in (0x00, 0xF0)
+            and (b2 & 0x0C) != 0x0C
+        ):
+            return True
+        pos += 1
+    return False
+
+
+def _transcode_audio_to_mp3(encoded_b64: str, mime_type: str = "") -> str | None:
+    """使用系统 ffmpeg 经可寻址临时文件将非 wav/mp3 音频转为 mp3；不可用、失败或无有效音频帧时返回 None。"""
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         return None
@@ -230,30 +280,42 @@ def _transcode_audio_to_mp3(encoded_b64: str) -> str | None:
     if not raw:
         return None
     try:
-        proc = subprocess.run(
-            [
-                ffmpeg,
-                "-nostdin",
-                "-loglevel",
-                "error",
-                "-i",
-                "pipe:0",
-                "-f",
-                "mp3",
-                "-b:a",
-                "128k",
-                "pipe:1",
-            ],
-            input=raw,
-            capture_output=True,
-            timeout=30,
-            check=False,
-        )
+        with tempfile.TemporaryDirectory(prefix="harness-audio-") as tmpdir:
+            tmp = Path(tmpdir)
+            input_path = tmp / f"input{_audio_input_suffix(mime_type)}"
+            output_path = tmp / "output.mp3"
+            input_path.write_bytes(raw)
+            proc = subprocess.run(
+                [
+                    ffmpeg,
+                    "-nostdin",
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-i",
+                    str(input_path),
+                    "-map",
+                    "0:a:0",
+                    "-vn",
+                    "-f",
+                    "mp3",
+                    "-b:a",
+                    "128k",
+                    str(output_path),
+                ],
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+            if proc.returncode != 0 or not output_path.is_file():
+                return None
+            mp3_bytes = output_path.read_bytes()
     except OSError, subprocess.TimeoutExpired:
         return None
-    if proc.returncode != 0 or not proc.stdout:
+    if not _has_mp3_audio_frames(mp3_bytes):
         return None
-    return base64.b64encode(proc.stdout).decode("ascii")
+    return base64.b64encode(mp3_bytes).decode("ascii")
 
 
 def _default_filename_for_mime(mime_type: str) -> str:
@@ -741,7 +803,7 @@ class ModelSession:
             if mime in _AUDIO_DIRECT_FORMATS:
                 running_bytes += size
                 continue
-            transcoded = await asyncio.to_thread(_transcode_audio_to_mp3, item.base64)
+            transcoded = await asyncio.to_thread(_transcode_audio_to_mp3, item.base64, mime)
             results[idx] = transcoded
             if transcoded is not None:
                 transcoded_size = len(transcoded) * 3 // 4
@@ -797,7 +859,7 @@ class ModelSession:
                     if transcoded is not None and idx in transcoded:
                         converted = transcoded[idx]
                     elif allow_sync_transcode:
-                        converted = _transcode_audio_to_mp3(item.base64)
+                        converted = _transcode_audio_to_mp3(item.base64, mime)
                     else:
                         converted = None
                     if converted is not None:
@@ -1377,6 +1439,7 @@ class ModelSession:
         sent_body_est = 0
         tools_est = 0
         switched_route = False
+        unloaded_media_reason: str | None = None
 
         try:
             for idx, candidate in enumerate(candidates):
@@ -1404,15 +1467,33 @@ class ModelSession:
                 has_fallback = idx + 1 < len(candidates)
                 try:
                     try:
-                        data = await self._request(body, has_fallback=has_fallback)
-                    except ContextWindowExceeded:
-                        await self._compact(tools, force=True, endpoints=compaction_chain)
+                        try:
+                            data = await self._request(body, has_fallback=has_fallback)
+                        except ContextWindowExceeded:
+                            await self._compact(tools, force=True, endpoints=compaction_chain)
+                            body = self._normal_body(tools)
+                            tools_est = self._estimate_tools(tools)
+                            sent_body_est = (
+                                self.ledger.conversation_est_tokens()
+                                + tools_est
+                                + self._action_est()
+                            )
+                            data = await self._request(body, has_fallback=has_fallback)
+                    except ModelRequestError as media_err:
+                        if has_fallback or media_err.reason != "invalid_media":
+                            raise
+                        if not self.ledger.unload_unaccepted_media(
+                            protocol=self.settings.protocol,
+                            reason=str(media_err),
+                        ):
+                            raise
+                        unloaded_media_reason = str(media_err)
                         body = self._normal_body(tools)
                         tools_est = self._estimate_tools(tools)
                         sent_body_est = (
                             self.ledger.conversation_est_tokens() + tools_est + self._action_est()
                         )
-                        data = await self._request(body, has_fallback=has_fallback)
+                        data = await self._request(body, has_fallback=False)
                     break
                 except (ContextLimitError, CompactionError):
                     raise
@@ -1423,6 +1504,11 @@ class ModelSession:
                     raise
         except Exception:
             if switched_route and base_ledger is not None and base_settings is not None:
+                if unloaded_media_reason is not None:
+                    base_ledger.unload_unaccepted_media(
+                        protocol=base_settings.protocol,
+                        reason=unloaded_media_reason,
+                    )
                 self.ledger = base_ledger
                 if self.owns_client and base_settings.proxy != self.settings.proxy:
                     try:
@@ -1443,6 +1529,7 @@ class ModelSession:
         if data is None:
             raise last_error or ProviderError("没有可用的模型端点")
 
+        self.ledger.mark_media_accepted()
         reply, output = data.reply, data.output
         call_ids = [call.id for call in reply.calls]
         if len(call_ids) != len(set(call_ids)):

@@ -6,6 +6,7 @@ import asyncio
 import base64
 import copy
 import json
+import shutil
 import subprocess
 import threading
 import time
@@ -23,11 +24,17 @@ from qq_agent_harness.context import (
     ToolCall,
     estimate_tokens,
 )
-from qq_agent_harness.contracts import ConversationScope, ToolResult
+from qq_agent_harness.contracts import ConversationScope, JsonObject, ToolResult
 from qq_agent_harness.diagnostics import remote_error_metadata, sanitize_error_message
 from qq_agent_harness.engine import LoopGuard
 from qq_agent_harness.prompts import SYSTEM_RULES
-from qq_agent_harness.providers import DEFAULT_MEDIA_LIMIT, ModelSession, ProviderError
+from qq_agent_harness.providers import (
+    DEFAULT_MEDIA_LIMIT,
+    ModelSession,
+    ProviderError,
+    _has_mp3_audio_frames,
+    _transcode_audio_to_mp3,
+)
 from qq_agent_harness.resilience import (
     CircuitOpenError,
     ProviderCoordinator,
@@ -330,46 +337,158 @@ async def test_multimodal_audio_file_video_and_100mb_limit(
             }
 
 
+_VALID_MOCK_MP3 = b"ID3\x04\x00\x00\x00\x00\x00\x04test\xff\xfb\x90\x00" + b"\x00" * 64
+_HEADER_ONLY_MP3 = (
+    b"ID3\x04\x00\x00\x00\x00\x01\x06"
+    b"TXXX\x00\x00\x00\x12\x00\x00\x03major_brand\x00M4A \x00"
+    b"TXXX\x00\x00\x00\x13\x00\x00\x03minor_version\x00512\x00"
+    b"TXXX\x00\x00\x00 \x00\x00\x03compatible_brands\x00M4A isomiso2\x00"
+    b"TSSE\x00\x00\x00\x0f\x00\x00\x03Lavf59.27.100\x00" + b"\x00" * 10
+)
+_GOOGLE_INVALID_MEDIA_400: JsonObject = {
+    "error": {
+        "code": 400,
+        "message": "Unable to process input: the file or media data is empty, corrupted, or malformed.",
+        "status": "INVALID_ARGUMENT",
+        "details": [
+            {
+                "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                "reason": "INVALID_MEDIA",
+                "domain": "cloudcode-pa.googleapis.com",
+                "metadata": {"error_number": "2011"},
+            }
+        ],
+    }
+}
+
+
 def test_audio_transcode_to_mp3_with_ffmpeg(monkeypatch: pytest.MonkeyPatch) -> None:
-    mp3_bytes = b"ID3-mock-mp3"
+    seen_cmds: list[list[str]] = []
+    seen_input_bytes: list[bytes] = []
+    seen_temp_paths: list[Path] = []
+
+    def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        seen_cmds.append(cmd)
+        in_path = Path(cmd[cmd.index("-i") + 1])
+        out_path = Path(cmd[-1])
+        assert in_path.name != "pipe:0" and out_path.name != "pipe:1"
+        assert in_path.is_file()
+        seen_input_bytes.append(in_path.read_bytes())
+        seen_temp_paths.append(in_path.parent)
+        out_path.write_bytes(_VALID_MOCK_MP3)
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+
     monkeypatch.setattr("qq_agent_harness.providers.shutil.which", lambda _: "/usr/bin/ffmpeg")
-    monkeypatch.setattr(
-        "qq_agent_harness.providers.subprocess.run",
-        lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, stdout=mp3_bytes, stderr=b""),
-    )
+    monkeypatch.setattr("qq_agent_harness.providers.subprocess.run", fake_run)
     session = ModelSession(
         ModelEndpoint(protocol="responses", model="m", modalities=["text", "audio"]),
         "sys",
         "wake",
     )
     errs = session.add_media(
-        [MediaInput("audio", "audio/amr", base64.b64encode(b"amr").decode("ascii"))]
+        [MediaInput("audio", "audio/amr", base64.b64encode(b"amr-payload").decode("ascii"))]
     )
     assert errs == []
+    assert seen_input_bytes == [b"amr-payload"]
+    assert "-map" in seen_cmds[0] and "0:a:0" in seen_cmds[0] and "-vn" in seen_cmds[0]
+    assert not seen_temp_paths[0].exists()
     media_parts = session.entries[-1].payload["content"]
     assert isinstance(media_parts, list)
     assert media_parts[1] == {
         "type": "input_audio",
-        "input_audio": {"data": base64.b64encode(mp3_bytes).decode("ascii"), "format": "mp3"},
+        "input_audio": {
+            "data": base64.b64encode(_VALID_MOCK_MP3).decode("ascii"),
+            "format": "mp3",
+        },
     }
+
+
+def test_audio_transcode_rejects_header_only_mp3_and_falls_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert len(_HEADER_ONLY_MP3) == 144
+    assert not _has_mp3_audio_frames(b"")
+    assert not _has_mp3_audio_frames(_HEADER_ONLY_MP3)
+    assert not _has_mp3_audio_frames(_HEADER_ONLY_MP3 + b"TAG" + b"\x00" * 125)
+    assert not _has_mp3_audio_frames(b"\xff\xfb\x00\x00" + b"\x00" * 16)
+    assert not _has_mp3_audio_frames(b"\xff\xfb\xf0\x00" + b"\x00" * 16)
+    assert not _has_mp3_audio_frames(b"\xff\xfd\x90\x00" + b"\x00" * 16)
+    assert _has_mp3_audio_frames(_VALID_MOCK_MP3)
+    assert _has_mp3_audio_frames(b"\xff\xf3\x64\x00")
+
+    def fake_header_only(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        Path(cmd[-1]).write_bytes(_HEADER_ONLY_MP3)
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"partial file")
+
+    monkeypatch.setattr("qq_agent_harness.providers.shutil.which", lambda _: "/usr/bin/ffmpeg")
+    monkeypatch.setattr("qq_agent_harness.providers.subprocess.run", fake_header_only)
+
+    raw_b64 = base64.b64encode(b"fake-m4a").decode("ascii")
+    assert _transcode_audio_to_mp3(raw_b64, "audio/mp4") is None
+
+    ep = ModelEndpoint(protocol="chat_completions", model="m", modalities=["text", "audio"])
+    session = ModelSession(ep, "sys", "wake")
+    assert session.add_media([MediaInput("audio", "audio/mp4", raw_b64)]) == []
+    parts = session.entries[-1].payload["content"]
+    assert isinstance(parts, list)
+    assert parts[1] == {"type": "input_audio", "input_audio": {"data": raw_b64, "format": "m4a"}}
+
+    amr_errs = session.add_media([MediaInput("audio", "audio/amr", raw_b64)])
+    assert len(amr_errs) == 1 and "audio/amr" in amr_errs[0]
+
+
+def test_real_ffmpeg_transcodes_m4a_with_trailing_moov(tmp_path: Path) -> None:
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        pytest.skip("当前环境未安装 ffmpeg")
+    m4a_path = tmp_path / "trailing_moov.m4a"
+    proc = subprocess.run(
+        [
+            ffmpeg,
+            "-nostdin",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=0.3",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "64k",
+            str(m4a_path),
+        ],
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")
+    raw = m4a_path.read_bytes()
+    assert raw.find(b"mdat") < raw.find(b"moov")
+    converted = _transcode_audio_to_mp3(base64.b64encode(raw).decode("ascii"), "audio/mp4")
+    assert converted is not None
+    mp3_raw = base64.b64decode(converted)
+    assert len(mp3_raw) > 1024 and _has_mp3_audio_frames(mp3_raw)
 
 
 async def test_audio_transcode_offloaded_to_thread_in_async_paths(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    mp3_bytes = b"ID3-async-mp3"
     loop_thread = threading.get_ident()
     seen_threads: list[int] = []
 
     def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
         seen_threads.append(threading.get_ident())
-        return subprocess.CompletedProcess(cmd, 0, stdout=mp3_bytes, stderr=b"")
+        Path(cmd[-1]).write_bytes(_VALID_MOCK_MP3)
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
 
     monkeypatch.setattr("qq_agent_harness.providers.shutil.which", lambda _: "/usr/bin/ffmpeg")
     monkeypatch.setattr("qq_agent_harness.providers.subprocess.run", fake_run)
 
     amr_b64 = base64.b64encode(b"amr").decode("ascii")
-    mp3_b64 = base64.b64encode(mp3_bytes).decode("ascii")
+    mp3_b64 = base64.b64encode(_VALID_MOCK_MP3).decode("ascii")
     ep = ModelEndpoint(protocol="responses", model="m", modalities=["text", "audio"])
 
     # 1. 事件循环内误调同步 add_media 不得同步阻塞调用 subprocess.run
@@ -412,6 +531,105 @@ async def test_audio_transcode_offloaded_to_thread_in_async_paths(
             "type": "input_audio",
             "input_audio": {"data": mp3_b64, "format": "mp3"},
         }
+
+
+@pytest.mark.parametrize("protocol", ["chat_completions", "responses"])
+async def test_invalid_media_unloads_only_unaccepted_media_and_recovers(
+    protocol: str,
+) -> None:
+    good_img_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\ngood").decode("ascii")
+    bad_mp3_b64 = base64.b64encode(_HEADER_ONLY_MP3).decode("ascii")
+    ep = ModelEndpoint(
+        protocol=protocol,  # type: ignore[arg-type]
+        model="gemini-4-neon",
+        modalities=["text", "image", "audio"],
+    )
+    bodies: list[dict[str, object]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        bodies.append(body)
+        if len(bodies) == 1:
+            return httpx.Response(200, json=call_answer(protocol, "read_bad_audio"))
+        if len(bodies) == 2:
+            assert bad_mp3_b64 in json.dumps(body)
+            return httpx.Response(400, json=_GOOGLE_INVALID_MEDIA_400)
+        return httpx.Response(200, json=answer(protocol, "recovered"))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        session = ModelSession(ep, "sys", "wake", client=client)
+        assert await session.add_media_async([MediaInput("image", "image/png", good_img_b64)]) == []
+        call = (await session.step([])).calls[0]
+        img_bytes = session.media_bytes
+        assert img_bytes > 0
+
+        session.result(
+            call,
+            ToolResult.success(
+                {"media": [{"type": "audio", "mime_type": "audio/mpeg", "base64": bad_mp3_b64}]}
+            ),
+        )
+        reply = await session.step([])
+
+    assert reply.text == "recovered"
+    assert len(bodies) == 3
+    retry_dump = json.dumps(bodies[2], ensure_ascii=False)
+    assert good_img_b64 in retry_dump
+    assert bad_mp3_b64 not in retry_dump
+    assert "未能被模型接口解析，已卸载" in retry_dump
+    assert "Unable to process input" in retry_dump
+    assert session.media_bytes == img_bytes
+    media_entries = [e for e in session.entries if e.kind == "media"]
+    assert media_entries[0].accepted and not media_entries[0].pruned
+    assert media_entries[1].pruned and media_entries[1].media_bytes == 0
+
+
+async def test_invalid_media_classification_and_fallback_behavior() -> None:
+    classified = classify_provider_error(400, {}, _GOOGLE_INVALID_MEDIA_400)
+    assert classified.error_class == "permanent" and classified.reason == "invalid_media"
+
+    non_media = classify_provider_error(
+        400, {}, {"error": {"code": 400, "status": "INVALID_ARGUMENT", "message": "bad tool schema"}}
+    )
+    assert non_media.error_class == "permanent" and non_media.reason == "permanent_error"
+
+    bad_mp3_b64 = base64.b64encode(_HEADER_ONLY_MP3).decode("ascii")
+    primary = ModelEndpoint(
+        provider_name="p1",
+        protocol="chat_completions",
+        base_url="https://p1.example/v1",
+        model="m1",
+        max_retries=0,
+        modalities=["text", "audio"],
+    )
+    secondary = ModelEndpoint(
+        provider_name="p2",
+        protocol="chat_completions",
+        base_url="https://p2.example/v1",
+        model="m2",
+        max_retries=0,
+        modalities=["text", "audio"],
+    )
+    seen: list[tuple[str, bool]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        has_bad = bad_mp3_b64 in req.content.decode("utf-8")
+        seen.append((req.url.host, has_bad))
+        if has_bad:
+            return httpx.Response(400, json=_GOOGLE_INVALID_MEDIA_400)
+        return httpx.Response(503, json={"error": {"message": "upstream down"}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        session = ModelSession(primary, "sys", "wake", client=client)
+        session.fallback_endpoints = [primary, secondary]
+        assert await session.add_media_async([MediaInput("audio", "audio/mpeg", bad_mp3_b64)]) == []
+        with pytest.raises(ProviderError):
+            await session.step([])
+
+    # 主备均先携带原始媒体尝试；全部报 invalid_media 后卸载重试，且即便最终失败也已清理回滚账本中的坏媒体
+    assert seen[:3] == [("p1.example", True), ("p2.example", True), ("p2.example", False)]
+    media_entries = [e for e in session.entries if e.kind == "media"]
+    assert len(media_entries) == 1 and media_entries[0].pruned and session.media_bytes == 0
 
 
 def test_audio_and_file_token_estimation() -> None:

@@ -46,6 +46,21 @@ _OVERFLOW_PHRASES = (
     "maximum context length", "exceeds the context window", "context window exceeded",
     "input tokens exceed", "prompt is too long",
 )
+_INVALID_MEDIA_CODES = frozenset({
+    "invalid_media", "unsupported_media_type",
+    "invalid_image", "invalid_image_format", "invalid_image_url",
+    "invalid_audio", "unsupported_file",
+})
+_INVALID_MEDIA_PHRASES = (
+    "file or media data is empty",
+    "media data is empty, corrupted, or malformed",
+    "unable to process input image",
+    "could not process image",
+    "unsupported image",
+    "corrupted image",
+    "invalid audio",
+    "audio data is empty",
+)
 
 
 def sanitize_endpoint_url(url: str) -> str:
@@ -167,6 +182,29 @@ def is_context_overflow(data: JsonValue) -> bool:
     return bool(codes & _OVERFLOW_CODES) or any(p in msg[:4096].lower() for p in _OVERFLOW_PHRASES)
 
 
+def _extract_error_detail_reasons(norm_data: JsonObject) -> set[str]:
+    err = norm_data.get("error")
+    err_dict = err if isinstance(err, dict) else norm_data
+    details = err_dict.get("details")
+    if not isinstance(details, list):
+        return set()
+    return {
+        reason.strip()[:128].lower()
+        for item in details
+        if isinstance(item, dict)
+        and isinstance(reason := item.get("reason"), str)
+        and reason.strip()
+    }
+
+
+def is_invalid_media(data: JsonValue) -> bool:
+    norm_data, codes, msg = _extract_error_fields(data)
+    all_codes = codes | _extract_error_detail_reasons(norm_data)
+    return bool(all_codes & _INVALID_MEDIA_CODES) or any(
+        p in msg[:4096].lower() for p in _INVALID_MEDIA_PHRASES
+    )
+
+
 def permanent_request_error(data: JsonValue) -> bool:
     return bool(_extract_error_fields(data)[1] & (_PERMANENT_CODES | _QUOTA_CODES))
 
@@ -207,7 +245,11 @@ def classify_provider_error(
     if is_rate:
         return ClassifiedError("rate_limit_short", f"{http_prefix or '模型接口流式返回限流错误'}{suffix}", "rate_limit_exceeded", True, http_status, retry_after=capped)
     if (codes & _PERMANENT_CODES) or (400 <= http_status < 500 and http_status not in (408, 409, 429)):
-        return ClassifiedError("permanent", f"{http_prefix or '模型接口返回不可重试错误'}{suffix}", "permanent_error", False, http_status)
+        is_media_status = http_status in (400, 415, 422) or (
+            http_status == 200 and (raw_dict.get("status") == "failed" or bool(raw_dict.get("error")))
+        )
+        reason = "invalid_media" if is_media_status and is_invalid_media(payload) else "permanent_error"
+        return ClassifiedError("permanent", f"{http_prefix or '模型接口返回不可重试错误'}{suffix}", reason, False, http_status)
     return ClassifiedError("transient", f"{http_prefix or '模型接口返回失败结果'}{suffix}", "http_error" if http_prefix else "failed_response", True, http_status, retry_after=capped)
 
 
