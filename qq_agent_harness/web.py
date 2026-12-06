@@ -18,7 +18,7 @@ from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import Field, ValidationError
+from pydantic import Field, ValidationError, field_validator
 
 from .configuration import ConfigError, ConfigStore, ConflictError
 from .contracts import JSON_OBJECT, ConversationScope, JsonObject, JsonValue, Model, ToolResult
@@ -31,6 +31,7 @@ from .napcat import build_tools as napcat_tools
 from .napcat.tools import CATEGORY_LABELS as NAPCAT_CATEGORIES
 from .registry import ToolRegistry
 from .runtime import AgentRuntime, SessionBusy
+from .settings import validate_subagent_timeout
 from .skills import CATEGORY_LABELS as SKILLS_CATEGORIES
 from .skills import build_tools as skills_tools
 from .subagent import CATEGORY_LABELS as SUBAGENT_CATEGORIES
@@ -114,6 +115,11 @@ class SendSubagentRequest(Model):
     timeout_seconds: float | None = Field(
         default=None, ge=MIN_TIMEOUT_SECONDS, le=MAX_TIMEOUT_SECONDS
     )
+
+    @field_validator("timeout_seconds")
+    @classmethod
+    def _check_timeout(cls, value: float | None) -> float | None:
+        return None if value is None else validate_subagent_timeout(value)
 
 
 class PreviewImageRequest(Model):

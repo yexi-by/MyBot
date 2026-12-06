@@ -37,8 +37,8 @@ const results: Record<string, Label> = {
   failed: { text: "失败", tone: "danger" },
   unknown: { text: "结果未知", tone: "warning" },
   cancelled: { text: "已停止", tone: "neutral" },
-  limit: { text: "达到上限", tone: "warning" },
-  step_limit: { text: "达步数上限", tone: "warning" },
+  limit: { text: "步数提醒", tone: "warning" },
+  step_limit: { text: "步数提醒", tone: "warning" },
   timeout: { text: "超时", tone: "warning" },
   reset: { text: "已重置", tone: "neutral" },
 };
@@ -51,8 +51,6 @@ const subagentStates: Record<string, Label> = {
   retrying: { text: "等待重试", tone: "warning" },
   compacting: { text: "压缩中", tone: "warning" },
   completed: { text: "已完成", tone: "success" },
-  step_limit: { text: "步数已满", tone: "warning" },
-  timeout: { text: "已超时", tone: "warning" },
   failed: { text: "运行失败", tone: "danger" },
   cancelled: { text: "已停止", tone: "neutral" },
 };

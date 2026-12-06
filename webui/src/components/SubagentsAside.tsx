@@ -166,10 +166,11 @@ function AsideSubagentCard({
   const retryCount = item.retry_count ?? 0;
   const consecRetries = item.consecutive_retries ?? 0;
   const showMeter = executing && item.max_steps > 0;
+  const thresholdNotified = executing && Boolean(item.timeout_notice_sent || item.step_notice_sent);
   const meterTone: Tone =
     item.state === "failed"
       ? "danger"
-      : item.state === "retrying" || item.state === "timeout" || item.state === "step_limit"
+      : item.state === "retrying" || thresholdNotified
         ? "warning"
         : item.state === "completed"
           ? "success"
@@ -235,6 +236,8 @@ function AsideSubagentCard({
 
       <div className="aside-sub-badges">
         <Badge tone={st.tone}>{st.text}</Badge>
+        {executing && item.timeout_notice_sent && <Badge tone="warning">超时已提醒</Badge>}
+        {executing && item.step_notice_sent && <Badge tone="warning">步数已提醒</Badge>}
         {item.depth > 0 && <span className="aside-tag aside-depth-tag num">L{item.depth}</span>}
         {(consecRetries > 0 || retryCount > 0) && (
           <Badge tone="warning">

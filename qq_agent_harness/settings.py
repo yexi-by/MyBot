@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import Field, JsonValue, model_validator
+from pydantic import Field, JsonValue, field_validator, model_validator
 
 from .contracts import ConversationScope, Model
 
@@ -100,15 +100,27 @@ class ContextSettings(Model):
         return self
 
 
+def validate_subagent_timeout(value: float) -> float:
+    """子代理超时提醒阈值：0 表示关闭提醒，非 0 须不小于 30 秒。"""
+    if 0 < value < 30.0:
+        raise ValueError("子代理超时提醒阈值须为 0（关闭）或不小于 30 秒")
+    return value
+
+
 class SubagentSettings(Model):
     """子代理专属模型、回落链与并发调度参数；model 留空时继承当前会话模型。"""
 
     model: ModelChoice = Field(default_factory=ModelChoice)
     fallback_models: list[ModelChoice] = Field(default_factory=list)
     max_active: int = Field(default=8, ge=1, le=32)
-    default_max_steps: int = Field(default=80, ge=0, le=500)
-    default_timeout_seconds: float = Field(default=1800.0, ge=30.0, le=14400.0)
+    default_max_steps: int = Field(default=80, ge=0, le=10_000)
+    default_timeout_seconds: float = Field(default=1800.0, ge=0.0, le=86_400.0)
     max_depth: int = Field(default=2, ge=0, le=5)
+
+    @field_validator("default_timeout_seconds")
+    @classmethod
+    def _check_default_timeout(cls, value: float) -> float:
+        return validate_subagent_timeout(value)
 
     @model_validator(mode="before")
     @classmethod

@@ -93,7 +93,8 @@ def build_tools(manager: SubagentManager) -> list[ToolDefinition]:
 
     return [
         ToolDefinition(
-            "subagent__spawn", "在后台启动独立上下文的子代理，立即返回 subagent_id；完成后自动回传结果。",
+            "subagent__spawn",
+            "在后台启动独立上下文的子代理，立即返回 subagent_id；完成后自动回传结果。到达步数或超时阈值时仅提醒主控而不强制终止。",
             "subagent", model_binding(SpawnSubagentInput, spawn_tool), title="启动后台子代理",
         ),
         ToolDefinition(
@@ -105,7 +106,8 @@ def build_tools(manager: SubagentManager) -> list[ToolDefinition]:
             "subagent", model_binding(InspectSubagentInput, inspect_tool), concurrency_safe=True, title="查看子代理详情",
         ),
         ToolDefinition(
-            "subagent__send", "向同会话子代理发消息：运行中在当前工具批结束后注入；已结束时在原上下文续跑。",
+            "subagent__send",
+            "向同会话子代理发消息：运行中在当前工具批结束后注入（并可重设提醒阈值）；已结束时在原上下文续跑。",
             "subagent", model_binding(SendSubagentInput, send_tool), title="发送消息或续跑子代理",
         ),
         ToolDefinition(

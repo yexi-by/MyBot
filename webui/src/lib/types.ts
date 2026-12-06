@@ -136,8 +136,6 @@ export type SubagentState =
   | "retrying"
   | "compacting"
   | "completed"
-  | "step_limit"
-  | "timeout"
   | "failed"
   | "cancelled";
 export interface QueuedSteer {
@@ -167,7 +165,7 @@ export interface SubagentSummary {
   turns: number;
   step: number;
   total_steps: number;
-  /** 0 表示不限步数。 */
+  /** 0 表示关闭步数提醒。 */
   max_steps: number;
   created_at: number;
   started_at: number;
@@ -176,7 +174,10 @@ export interface SubagentSummary {
   last_activity_at: number;
   elapsed_seconds: number;
   idle_seconds: number;
+  /** 0 表示关闭超时提醒。 */
   timeout_seconds: number;
+  step_notice_sent?: boolean;
+  timeout_notice_sent?: boolean;
   current_tool: string;
   current_tool_started_at: number | null;
   last_tool: string;

@@ -67,11 +67,23 @@ _CANCEL_REASONS = {
 }
 _TERMINAL_LABELS = {
     "completed": "已完成",
-    "step_limit": "达步数上限并输出汇报",
-    "timeout": "运行超时已停止",
     "failed": "运行失败",
     "cancelled": "已停止",
 }
+
+
+def _unconsumed_child_event(child: SubagentRecord, child_text: str) -> str | None:
+    if not child_text.startswith(f"[子代理 {child.id}（"):
+        return None
+    if child.state in ("completed", "failed"):
+        return child.state
+    if child.active:
+        first_line = child_text.splitlines()[0]
+        if first_line.endswith(f"{m._EVENT_LABELS['timeout']}]"):
+            return "timeout"
+        if first_line.endswith(f"{m._EVENT_LABELS['step_limit']}]"):
+            return "step_limit"
+    return None
 
 
 def subagent_tool_filter(*, depth: int, max_depth: int) -> Callable[[ToolDefinition], bool]:
@@ -125,7 +137,6 @@ class SubagentManager:
         self._max_depth = max_depth
         self.max_retained = max(0, max_retained)
         self.records: OrderedDict[str, SubagentRecord] = OrderedDict()
-        self._wrapping_up: set[str] = set()
         self.closed = False
 
     def _scope_limit(self, scope: ConversationScope) -> int:
@@ -157,7 +168,54 @@ class SubagentManager:
         session.coordinator = self.provider_coordinator
         session.media_limit = store.settings.napcat.media_max_bytes
 
+    def _cancel_timeout_watch(self, record: SubagentRecord) -> None:
+        watch = record.timeout_watch_handle
+        record.timeout_watch_handle = None
+        if watch is not None and not watch.done() and watch is not asyncio.current_task():
+            watch.cancel()
+
+    def _arm_timeout_watch(self, record: SubagentRecord, generation: int, delay: float) -> None:
+        self._cancel_timeout_watch(record)
+        if delay <= 0 or self.closed or record.cancel_requested:
+            return
+
+        async def _watch() -> None:
+            try:
+                await asyncio.sleep(delay)
+                if (
+                    self.closed
+                    or record.run_generation != generation
+                    or not record.executing
+                    or record.cancel_requested
+                    or record.timeout_seconds <= 0
+                    or record.timeout_notice_sent
+                ):
+                    return
+                record.timeout_notice_sent = True
+                record.updated_at = time.time()
+                self._emit(
+                    record,
+                    f"子代理「{record.title}」（{record.id}）运行超过 {m._fmt_seconds(record.timeout_seconds)} 秒阈值，已提醒主控（继续运行）",
+                    "timeout",
+                )
+                await self._notify_controller(record, "timeout")
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                logger.error(
+                    "subagent_timeout_watch_failed id=%s scope=%s",
+                    record.id,
+                    record.scope.key,
+                    exc_info=True,
+                )
+            finally:
+                if record.timeout_watch_handle is asyncio.current_task():
+                    record.timeout_watch_handle = None
+
+        record.timeout_watch_handle = asyncio.create_task(_watch())
+
     def _finalize_unstarted(self, record: SubagentRecord, state: SubagentState, error: str = "") -> None:
+        self._cancel_timeout_watch(record)
         record.state, record.error = state, error
         record.finished_at = record.updated_at = time.time()
         record.current_tool, record.current_tool_started_at, record.task_handle = "", None, None
@@ -346,12 +404,21 @@ class SubagentManager:
         label = m._source_label(source, sender_id)
         if record.active:
             record.inbox.append((source, sender_id, text))
+            if extra_steps is not None:
+                record.max_steps = 0 if extra_steps == 0 else record.steps + extra_steps
+                record.step_notice_sent = False
+            if timeout_seconds is not None:
+                record.timeout_seconds = timeout_seconds
+                record.timeout_notice_sent = False
+                if record.executing:
+                    self._arm_timeout_watch(record, record.run_generation, timeout_seconds)
             record.updated_at = time.time()
             self.records.move_to_end(record.id)
             self._emit(record, f"向子代理「{record.title}」发送消息（{label}）", "running")
             return {
                 "subagent_id": record.id, "title": record.title,
                 "mode": "steered", "state": record.state, "queued_messages": len(record.inbox),
+                "max_steps": record.max_steps, "timeout_seconds": record.timeout_seconds,
             }
         if record.model is None:
             raise SubagentBusyError("该子代理上下文已释放，无法续跑")
@@ -375,6 +442,8 @@ class SubagentManager:
             )
         )
         record.steps = record.retry_count = record.consecutive_retries = 0
+        record.step_notice_sent = record.timeout_notice_sent = False
+        self._cancel_timeout_watch(record)
         record.max_steps = extra_steps if extra_steps is not None else conv.subagent.default_max_steps
         if timeout_seconds is not None:
             record.timeout_seconds = timeout_seconds
@@ -421,6 +490,7 @@ class SubagentManager:
         if suppress_wake:
             record.suppress_wake = True
         record.error = reason.strip() or _CANCEL_REASONS.get(source, record.error)
+        self._cancel_timeout_watch(record)
         if (task := record.task_handle) is not None:
             task.cancel()
             with suppress(asyncio.CancelledError):
@@ -555,63 +625,63 @@ class SubagentManager:
             )
             session.on_fallback = on_fallback
 
+        record.step_notice_sent = False
+        record.timeout_notice_sent = False
+        self._arm_timeout_watch(record, generation, record.timeout_seconds)
         try:
-            async with asyncio.timeout(record.timeout_seconds):
-                finished = False
-                while record.max_steps == 0 or record.steps < record.max_steps:
-                    if reason := self._policy_alive(record):
-                        outcome, finished = "cancelled", True
-                        if reason != "cancelled":
-                            record.error = reason
-                        break
-                    if drain_inbox():
-                        loop_guard.reset()
-                    record.steps += 1
-                    record.total_steps += 1
-                    record.touch()
-                    sync_state()
-                    tf = subagent_tool_filter(depth=record.depth, max_depth=self._max_depth_for(record.scope))
-                    refresh_fallback()
-                    reply = await session.step(self.registry.definitions(child_ctx, tool_filter=tf))
-                    record.consecutive_retries = 0
-                    record.touch()
-                    if not reply.calls:
-                        if not record.cancel_requested and record.inbox:
-                            continue
-                        record.report, outcome, finished = reply.text.strip(), "completed", True
-                        break
-                    # 不设 should_yield：运行中插话在当前工具批完整结束后自然注入。
-                    hooks = ExecutionHooks(
-                        is_cancelled=lambda: record.cancel_requested or self.closed,
-                        on_result=on_result, tool_filter=tf,
-                        on_batch_start=lambda b: set_tool(
-                            resolve_call_target(b[0])[0] if len(b) == 1
-                            else f"{resolve_call_target(b[0])[0]} 等 {len(b)} 项"
-                        ),
-                        on_batch_end=lambda _b: set_tool(""),
-                        on_exclusive_start=on_excl_start, on_exclusive_end=on_excl_end,
-                        raise_on_cancel=True,
-                        denied_message="子代理不允许调用该工具（对外发送或群管写入请交回主会话）",
+            while True:
+                if reason := self._policy_alive(record):
+                    outcome = "cancelled"
+                    if reason != "cancelled":
+                        record.error = reason
+                    break
+                if drain_inbox():
+                    loop_guard.reset()
+                if (
+                    record.max_steps > 0
+                    and record.steps >= record.max_steps
+                    and not record.step_notice_sent
+                ):
+                    record.step_notice_sent = True
+                    record.updated_at = time.time()
+                    self._emit(
+                        record,
+                        f"子代理「{record.title}」（{record.id}）已达 {record.max_steps} 步阈值，已提醒主控（继续运行）",
+                        "limit",
                     )
-                    await execute_tool_calls(
-                        reply.calls, registry=self.registry, context=child_ctx,
-                        loop_guard=loop_guard, hooks=hooks,
-                        max_parallel=m.MAX_PARALLEL_READ_TOOLS, executed=executed,
-                    )
-                if not finished and not record.cancel_requested and not self.closed:
-                    drain_inbox()
-                    self._wrapping_up.add(record.id)
-                    session.add_notice(f"已达步数上限（{record.max_steps} 步），请汇总当前结果与未完成项。")
-                    sync_state()
-                    refresh_fallback()
-                    record.report = (await session.step([])).text.strip()
-                    record.consecutive_retries = 0
-                    record.touch()
-                    outcome = "step_limit"
-        except TimeoutError:
-            outcome = "cancelled" if record.cancel_requested else "timeout"
-            if outcome == "timeout":
-                record.error = f"子代理运行超过 {int(record.timeout_seconds)} 秒上限已停止"
+                    await self._notify_controller(record, "step_limit")
+                record.steps += 1
+                record.total_steps += 1
+                record.touch()
+                sync_state()
+                tf = subagent_tool_filter(depth=record.depth, max_depth=self._max_depth_for(record.scope))
+                refresh_fallback()
+                reply = await session.step(self.registry.definitions(child_ctx, tool_filter=tf))
+                record.consecutive_retries = 0
+                record.touch()
+                if not reply.calls:
+                    if not record.cancel_requested and record.inbox:
+                        continue
+                    record.report, outcome = reply.text.strip(), "completed"
+                    break
+                # 不设 should_yield：运行中插话在当前工具批完整结束后自然注入。
+                hooks = ExecutionHooks(
+                    is_cancelled=lambda: record.cancel_requested or self.closed,
+                    on_result=on_result, tool_filter=tf,
+                    on_batch_start=lambda b: set_tool(
+                        resolve_call_target(b[0])[0] if len(b) == 1
+                        else f"{resolve_call_target(b[0])[0]} 等 {len(b)} 项"
+                    ),
+                    on_batch_end=lambda _b: set_tool(""),
+                    on_exclusive_start=on_excl_start, on_exclusive_end=on_excl_end,
+                    raise_on_cancel=True,
+                    denied_message="子代理不允许调用该工具（对外发送或群管写入请交回主会话）",
+                )
+                await execute_tool_calls(
+                    reply.calls, registry=self.registry, context=child_ctx,
+                    loop_guard=loop_guard, hooks=hooks,
+                    max_parallel=m.MAX_PARALLEL_READ_TOOLS, executed=executed,
+                )
         except asyncio.CancelledError:
             outcome = "cancelled"
         except (ContextLimitError, CompactionError, ProviderError) as exc:
@@ -620,6 +690,7 @@ class SubagentManager:
             outcome, record.error = "failed", f"子代理运行发生 {type(exc).__name__}"
             logger.error("subagent_failed id=%s scope=%s", record.id, record.scope.key, exc_info=True)
         finally:
+            self._cancel_timeout_watch(record)
             record.current_tool, record.current_tool_started_at = "", None
             self._sync_media(record, child_ctx, synced_media)
             record.finished_at = record.updated_at = time.time()
@@ -627,14 +698,13 @@ class SubagentManager:
             sync_state()
             session.end_turn(outcome, interrupted_call)
             session.on_context_event = session.on_request_event = session.on_activity = None
-            self._wrapping_up.discard(record.id)
             unconsumed_children = tuple(
                 (sid, txt) for src, sid, txt in record.inbox if src == "subagent"
             )
             record.inbox.clear()
             record.task_handle = None
             self.records.move_to_end(record.id)
-            act = "error" if outcome == "failed" else "limit" if outcome == "step_limit" else outcome
+            act = "error" if outcome == "failed" else outcome
             self._emit(record, f"子代理「{record.title}」（{record.id}）{_TERMINAL_LABELS[outcome]}", act)
 
         if record.run_generation == generation and not self.closed:
@@ -676,15 +746,33 @@ class SubagentManager:
             if attached and gid not in record.generated_ids:
                 record.generated_ids.append(gid)
 
-    async def _deliver_wake(self, record: SubagentRecord, text: str) -> None:
+    async def _deliver_wake(
+        self,
+        record: SubagentRecord,
+        text: str,
+        *,
+        event_type: str | None = None,
+    ) -> None:
         if self.on_wake is None or self.closed or record.suppress_wake:
             return
+        ev = event_type or record.state
         record.event_seq += 1
-        eid = f"{record.id}:{record.run_generation}:{record.event_seq}:{record.state}"
+        eid = f"{record.id}:{record.run_generation}:{record.event_seq}:{ev}"
         try:
-            await self.on_wake(record.scope, record.parent_session_id, eid, record.state, record.title, text)
+            await self.on_wake(record.scope, record.parent_session_id, eid, ev, record.title, text)
         except Exception:
             logger.error("subagent_wake_failed id=%s scope=%s", record.id, record.scope.key, exc_info=True)
+
+    async def _notify_controller(self, record: SubagentRecord, event_type: str) -> None:
+        if record.suppress_wake or self.closed:
+            return
+        parent = self.records.get(record.parent_subagent_id) if record.parent_subagent_id else None
+        text = m.format_wakeup(record, event_type, live_execution=self._live_exec(record))
+        if parent is not None and parent.active and not parent.cancel_requested:
+            parent.inbox.append(("subagent", record.id, text))
+            parent.updated_at = time.time()
+        else:
+            await self._deliver_wake(record, text, event_type=event_type)
 
     async def _on_terminal(
         self,
@@ -693,29 +781,15 @@ class SubagentManager:
         unconsumed_children: tuple[tuple[str, str], ...] = (),
     ) -> None:
         self.schedule()
-        if not record.suppress_wake and not self.closed and record.state in ("completed", "step_limit", "timeout", "failed"):
-            parent = self.records.get(record.parent_subagent_id) if record.parent_subagent_id else None
-            text = m.format_wakeup(record, record.state)
-            if (
-                parent is not None
-                and parent.active
-                and not parent.cancel_requested
-                and parent.id not in self._wrapping_up
-            ):
-                parent.inbox.append(("subagent", record.id, text))
-                parent.updated_at = time.time()
-            else:
-                await self._deliver_wake(record, text)
+        if not record.suppress_wake and not self.closed and record.state in ("completed", "failed"):
+            await self._notify_controller(record, record.state)
         if not record.suppress_wake and not self.closed:
             for child_id, child_text in unconsumed_children:
                 child = self.records.get(child_id)
-                if (
-                    child is not None
-                    and child.parent_subagent_id == record.id
-                    and child.state in ("completed", "step_limit", "timeout", "failed")
-                    and child_text.startswith(f"[子代理 {child.id}（")
-                ):
-                    await self._deliver_wake(child, child_text)
+                if child is None or child.parent_subagent_id != record.id:
+                    continue
+                if child_ev := _unconsumed_child_event(child, child_text):
+                    await self._deliver_wake(child, child_text, event_type=child_ev)
         await self._trim()
 
     def inspect_for_agent(

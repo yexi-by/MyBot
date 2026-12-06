@@ -684,15 +684,41 @@ async def test_steer_completes_current_batch_and_resume_inherits_default_max_ste
             await manager.close()
 
 
-async def test_step_limit_keeps_reasoning_effort_hard_timeout_and_error_only_loop_guard(
+async def test_threshold_reminders_do_not_kill_subagent_and_error_only_loop_guard(
     tmp_path: Path,
 ) -> None:
+    from pydantic import ValidationError
+
+    from qq_agent_harness.settings import SubagentSettings
+    from qq_agent_harness.subagent.models import SendSubagentInput
+    from qq_agent_harness.web import SendSubagentRequest
+
+    # 校验：timeout_seconds 支持 0（关闭）及 >=30..86400，拒绝 (0, 30) 区间
+    assert SubagentSettings(default_timeout_seconds=0).default_timeout_seconds == 0.0
+    assert SubagentSettings(default_timeout_seconds=86_400).default_timeout_seconds == 86_400.0
+    assert SubagentSettings(default_max_steps=10_000).default_max_steps == 10_000
+    assert SpawnSubagentInput(task="t", timeout_seconds=0).timeout_seconds == 0.0
+    assert SendSubagentInput(subagent_id="s1", message="m", timeout_seconds=0).timeout_seconds == 0.0
+    assert SendSubagentRequest(subagent_id="s1", message="m", timeout_seconds=0).timeout_seconds == 0.0
+    for bad in (0.5, 29.9):
+        with pytest.raises(ValidationError):
+            SubagentSettings(default_timeout_seconds=bad)
+        with pytest.raises(ValidationError):
+            SpawnSubagentInput(task="t", timeout_seconds=bad)
+        with pytest.raises(ValidationError):
+            SendSubagentInput(subagent_id="s1", message="m", timeout_seconds=bad)
+        with pytest.raises(ValidationError):
+            SendSubagentRequest(subagent_id="s1", message="m", timeout_seconds=bad)
+
     store = make_store(tmp_path)
     store.settings.providers["test"].protocol = "responses"
     store.settings.providers["test"].stream = False
     store.settings.groups["a"].policy.categories["subagent"] = True
 
     registry = ToolRegistry(lambda: store.settings)
+    slow_started = asyncio.Event()
+    release_slow = asyncio.Event()
+    slow_cancelled = False
 
     async def ok_poll(_ctx: ToolContext, _args: JsonObject) -> ToolResult:
         return ToolResult.success({"status": "running"})
@@ -701,15 +727,23 @@ async def test_step_limit_keeps_reasoning_effort_hard_timeout_and_error_only_loo
         return ToolResult.failure("boom", "BoomError")
 
     async def slow_op(_ctx: ToolContext, _args: JsonObject) -> ToolResult:
-        await asyncio.sleep(5.0)
-        return ToolResult.success({"never": True})
+        nonlocal slow_cancelled
+        slow_started.set()
+        try:
+            await release_slow.wait()
+        except asyncio.CancelledError:
+            slow_cancelled = True
+            raise
+        return ToolResult.success({"done": True})
 
     registry.add(ToolDefinition("ok_poll", "轮询", "messages", json_binding(schema(Empty), ok_poll), concurrency_safe=True))
     registry.add(ToolDefinition("fail_op", "必败", "messages", json_binding(schema(Empty), fail_op)))
-    registry.add(ToolDefinition("slow_op", "超时", "messages", json_binding(schema(Empty), slow_op)))
+    registry.add(ToolDefinition("slow_op", "慢操作", "messages", json_binding(schema(Empty), slow_op)))
 
     bodies: list[JsonObject] = []
-    mode = "ok_loop"
+    wakes: list[tuple[str, str, str, str]] = []
+    cancel_on_timeout_id: str | None = None
+    mode = "over_steps"
     call_idx = 0
 
     def transport_fn(request: httpx.Request) -> httpx.Response:
@@ -717,23 +751,33 @@ async def test_step_limit_keeps_reasoning_effort_hard_timeout_and_error_only_loo
         call_idx += 1
         body = json.loads(request.content)
         bodies.append(body)
-        if mode == "ok_loop":
-            # 第 7 次为无工具收尾请求（max_steps=6）
-            if not body.get("tools"):
-                return httpx.Response(200, json=answer("responses", "收尾汇总"))
-            return httpx.Response(
-                200,
-                json={
-                    "output": [
-                        {
-                            "type": "function_call",
-                            "call_id": f"ok-{call_idx}",
-                            "name": "ok_poll",
-                            "arguments": "{}",
-                        }
-                    ]
-                },
-            )
+        if mode == "over_steps":
+            if call_idx <= 7:
+                return httpx.Response(
+                    200,
+                    json={
+                        "output": [
+                            {
+                                "type": "function_call",
+                                "call_id": f"ok-{call_idx}",
+                                "name": "ok_poll",
+                                "arguments": "{}",
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(200, json=answer("responses", "越过阈值后自然完成"))
+        if mode == "exact_steps":
+            if call_idx <= 2:
+                return httpx.Response(
+                    200,
+                    json={
+                        "output": [
+                            {"type": "function_call", "call_id": f"ex-{call_idx}", "name": "ok_poll", "arguments": "{}"}
+                        ]
+                    },
+                )
+            return httpx.Response(200, json=answer("responses", "卡线完成"))
         if mode == "unlimited":
             if call_idx <= 3:
                 return httpx.Response(
@@ -744,7 +788,7 @@ async def test_step_limit_keeps_reasoning_effort_hard_timeout_and_error_only_loo
                         ]
                     },
                 )
-            return httpx.Response(200, json=answer("responses", "不限步数完成"))
+            return httpx.Response(200, json=answer("responses", "不提醒完成"))
         if mode == "err_loop":
             if call_idx <= 11:
                 return httpx.Response(
@@ -756,69 +800,127 @@ async def test_step_limit_keeps_reasoning_effort_hard_timeout_and_error_only_loo
                     },
                 )
             return httpx.Response(200, json=answer("responses", "失败拦截后结束"))
-        return httpx.Response(
-            200,
-            json={"output": [{"type": "function_call", "call_id": "sl-1", "name": "slow_op", "arguments": "{}"}]},
-        )
+        if call_idx == 1:
+            return httpx.Response(
+                200,
+                json={"output": [{"type": "function_call", "call_id": "sl-1", "name": "slow_op", "arguments": "{}"}]},
+            )
+        return httpx.Response(200, json=answer("responses", "慢任务健康完成"))
 
     scope = ConversationScope(bot_id="bot", kind="group", peer_id="a")
     ctx = ToolContext(scope=scope, turn_id="t1", napcat=Bot())
     async with httpx.AsyncClient(transport=httpx.MockTransport(transport_fn)) as client:
+        async def on_wake(
+            _scope: ConversationScope,
+            _sid: str,
+            eid: str,
+            etype: str,
+            title: str,
+            text: str,
+        ) -> bool:
+            wakes.append((eid, etype, title, text))
+            if etype == "timeout" and cancel_on_timeout_id is not None:
+                await manager.cancel(cancel_on_timeout_id, reason="主控裁决停止")
+            return True
+
         manager = SubagentManager(
-            lambda: store, registry, session_factory=lambda *a: ModelSession(*a, client=client)
+            lambda: store,
+            registry,
+            session_factory=lambda *a: ModelSession(*a, client=client),
+            on_wake=on_wake,
         )
         try:
-            # 1. 达步数上限：不剥离 reasoning_effort、无步数催促、无成功调用 LoopGuard 训斥
+            # 1. 超过步数阈值：不掐死、不禁用工具、不剥离 reasoning_effort，仅发一次 step_limit 提醒
             rec = manager.spawn(ctx, SpawnSubagentInput(task="轮询", max_steps=6, reasoning_effort="high"))
-            await _wait_until(lambda: rec.state == "step_limit")
-            assert rec.report == "收尾汇总"
-            assert bodies[-1].get("reasoning") == {"effort": "high"}
+            await _wait_until(lambda: rec.state == "completed")
+            assert rec.steps == 8 and rec.report == "越过阈值后自然完成"
+            assert rec.step_notice_sent is True
+            assert all(b.get("tools") for b in bodies)
+            assert all(b.get("reasoning") == {"effort": "high"} for b in bodies)
+            step_wakes = [w for w in wakes if w[1] == "step_limit"]
+            assert len(step_wakes) == 1
+            assert "已达步数阈值（仍在运行）" in step_wakes[0][3]
+            assert "系统未强制终止" in step_wakes[0][3]
+            assert "步数：6/6" in step_wakes[0][3]
+            assert step_wakes[0][0].endswith(":step_limit")
             all_text = json.dumps(bodies, ensure_ascii=False)
             assert "循环提醒" not in all_text and "循环警告" not in all_text
-            assert "步数提醒" not in all_text
-            # 精简 action_state（仅保留 3 个核心字段，无 14 字段冗余）
+            assert "已达步数上限" not in all_text
             assert rec.model is not None
-            assert rec.model.action_state == {
-                "subagent_id": rec.id,
-                "step": 6,
-                "max_steps": 6,
-            }
-            assert "remaining_steps" not in all_text
+            assert rec.model.action_state == {"subagent_id": rec.id, "step": 8, "max_steps": 6}
 
-            # 2. max_steps=0 不限步数
+            # 2. 刚好在第 max_steps 步完成：不误报 step_limit 提醒
+            mode, call_idx = "exact_steps", 0
+            wakes.clear()
+            rec_ex = manager.spawn(ctx, SpawnSubagentInput(task="卡线", max_steps=3))
+            await _wait_until(lambda: rec_ex.state == "completed")
+            assert rec_ex.steps == 3 and rec_ex.step_notice_sent is False
+            assert [w[1] for w in wakes] == ["completed"]
+
+            # 3. max_steps=0 & timeout_seconds=0 关闭提醒
             mode, call_idx = "unlimited", 0
-            rec_u = manager.spawn(ctx, SpawnSubagentInput(task="不限步", max_steps=0))
+            wakes.clear()
+            rec_u = manager.spawn(ctx, SpawnSubagentInput(task="关闭提醒", max_steps=0, timeout_seconds=0))
             await _wait_until(lambda: rec_u.state == "completed")
-            assert rec_u.steps == 4 and rec_u.report == "不限步数完成"
+            assert rec_u.steps == 4 and rec_u.report == "不提醒完成"
+            assert rec_u.timeout_watch_handle is None
+            assert [w[1] for w in wakes] == ["completed"]
 
-            # 3. 连续 10 次相同失败调用触发熔断拦截
+            # 4. 连续 10 次相同失败调用仍触发熔断拦截
             mode, call_idx = "err_loop", 0
             bodies.clear()
             rec_e = manager.spawn(ctx, SpawnSubagentInput(task="连续失败", max_steps=20))
             await _wait_until(lambda: rec_e.state == "completed")
             assert "RepeatedToolCallBlocked" in json.dumps(bodies[-1], ensure_ascii=False)
 
-            # 4. asyncio.timeout 硬超时
+            # 5. 超时提醒不终止健康长任务；运行中 send_message 可重设或关闭下次提醒
             mode, call_idx = "timeout", 0
-            store.settings.groups["a"].subagent.default_timeout_seconds = 30.0
-            rec_t = manager.spawn(ctx, SpawnSubagentInput(task="慢命令"))
-            # 改为短超时以秒级验证硬超时
-            assert rec_t.task_handle is not None
-            await manager.cancel(rec_t.id)
-            rec_t2 = manager.spawn(ctx, SpawnSubagentInput(task="慢命令2"))
-            rec_t2.timeout_seconds = 0.08
-            # 重新以 0.08s 超时启动
-            if rec_t2.task_handle is not None:
-                rec_t2.task_handle.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await rec_t2.task_handle
-            rec_t2.cancel_requested = False
-            rec_t2.state = "queued"
-            rec_t2.run_generation += 1
-            manager.schedule()
-            await _wait_until(lambda: rec_t2.state == "timeout")
-            assert "超时" in rec_t2.error or "上限" in rec_t2.error
+            wakes.clear()
+            slow_started.clear()
+            release_slow.clear()
+            slow_cancelled = False
+            rec_t = manager.spawn(ctx, SpawnSubagentInput(task="慢任务", max_steps=5, timeout_seconds=0))
+            await asyncio.wait_for(slow_started.wait(), 2.0)
+            steered = await manager.send_message(
+                rec_t.id, "先按短周期提醒一次", source="main_agent", scope=scope, extra_steps=4
+            )
+            assert steered["mode"] == "steered" and steered["max_steps"] == rec_t.steps + 4
+            rec_t.timeout_seconds = 0.06
+            manager._arm_timeout_watch(rec_t, rec_t.run_generation, 0.06)
+            await _wait_until(lambda: any(w[1] == "timeout" for w in wakes))
+            assert rec_t.state == "running" and rec_t.timeout_notice_sent is True
+            assert slow_cancelled is False
+            timeout_wakes = [w for w in wakes if w[1] == "timeout"]
+            assert len(timeout_wakes) == 1
+            assert "已超时限阈值（仍在运行）" in timeout_wakes[0][3]
+            assert "当前工具：slow_op" in timeout_wakes[0][3]
+            assert "系统未强制终止" in timeout_wakes[0][3]
+            # 运行中通过 send_message 重设 timeout_seconds=0.06 会再提醒一次，传 0 则关闭
+            await manager.send_message(rec_t.id, "关闭提醒", source="main_agent", scope=scope, extra_steps=0, timeout_seconds=0)
+            assert rec_t.max_steps == 0 and rec_t.timeout_seconds == 0.0
+            assert rec_t.timeout_notice_sent is False and rec_t.timeout_watch_handle is None
+            await manager.send_message(rec_t.id, "再给 0.06s 检查", source="main_agent", scope=scope, timeout_seconds=0.06)
+            await _wait_until(lambda: sum(1 for w in wakes if w[1] == "timeout") == 2)
+            # 放行慢任务，确认未被打断且正常完成
+            release_slow.set()
+            await _wait_until(lambda: rec_t.state == "completed")
+            assert rec_t.report == "慢任务健康完成" and slow_cancelled is False
+
+            # 6. 收到超时提醒后主控可在回调内直接 cancel（无自取消/互等死锁）
+            mode, call_idx = "timeout", 0
+            wakes.clear()
+            slow_started.clear()
+            release_slow.clear()
+            slow_cancelled = False
+            rec_kill = manager.spawn(ctx, SpawnSubagentInput(task="需终止慢任务", timeout_seconds=0))
+            await asyncio.wait_for(slow_started.wait(), 2.0)
+            cancel_on_timeout_id = rec_kill.id
+            await manager.send_message(rec_kill.id, "检查点", source="main_agent", scope=scope, timeout_seconds=0.05)
+            await _wait_until(lambda: rec_kill.state == "cancelled")
+            assert rec_kill.error == "主控裁决停止" and slow_cancelled is True
         finally:
+            cancel_on_timeout_id = None
+            release_slow.set()
             await manager.close()
 
 
@@ -1218,7 +1320,7 @@ def test_subagent_web_api_detail_version_send_and_cancel(tmp_path: Path) -> None
             client.portal.call(mock_http.aclose)
 
 
-async def test_nested_child_falls_back_to_main_wake_when_parent_cancelling_or_wrapping_up(
+async def test_nested_child_notifications_and_fallback_to_main_wake(
     tmp_path: Path,
 ) -> None:
     from qq_agent_harness.subagent import SubagentRecord
@@ -1266,29 +1368,37 @@ async def test_nested_child_falls_back_to_main_wake_when_parent_cancelling_or_wr
     assert list(p_cancel.inbox) == []
     assert any(title == "取消期子任务" and "父任务：sub_p_cancel" in text for _, title, text in wakes)
 
-    # 2. 父任务处于 step_limit 收尾期时，子任务完成必须回退唤醒主会话
-    p_wrap = make_rec("sub_p_wrap", "收尾父任务", "running")
-    c_wrap = make_rec("sub_c_wrap", "收尾期子任务", "completed", parent_id=p_wrap.id, depth=1)
-    mgr.records[p_wrap.id] = p_wrap
-    mgr.records[c_wrap.id] = c_wrap
-    mgr._wrapping_up.add(p_wrap.id)
-    await mgr._on_terminal(c_wrap)
-    assert list(p_wrap.inbox) == []
-    assert any(title == "收尾期子任务" and "父任务：sub_p_wrap" in text for _, title, text in wakes)
+    # 2. 活跃父任务优先收到子任务的超时/步数提醒（写入 parent.inbox，不直接骚扰主会话）
+    p_live = make_rec("sub_p_live", "活跃父任务", "running")
+    c_live = make_rec("sub_c_live", "长耗时子任务", "running", parent_id=p_live.id, depth=1)
+    mgr.records[p_live.id] = p_live
+    mgr.records[c_live.id] = c_live
+    before_wakes = len(wakes)
+    await mgr._notify_controller(c_live, "timeout")
+    assert len(wakes) == before_wakes
+    assert len(p_live.inbox) == 1 and "已超时限阈值（仍在运行）" in p_live.inbox[0][2]
 
-    # 3. 父任务终止前已滞留在 inbox 中的子任务完成回执不丢失（同行 steer 不误转发）
+    # 3. 父任务终止前滞留在 inbox 中的子任务完成回执与活跃子任务提醒不丢失（同行 steer 与已取消子任务不误转发）
     p_drop = make_rec("sub_p_drop", "中断父任务", "cancelled")
     c_drop = make_rec("sub_c_drop", "滞留子任务", "completed", parent_id=p_drop.id, depth=1)
+    c_warn = make_rec("sub_c_warn", "滞留提醒子任务", "running", parent_id=p_drop.id, depth=1)
+    c_dead = make_rec("sub_c_dead", "已取消提醒子任务", "cancelled", parent_id=p_drop.id, depth=1)
     peer = make_rec("sub_peer", "同行任务", "completed")
     mgr.records[p_drop.id] = p_drop
     mgr.records[c_drop.id] = c_drop
+    mgr.records[c_warn.id] = c_warn
+    mgr.records[c_dead.id] = c_dead
     mgr.records[peer.id] = peer
     await mgr._on_terminal(
         p_drop,
         unconsumed_children=(
             (c_drop.id, f"[子代理 {c_drop.id}（滞留子任务）已完成]\n汇报内容：\n滞留结果"),
+            (c_warn.id, f"[子代理 {c_warn.id}（滞留提醒子任务）已超时限阈值（仍在运行）]\n状态：running"),
+            (c_dead.id, f"[子代理 {c_dead.id}（已取消提醒子任务）已超时限阈值（仍在运行）]\n状态：running"),
             (peer.id, "普通同行提示"),
         ),
     )
-    assert any(title == "滞留子任务" and "滞留结果" in text for _, title, text in wakes)
+    assert any(et == "completed" and title == "滞留子任务" and "滞留结果" in text for et, title, text in wakes)
+    assert any(et == "timeout" and title == "滞留提醒子任务" for et, title, text in wakes)
+    assert not any(title == "已取消提醒子任务" for _, title, _ in wakes)
     assert not any(title == "同行任务" for _, title, _ in wakes)

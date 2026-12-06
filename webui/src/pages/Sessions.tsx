@@ -373,6 +373,12 @@ function CallEntry({
                   <Bot size={14} aria-hidden="true" />
                   <span>{linkedSub?.title || linkedSubId}</span>
                   {linkedState && <Badge tone={linkedState.tone}>{linkedState.text}</Badge>}
+                  {linkedExecuting && linkedSub?.timeout_notice_sent && (
+                    <Badge tone="warning">超时已提醒</Badge>
+                  )}
+                  {linkedExecuting && linkedSub?.step_notice_sent && (
+                    <Badge tone="warning">步数已提醒</Badge>
+                  )}
                   {linkedSub && linkedSub.depth > 0 && <Badge>{`L${linkedSub.depth}`}</Badge>}
                 </span>
                 <span className="tiny muted num">
@@ -1437,9 +1443,12 @@ function SubagentSummaryCard({
         <div>
           <dt>步数进度</dt>
           <dd className="num">
-            {detail.max_steps > 0 ? `${detail.step} / ${detail.max_steps} 步` : `${detail.step} 步（不限）`}
+            {detail.max_steps > 0 ? `${detail.step} / ${detail.max_steps} 步` : `${detail.step} 步（不提醒）`}
             {detail.total_steps > detail.step && (
               <span className="stat-note">累计 {detail.total_steps} 步</span>
+            )}
+            {executing && detail.step_notice_sent && (
+              <span className="stat-note">已达提醒阈值</span>
             )}
           </dd>
         </div>
@@ -1449,6 +1458,9 @@ function SubagentSummaryCard({
             {formatDuration(detail.elapsed_seconds)}
             {executing && detail.idle_seconds >= 5 && (
               <span className="stat-note">静默 {formatDuration(detail.idle_seconds)}</span>
+            )}
+            {executing && detail.timeout_notice_sent && (
+              <span className="stat-note">已超提醒阈值</span>
             )}
           </dd>
         </div>
@@ -1570,7 +1582,7 @@ function SubagentControlCard({
     if (!raw) return undefined;
     const parsed = Number.parseInt(raw, 10);
     if (Number.isNaN(parsed)) return undefined;
-    return Math.min(500, Math.max(0, parsed));
+    return Math.min(10000, Math.max(0, parsed));
   };
 
   const submit = async () => {
@@ -1622,11 +1634,11 @@ function SubagentControlCard({
       <div className="subagent-control-foot">
         {!active && (
           <label className="subagent-steps-field tiny muted">
-            <span>续跑步数上限</span>
+            <span>续跑步数提醒</span>
             <input
               type="number"
               min={0}
-              max={500}
+              max={10000}
               placeholder="沿用默认"
               value={extraStepsText}
               disabled={submitting}
@@ -1752,6 +1764,12 @@ function SubagentView({
           badges={
             <>
               <Badge tone={st.tone}>{st.text}</Badge>
+              {isSubagentExecuting(detail.state) && detail.timeout_notice_sent && (
+                <Badge tone="warning">超时已提醒</Badge>
+              )}
+              {isSubagentExecuting(detail.state) && detail.step_notice_sent && (
+                <Badge tone="warning">步数已提醒</Badge>
+              )}
               {detail.depth > 0 && <Badge>{`L${detail.depth}`}</Badge>}
               {(consecRetries > 0 || retryCount > 0) && (
                 <Badge tone="warning">

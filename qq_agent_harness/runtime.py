@@ -369,8 +369,8 @@ class AgentRuntime:
         if self._enqueue_message(sub_msg):
             label = {
                 "completed": "已完成并唤醒主会话",
-                "step_limit": "达步数上限并唤醒主会话",
-                "timeout": "超时停止并唤醒主会话",
+                "step_limit": "已达步数阈值并提醒主会话",
+                "timeout": "已超时限阈值并提醒主会话",
                 "failed": "失败并唤醒主会话",
             }.get(event_type, "事件唤醒主会话")
             self.record(scope.key, "wake", f"子代理「{title}」{label}", status="ok")
