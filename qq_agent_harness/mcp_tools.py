@@ -10,7 +10,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
 from dataclasses import replace
 from datetime import timedelta
-from typing import BinaryIO
+from typing import BinaryIO, cast
 
 import anyio
 import httpx
@@ -516,6 +516,7 @@ class MCPManager:
                                     "base64": item.pop("data"),
                                 }
                             )
+                _dedupe_structured_content(raw)
                 raw["media"] = media
                 return ToolResult(
                     status="error" if response.isError else "ok",
@@ -565,6 +566,57 @@ class MCPManager:
                 await asyncio.gather(*waiting, return_exceptions=True)
 
         return call
+
+
+def _json_strictly_equal(left: JsonValue, right: JsonValue) -> bool:
+    """严格比较两个 JSON 反序列化值（区分 bool、int 与 float）。"""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict) and isinstance(right, dict):
+        return len(left) == len(right) and all(
+            key in right and _json_strictly_equal(value, right[key])
+            for key, value in left.items()
+        )
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(
+            _json_strictly_equal(a, b) for a, b in zip(left, right, strict=True)
+        )
+    return left == right
+
+
+def _dedupe_structured_content(raw: JsonObject) -> None:
+    """剔除 content 中与 structuredContent 完全等价的兼容 JSON 文本块。"""
+    if "structuredContent" not in raw:
+        return
+    content = raw.get("content")
+    if not isinstance(content, list):
+        return
+    structured = raw["structuredContent"]
+    remaining: list[JsonValue] = []
+    removed = False
+    for item in content:
+        if (
+            isinstance(item, dict)
+            and item.keys() == {"type", "text"}
+            and item.get("type") == "text"
+            and isinstance(text := item.get("text"), str)
+        ):
+            stripped = text.strip()
+            if stripped[:1] in ("{", "["):
+                try:
+                    parsed = cast(JsonValue, json.loads(stripped))
+                except ValueError:
+                    pass
+                else:
+                    if _json_strictly_equal(parsed, structured):
+                        removed = True
+                        continue
+        remaining.append(item)
+    if removed:
+        if remaining:
+            raw["content"] = remaining
+        else:
+            raw.pop("content", None)
 
 
 def find_refs(value: JsonValue) -> list[JsonValue]:

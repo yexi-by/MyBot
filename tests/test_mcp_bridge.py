@@ -1,4 +1,5 @@
 import asyncio
+import json
 import sys
 from collections.abc import Callable
 from contextlib import asynccontextmanager
@@ -10,7 +11,16 @@ import httpx
 import pytest
 from mcp import ClientSession
 from mcp.shared.exceptions import McpError
-from mcp.types import CallToolResult, ErrorData, ListToolsResult, TextContent, Tool, ToolAnnotations
+from mcp.types import (
+    Annotations,
+    CallToolResult,
+    ErrorData,
+    ImageContent,
+    ListToolsResult,
+    TextContent,
+    Tool,
+    ToolAnnotations,
+)
 from test_harness_core import FakeConnection
 
 from qq_agent_harness import mcp_tools
@@ -408,3 +418,97 @@ async def test_streamable_http_passes_optional_proxy(monkeypatch: pytest.MonkeyP
         await manager.close()
     assert seen_kwargs[0]["proxy"] == "http://127.0.0.1:7890"
     assert seen_kwargs[0]["trust_env"] is False
+
+
+@pytest.mark.asyncio
+async def test_mcp_handler_dedupes_only_strictly_equal_structured_content() -> None:
+    payload: dict[str, Any] = {
+        "query": "测试",
+        "items": [{"id": 1, "ok": True, "score": 1.5, "extra": None}],
+    }
+    responses: dict[str, CallToolResult] = {
+        "exact_dup": CallToolResult(
+            content=[TextContent(type="text", text=json.dumps(payload, ensure_ascii=False, indent=2))],
+            structuredContent=payload,
+        ),
+        "mixed_media": CallToolResult(
+            content=[
+                ImageContent(type="image", data="YWJj", mimeType="image/png"),
+                TextContent(type="text", text=json.dumps(payload, ensure_ascii=False)),
+            ],
+            structuredContent=payload,
+        ),
+        "bool_vs_int": CallToolResult(
+            content=[TextContent(type="text", text='{"flag": true}')],
+            structuredContent={"flag": 1},
+        ),
+        "int_vs_float": CallToolResult(
+            content=[TextContent(type="text", text='{"n": 1}')],
+            structuredContent={"n": 1.0},
+        ),
+        "diff_field": CallToolResult(
+            content=[TextContent(type="text", text='{"a": 1, "note": "extra"}')],
+            structuredContent={"a": 1},
+        ),
+        "plain_text": CallToolResult(
+            content=[TextContent(type="text", text="human readable summary")],
+            structuredContent={"stdout": "human readable summary", "exitCode": 0},
+        ),
+        "annotated": CallToolResult(
+            content=[
+                TextContent(
+                    type="text",
+                    text='{"a": 1}',
+                    annotations=Annotations(audience=["assistant"]),
+                )
+            ],
+            structuredContent={"a": 1},
+        ),
+        "no_structured": CallToolResult(
+            content=[TextContent(type="text", text='{"a": 1}')],
+        ),
+        "empty_content": CallToolResult(
+            content=[],
+            structuredContent={"a": 1},
+        ),
+    }
+
+    class FakeSession:
+        async def call_tool(
+            self, _name: str, arguments: JsonObject, **_options: object
+        ) -> CallToolResult:
+            return responses[str(arguments["case"])]
+
+    disconnected = asyncio.Event()
+    handler = MCPManager._handler(
+        cast(ClientSession, FakeSession()), "search", 10.0, disconnected, disconnected.set
+    )
+    context = ToolContext(
+        ConversationScope(bot_id="bot", kind="group", peer_id="g"), "t1", FakeConnection()
+    )
+
+    exact = await handler(context, {"case": "exact_dup"})
+    assert exact.status == "ok" and isinstance(exact.data, dict)
+    assert "content" not in exact.data
+    assert exact.data["structuredContent"] == payload
+    assert exact.data["media"] == []
+
+    mixed = await handler(context, {"case": "mixed_media"})
+    assert mixed.status == "ok" and isinstance(mixed.data, dict)
+    assert mixed.data["content"] == [{"type": "image", "mimeType": "image/png"}]
+    assert mixed.data["structuredContent"] == payload
+    assert mixed.data["media"] == [{"type": "image", "mime_type": "image/png", "base64": "YWJj"}]
+
+    for keep_case in (
+        "bool_vs_int",
+        "int_vs_float",
+        "diff_field",
+        "plain_text",
+        "annotated",
+        "no_structured",
+        "empty_content",
+    ):
+        res = await handler(context, {"case": keep_case})
+        assert res.status == "ok" and isinstance(res.data, dict), keep_case
+        assert "content" in res.data, keep_case
+
