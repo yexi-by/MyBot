@@ -1130,7 +1130,7 @@ button.file-name:hover {
   place-items: center;
   min-height: 100dvh;
   padding: 24px 16px;
-  background: var(--bg);
+  background: var(--shell-bg);
 }
 .unlock-card {
   width: min(400px, 100%);
@@ -1784,7 +1784,7 @@ button.file-name:hover {
     border-left: none;
   }
 }
-@media (max-width: 720px) {
+@media (max-width: 767px) {
   .tiles {
     gap: 6px;
   }

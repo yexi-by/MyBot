@@ -103,8 +103,8 @@ export interface NavItem {
 }
 export const navItems: NavItem[] = [
   { path: "/", label: "概览", icon: LayoutDashboard, page: "overview" },
-  { path: "/sessions", label: "上下文", icon: ScrollText, page: "sessions" },
-  { path: "/conversations", label: "会话", icon: MessagesSquare, page: "conversations" },
+  { path: "/sessions", label: "实时会话", icon: ScrollText, page: "sessions" },
+  { path: "/conversations", label: "群与私聊", icon: MessagesSquare, page: "conversations" },
   { path: "/providers", label: "服务商", icon: Sparkles, page: "providers" },
   { path: "/prompts", label: "提示词", icon: FileText, page: "prompts" },
   { path: "/tools", label: "工具", icon: Wrench, page: "tools" },

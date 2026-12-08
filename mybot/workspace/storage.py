@@ -12,6 +12,7 @@ import stat
 import subprocess
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO, Literal
 
@@ -19,9 +20,181 @@ from ..contracts import JSON_OBJECT, JsonObject, JsonValue
 
 CleanupMode = Literal["temp", "cache", "selected", "all"]
 MediaKind = Literal["image", "audio", "video", "file"]
+FileSortField = Literal["name", "mtime", "size"]
+SortOrder = Literal["asc", "desc"]
+UsageBucket = Literal["user_bytes", "cache_bytes", "temp_bytes"]
 
 SYSTEM_DIRS = frozenset({".cache", ".tmp", ".outputs", ".scratch", ".home", ".venv", ".pydeps"})
 RESERVED_ROOTS = frozenset({".home", ".cache", ".tmp", ".outputs", ".scratch"})
+_CACHE_DIRS = frozenset({".cache"})
+_TEMP_DIRS = frozenset({".tmp", ".outputs", ".scratch"})
+PREVIEW_MAX_TEXT_BYTES = 512 * 1024
+PREVIEW_MAX_IMAGE_BYTES = 10 * 1024 * 1024
+_PREVIEW_SAMPLE_BYTES = 8_192
+_ALLOWED_TEXT_CONTROL_BYTES = frozenset({7, 8, 9, 10, 11, 12, 13, 27})
+_PREVIEW_SVG_EXTS = frozenset({".svg", ".svgz"})
+_PREVIEW_BINARY_EXTS = frozenset(
+    {
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp",
+        ".gif",
+        ".bmp",
+        ".ico",
+        ".tif",
+        ".tiff",
+        ".avif",
+        ".heic",
+        ".pdf",
+        ".mp3",
+        ".wav",
+        ".flac",
+        ".ogg",
+        ".ogv",
+        ".m4a",
+        ".aac",
+        ".aiff",
+        ".mid",
+        ".midi",
+        ".mp4",
+        ".webm",
+        ".weba",
+        ".mkv",
+        ".mov",
+        ".avi",
+        ".flv",
+        ".zip",
+        ".tar",
+        ".gz",
+        ".bz2",
+        ".xz",
+        ".7z",
+        ".rar",
+        ".whl",
+        ".pyc",
+        ".pyo",
+        ".so",
+        ".dll",
+        ".exe",
+        ".dylib",
+        ".wasm",
+        ".bin",
+        ".db",
+        ".sqlite",
+        ".sqlite3",
+        ".ttf",
+        ".otf",
+        ".woff",
+        ".woff2",
+        ".doc",
+        ".docx",
+        ".xls",
+        ".xlsx",
+        ".ppt",
+        ".pptx",
+    }
+)
+_PREVIEW_TEXT_EXTS = frozenset(
+    {
+        ".txt",
+        ".md",
+        ".markdown",
+        ".rst",
+        ".adoc",
+        ".json",
+        ".jsonl",
+        ".ndjson",
+        ".jsonc",
+        ".yaml",
+        ".yml",
+        ".toml",
+        ".ini",
+        ".cfg",
+        ".conf",
+        ".env",
+        ".properties",
+        ".csv",
+        ".tsv",
+        ".log",
+        ".out",
+        ".err",
+        ".py",
+        ".pyi",
+        ".js",
+        ".mjs",
+        ".cjs",
+        ".ts",
+        ".tsx",
+        ".jsx",
+        ".css",
+        ".scss",
+        ".sass",
+        ".less",
+        ".html",
+        ".htm",
+        ".xml",
+        ".sql",
+        ".graphql",
+        ".gql",
+        ".proto",
+        ".sh",
+        ".bash",
+        ".zsh",
+        ".fish",
+        ".ps1",
+        ".bat",
+        ".cmd",
+        ".c",
+        ".h",
+        ".cc",
+        ".cpp",
+        ".cxx",
+        ".hpp",
+        ".hh",
+        ".rs",
+        ".go",
+        ".java",
+        ".kt",
+        ".kts",
+        ".scala",
+        ".cs",
+        ".rb",
+        ".php",
+        ".pl",
+        ".lua",
+        ".r",
+        ".swift",
+        ".dart",
+        ".zig",
+        ".tex",
+        ".bib",
+        ".diff",
+        ".patch",
+        ".srt",
+        ".vtt",
+        ".ass",
+        ".lrc",
+    }
+)
+_PREVIEW_TEXT_NAMES = frozenset(
+    {
+        "README",
+        "LICENSE",
+        "CHANGELOG",
+        "NOTICE",
+        "AUTHORS",
+        "Makefile",
+        "Dockerfile",
+        "Containerfile",
+        "Procfile",
+        ".gitignore",
+        ".gitattributes",
+        ".editorconfig",
+        ".dockerignore",
+        ".env",
+    }
+)
 SKIP_SEARCH_DIRS = frozenset(
     {
         ".cache",
@@ -47,6 +220,38 @@ _MAX_SKIPPED_SAMPLES = 10
 
 class WorkspaceUnavailable(RuntimeError):
     """工作区目录不可用或达到配置的空间上限。"""
+
+
+class PreviewUnsupportedError(Exception):
+    """目标文件类型不支持在线只读预览（如二进制文件或 SVG）。"""
+
+
+class PreviewTooLargeError(Exception):
+    """目标媒体文件超过在线预览大小上限。"""
+
+
+@dataclass(frozen=True, slots=True)
+class FilePreview:
+    kind: Literal["text", "image"]
+    media_type: str
+    total_bytes: int
+    path: Path
+    stat_result: os.stat_result
+    content: bytes | None = None
+    truncated: bool = False
+    encoding_fallback: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _FileEntry:
+    path: str
+    name: str
+    size: int
+    mtime: float
+    mtime_ns: int
+    is_dir: bool
+    is_symlink: bool
+    is_system: bool
 
 
 def check_relative_path(relative: str, *, allow_empty: bool = False) -> str:
@@ -147,6 +352,73 @@ def _dir_size_fast(root: Path) -> int:
         except OSError:
             continue
     return total
+
+
+def _usage_bucket(relative: str) -> UsageBucket:
+    parts = PurePosixPath(relative).parts
+    if not parts:
+        return "user_bytes"
+    top = parts[0]
+    if top in _CACHE_DIRS:
+        return "cache_bytes"
+    if top in _TEMP_DIRS:
+        return "temp_bytes"
+    return "user_bytes"
+
+
+def _scan_usage_breakdown(root: Path) -> tuple[int, dict[str, int]]:
+    """按用途分类单次统计工作区占用，复用 _dir_size_fast 且不跟随符号链接。"""
+    breakdown: dict[str, int] = {"user_bytes": 0, "cache_bytes": 0, "temp_bytes": 0}
+    try:
+        with os.scandir(root) as it:
+            for entry in it:
+                try:
+                    if entry.is_symlink():
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        size = _dir_size_fast(Path(entry.path))
+                    elif entry.is_file(follow_symlinks=False):
+                        size = entry.stat(follow_symlinks=False).st_size
+                    else:
+                        continue
+                except OSError:
+                    continue
+                breakdown[_usage_bucket(entry.name)] += size
+    except OSError:
+        pass
+    total = breakdown["user_bytes"] + breakdown["cache_bytes"] + breakdown["temp_bytes"]
+    return total, breakdown
+
+
+def _detect_preview_image_mime(head: bytes) -> str | None:
+    """仅按文件头魔数识别可安全在线预览的常见光栅图片，排除 SVG。"""
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if head.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if head.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def _looks_like_utf8_text(sample: bytes, *, truncated: bool) -> bool:
+    if not sample:
+        return True
+    if b"\x00" in sample:
+        return False
+    candidate = trim_utf8_end(sample) if truncated else sample
+    if not candidate:
+        return False
+    try:
+        candidate.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    bad_ctrl = sum(
+        1 for byte in candidate if byte < 32 and byte not in _ALLOWED_TEXT_CONTROL_BYTES
+    )
+    return (bad_ctrl / len(candidate)) <= 0.05
 
 
 def _resolve_safe(path: Path) -> Path:
@@ -258,20 +530,28 @@ class Workspace:
     def __init__(self, root: Path):
         self.root = root.resolve()
         self._cached_bytes: int | None = None
+        self._cached_breakdown: dict[str, int] | None = None
         self._cached_at: float = 0.0
         self._dirty_from_exec: bool = False
 
     def invalidate_usage(self) -> None:
         self._cached_bytes = None
+        self._cached_breakdown = None
         self._dirty_from_exec = False
 
     def mark_exec_dirty(self) -> None:
         """命令执行结束后仅打脏标记，避免每次 exec 触发全树扫描。"""
         self._dirty_from_exec = True
 
-    def adjust_usage(self, delta: int) -> None:
+    def adjust_usage(self, delta: int, relative: str | None = None) -> None:
         if self._cached_bytes is not None:
             self._cached_bytes = max(0, self._cached_bytes + delta)
+        if self._cached_breakdown is not None:
+            if relative is None:
+                self._cached_breakdown = None
+            else:
+                bucket = _usage_bucket(relative)
+                self._cached_breakdown[bucket] = max(0, self._cached_breakdown[bucket] + delta)
 
     def cached_used_bytes(self) -> int | None:
         if self._cached_bytes is None:
@@ -296,14 +576,42 @@ class Workspace:
                 return self._cached_bytes
         if not self.root.exists():
             self._cached_bytes = 0
+            self._cached_breakdown = {"user_bytes": 0, "cache_bytes": 0, "temp_bytes": 0}
             self._cached_at = now
             self._dirty_from_exec = False
             return 0
         total = _dir_size_fast(self.root)
         self._cached_bytes = total
+        self._cached_breakdown = None
         self._cached_at = now
         self._dirty_from_exec = False
         return total
+
+    def usage_breakdown(
+        self, *, force: bool = False, refresh_if_exec_dirty: bool = False
+    ) -> dict[str, int]:
+        """返回带缓存的分类空间占用（user_bytes / cache_bytes / temp_bytes），同步刷新总量缓存。"""
+        now = time.monotonic()
+        if not force and self._cached_breakdown is not None:
+            age = now - self._cached_at
+            stale_dirty = (
+                refresh_if_exec_dirty and self._dirty_from_exec and age >= _DIRTY_STATUS_TTL
+            )
+            if age < USAGE_CACHE_TTL and not stale_dirty:
+                return dict(self._cached_breakdown)
+        if not self.root.exists():
+            empty = {"user_bytes": 0, "cache_bytes": 0, "temp_bytes": 0}
+            self._cached_bytes = 0
+            self._cached_breakdown = dict(empty)
+            self._cached_at = now
+            self._dirty_from_exec = False
+            return empty
+        total, breakdown = _scan_usage_breakdown(self.root)
+        self._cached_bytes = total
+        self._cached_breakdown = dict(breakdown)
+        self._cached_at = now
+        self._dirty_from_exec = False
+        return breakdown
 
     def check_capacity(self, max_bytes: int, incoming_bytes: int = 0) -> int:
         used = self.used_bytes()
@@ -339,40 +647,198 @@ class Workspace:
             raise ValueError("此操作需要指定工作区内的文件")
         return target
 
-    def files(self, relative: str = "", offset: int = 0, limit: int = 100) -> JsonObject:
+    def files(
+        self,
+        relative: str = "",
+        offset: int = 0,
+        limit: int = 100,
+        *,
+        sort: FileSortField = "name",
+        order: SortOrder | None = None,
+        include_system: bool = True,
+    ) -> JsonObject:
+        if sort not in ("name", "mtime", "size"):
+            raise ValueError("不支持的排序字段")
+        if order is not None and order not in ("asc", "desc"):
+            raise ValueError("不支持的排序方向")
+        safe_offset = max(0, offset)
+        safe_limit = max(1, limit)
         folder = self.path(relative, allow_root=True)
         if not folder.exists():
             if folder == self.root:
-                return {"path": "", "files": [], "total": 0, "next_offset": None}
+                return {
+                    "path": "",
+                    "files": [],
+                    "total": 0,
+                    "next_offset": None,
+                    "hidden_system_count": 0,
+                }
             raise ValueError("目录不存在")
         if not folder.is_dir():
             raise ValueError("目录不存在")
         is_root = folder == self.root
-        entries: list[JsonObject] = []
-        items = sorted(folder.iterdir(), key=lambda p: (p.is_symlink() or not p.is_dir(), p.name))
-        for item in items[offset : offset + limit]:
-            st = item.lstat()
-            entries.append(
-                {
-                    "path": item.relative_to(self.root).as_posix(),
-                    "name": item.name,
-                    "size": st.st_size,
-                    "mtime": round(st.st_mtime, 3),
-                    "is_dir": not item.is_symlink() and item.is_dir(),
-                    "is_symlink": item.is_symlink(),
-                    "is_system": is_root
-                    and (item.name.startswith(".") or item.name in SYSTEM_DIRS),
-                }
-            )
+        rel_prefix = "" if is_root else folder.relative_to(self.root).as_posix()
+        dirs: list[_FileEntry] = []
+        non_dirs: list[_FileEntry] = []
+        hidden_system_count = 0
+        with os.scandir(folder) as it:
+            for entry in it:
+                try:
+                    is_symlink = entry.is_symlink()
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                is_dir = not is_symlink and stat.S_ISDIR(st.st_mode)
+                is_system = is_root and (entry.name.startswith(".") or entry.name in SYSTEM_DIRS)
+                if not include_system and is_system:
+                    hidden_system_count += 1
+                    continue
+                record = _FileEntry(
+                    path=entry.name if not rel_prefix else f"{rel_prefix}/{entry.name}",
+                    name=entry.name,
+                    size=st.st_size,
+                    mtime=round(st.st_mtime, 3),
+                    mtime_ns=st.st_mtime_ns,
+                    is_dir=is_dir,
+                    is_symlink=is_symlink,
+                    is_system=is_system,
+                )
+                (dirs if is_dir else non_dirs).append(record)
+
+        effective_order: SortOrder = order or ("asc" if sort == "name" else "desc")
+        reverse = effective_order == "desc"
+
+        def _sort_group(group: list[_FileEntry]) -> None:
+            if sort == "name":
+                group.sort(key=lambda item: (item.name.casefold(), item.name), reverse=reverse)
+            elif sort == "mtime":
+                group.sort(key=lambda item: (item.name.casefold(), item.name))
+                group.sort(key=lambda item: item.mtime_ns, reverse=reverse)
+            else:
+                group.sort(key=lambda item: (item.name.casefold(), item.name))
+                group.sort(key=lambda item: item.size, reverse=reverse)
+
+        _sort_group(dirs)
+        _sort_group(non_dirs)
+        ordered = dirs + non_dirs
+        page = ordered[safe_offset : safe_offset + safe_limit]
+        entries: list[JsonObject] = [
+            {
+                "path": item.path,
+                "name": item.name,
+                "size": item.size,
+                "mtime": item.mtime,
+                "is_dir": item.is_dir,
+                "is_symlink": item.is_symlink,
+                "is_system": item.is_system,
+            }
+            for item in page
+        ]
+        next_offset = safe_offset + len(entries) if safe_offset + len(entries) < len(ordered) else None
         return JSON_OBJECT.validate_python(
             {
-                "path": "" if is_root else folder.relative_to(self.root).as_posix(),
+                "path": rel_prefix,
                 "files": entries,
-                "total": len(items),
-                "next_offset": offset + len(entries)
-                if offset + len(entries) < len(items)
-                else None,
+                "total": len(ordered),
+                "next_offset": next_offset,
+                "hidden_system_count": hidden_system_count,
             }
+        )
+
+    def resolve_regular_file(self, relative: str) -> tuple[Path, os.stat_result]:
+        """严格校验工作区路径并解析为工作区内的普通文件，拒绝目录、设备与外部符号链接。"""
+        path = self.path(relative, allow_root=False, allow_leaf_symlink=False)
+        resolved = _resolve_safe(path)
+        if not resolved.is_relative_to(self.root) or resolved == self.root:
+            raise ValueError("路径不能逃逸共享工作区")
+        st = resolved.stat()
+        if stat.S_ISDIR(st.st_mode):
+            raise ValueError("不能预览或下载目录")
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("只能预览或下载普通文件")
+        return resolved, st
+
+    def read_preview(
+        self,
+        relative: str,
+        *,
+        max_text_bytes: int | None = None,
+        max_image_bytes: int | None = None,
+    ) -> FilePreview:
+        """以只读安全模式读取文本/代码（上限截断）或光栅图片（排除 SVG），供控制台预览。"""
+        text_limit = PREVIEW_MAX_TEXT_BYTES if max_text_bytes is None else max_text_bytes
+        image_limit = PREVIEW_MAX_IMAGE_BYTES if max_image_bytes is None else max_image_bytes
+        resolved, st = self.resolve_regular_file(relative)
+        filename = PurePosixPath(relative).name or resolved.name
+        ext = Path(filename).suffix.lower()
+        total_bytes = st.st_size
+
+        if ext in _PREVIEW_SVG_EXTS:
+            raise PreviewUnsupportedError("SVG 文件不支持在线预览，请下载查看")
+
+        with resolved.open("rb") as stream:
+            head = stream.read(_PREVIEW_SAMPLE_BYTES)
+
+        image_mime = _detect_preview_image_mime(head)
+        if image_mime is not None:
+            if total_bytes > image_limit:
+                limit_mb = max(1, image_limit // (1024 * 1024))
+                raise PreviewTooLargeError(f"图片超过在线预览上限（{limit_mb} MB），请下载查看")
+            return FilePreview(
+                kind="image",
+                media_type=image_mime,
+                total_bytes=total_bytes,
+                path=resolved,
+                stat_result=st,
+            )
+
+        if ext in _PREVIEW_BINARY_EXTS:
+            raise PreviewUnsupportedError("该文件类型暂不支持在线预览，请下载查看")
+        if b"\x00" in head:
+            raise PreviewUnsupportedError("二进制文件暂不支持在线预览，请下载查看")
+
+        guessed_mime, _ = mimetypes.guess_type(filename)
+        known_text = (
+            ext in _PREVIEW_TEXT_EXTS
+            or filename in _PREVIEW_TEXT_NAMES
+            or (guessed_mime is not None and guessed_mime.startswith("text/"))
+        )
+        if not known_text and not _looks_like_utf8_text(head, truncated=total_bytes > len(head)):
+            raise PreviewUnsupportedError("该文件类型暂不支持在线预览，请下载查看")
+
+        read_cap = max(4, text_limit)
+        if total_bytes <= len(head) and total_bytes <= read_cap:
+            raw = head
+            truncated = False
+        else:
+            with resolved.open("rb") as stream:
+                raw = stream.read(read_cap)
+            truncated = total_bytes > len(raw)
+
+        encoding_fallback = False
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as error:
+            if error.reason == "unexpected end of data" and truncated and error.start > 0:
+                raw = raw[: error.start]
+                text = raw.decode("utf-8")
+            else:
+                if truncated:
+                    trimmed = trim_utf8_end(raw)
+                    if trimmed:
+                        raw = trimmed
+                text = raw.decode("utf-8", errors="replace")
+                encoding_fallback = True
+
+        return FilePreview(
+            kind="text",
+            media_type="text/plain; charset=utf-8",
+            total_bytes=total_bytes,
+            path=resolved,
+            stat_result=st,
+            content=text.encode("utf-8"),
+            truncated=truncated,
+            encoding_fallback=encoding_fallback,
         )
 
     def read_text(
@@ -552,7 +1018,7 @@ class Workspace:
         with os.fdopen(fd, "wb") as stream:
             stream.write(content)
         delta = len(content) if append else len(content) - old_size
-        self.adjust_usage(delta)
+        self.adjust_usage(delta, target.relative_to(self.root).as_posix())
 
     def open_exclusive_binary(self, relative: str) -> BinaryIO:
         self.root.mkdir(parents=True, exist_ok=True)
@@ -910,7 +1376,7 @@ class Workspace:
         else:
             old_size = target.lstat().st_size
             target.unlink()
-            self.adjust_usage(-old_size)
+            self.adjust_usage(-old_size, resolved.relative_to(self.root).as_posix())
         return {"removed": normalized}
 
     def make_parents(self, relative: str) -> None:
@@ -969,7 +1435,7 @@ class Workspace:
             except FileNotFoundError:
                 pass
         if freed:
-            self.adjust_usage(-freed)
+            self.adjust_usage(-freed, ".outputs")
 
     def cleanup(self, mode: str, paths: list[str]) -> list[str]:
         self.root.mkdir(parents=True, exist_ok=True)

@@ -11,15 +11,15 @@ function lookup(table: Record<string, Label>, key: string | undefined): Label {
 
 const activityKinds: Record<string, Label> = {
   turn: { text: "对话", tone: "neutral" },
-  tool: { text: "工具调用", tone: "neutral" },
+  tool: { text: "工具", tone: "neutral" },
   subagent: { text: "子代理", tone: "accent" },
-  model: { text: "模型请求", tone: "neutral" },
-  compaction: { text: "上下文压缩", tone: "neutral" },
-  session: { text: "会话回收", tone: "warning" },
-  reset: { text: "会话重置", tone: "neutral" },
+  model: { text: "模型", tone: "neutral" },
+  compaction: { text: "压缩", tone: "neutral" },
+  session: { text: "回收", tone: "warning" },
+  reset: { text: "重置", tone: "neutral" },
   config: { text: "配置", tone: "neutral" },
   error: { text: "错误", tone: "danger" },
-  overload: { text: "排队已满", tone: "warning" },
+  overload: { text: "过载", tone: "warning" },
   wake: { text: "唤醒", tone: "neutral" },
 };
 export const activityKind = (kind: string | undefined) =>
@@ -27,18 +27,18 @@ export const activityKind = (kind: string | undefined) =>
 
 const results: Record<string, Label> = {
   ok: { text: "成功", tone: "success" },
-  completed: { text: "完成", tone: "success" },
-  silent: { text: "未发送消息", tone: "neutral" },
+  completed: { text: "已完成", tone: "success" },
+  silent: { text: "未发言", tone: "neutral" },
   warning: { text: "提示", tone: "warning" },
-  running: { text: "进行中", tone: "accent" },
-  retrying: { text: "等待重试", tone: "warning" },
+  running: { text: "运行中", tone: "accent" },
+  retrying: { text: "重试中", tone: "warning" },
   compacting: { text: "压缩中", tone: "warning" },
   error: { text: "失败", tone: "danger" },
   failed: { text: "失败", tone: "danger" },
-  unknown: { text: "结果未知", tone: "warning" },
+  unknown: { text: "未知", tone: "warning" },
   cancelled: { text: "已停止", tone: "neutral" },
-  limit: { text: "步数提醒", tone: "warning" },
-  step_limit: { text: "步数提醒", tone: "warning" },
+  limit: { text: "达上限", tone: "warning" },
+  step_limit: { text: "达上限", tone: "warning" },
   timeout: { text: "超时", tone: "warning" },
   reset: { text: "已重置", tone: "neutral" },
 };
@@ -46,12 +46,12 @@ export const resultStatus = (status: string | undefined) =>
   lookup(results, status);
 
 const subagentStates: Record<string, Label> = {
-  queued: { text: "排队调度", tone: "neutral" },
+  queued: { text: "排队中", tone: "neutral" },
   running: { text: "运行中", tone: "accent" },
-  retrying: { text: "等待重试", tone: "warning" },
+  retrying: { text: "重试中", tone: "warning" },
   compacting: { text: "压缩中", tone: "warning" },
   completed: { text: "已完成", tone: "success" },
-  failed: { text: "运行失败", tone: "danger" },
+  failed: { text: "失败", tone: "danger" },
   cancelled: { text: "已停止", tone: "neutral" },
 };
 export const subagentState = (state: string | undefined): Label =>
@@ -61,7 +61,7 @@ const circuitReasons: Record<string, string> = {
   quota_exhausted: "配额耗尽",
   rate_limit_short: "短时限流",
   rate_limit_exceeded: "上游限流",
-  upstream_errors: "上游连续异常",
+  upstream_errors: "上游异常",
   http_error: "接口异常",
   failed_response: "流式失败",
   RequestTimeout: "请求超时",
@@ -71,17 +71,17 @@ export const circuitReason = (reason: string | undefined): string =>
   (reason && circuitReasons[reason]) || reason || "";
 
 const turnStates: Record<string, Label> = {
-  idle: { text: "等待唤醒", tone: "neutral" },
+  idle: { text: "空闲", tone: "neutral" },
   queued: { text: "排队中", tone: "neutral" },
   running: { text: "运行中", tone: "accent" },
-  compacting: { text: "上下文压缩", tone: "warning" },
-  retrying: { text: "等待重试", tone: "warning" },
+  compacting: { text: "压缩中", tone: "warning" },
+  retrying: { text: "重试中", tone: "warning" },
 };
 export const turnState = (state: string | undefined): Label =>
   lookup(turnStates, state);
 
 export const toolScopes: Record<ToolScope, string> = {
-  both: "群聊和私聊",
+  both: "群与私聊",
   group: "仅群聊",
   private: "仅私聊",
   account: "机器人账号",
@@ -90,26 +90,26 @@ export const toolScopes: Record<ToolScope, string> = {
 const mcpStates: Record<string, Label> = {
   connected: { text: "已连接", tone: "success" },
   connecting: { text: "连接中", tone: "accent" },
-  reconnecting: { text: "重新连接中", tone: "warning" },
+  reconnecting: { text: "重连中", tone: "warning" },
   stopped: { text: "已停止", tone: "neutral" },
   disabled: { text: "未启用", tone: "neutral" },
-  pending_restart: { text: "重启后连接", tone: "warning" },
+  pending_restart: { text: "待重启", tone: "warning" },
 };
 export const mcpState = (state: string | undefined) => lookup(mcpStates, state);
 
 const coverageStates: Record<string, Label> = {
   implemented: { text: "已实现", tone: "success" },
-  adapted: { text: "统一适配", tone: "accent" },
-  alias: { text: "归并别名", tone: "neutral" },
-  internal: { text: "内部使用", tone: "neutral" },
+  adapted: { text: "已适配", tone: "accent" },
+  alias: { text: "别名", tone: "neutral" },
+  internal: { text: "内部", tone: "neutral" },
   excluded: { text: "不提供", tone: "neutral" },
 };
 export const coverageState = (status: string | undefined) =>
   lookup(coverageStates, status);
 
 export const usageSources: Record<string, string> = {
-  api_calibrated: "按接口返回用量校准",
-  estimate: "本地估算",
+  api_calibrated: "实测",
+  estimate: "估算",
 };
 
 export const restartSections: Record<string, string> = {

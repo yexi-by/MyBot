@@ -48,11 +48,13 @@ h1 {
   font-size: var(--fs-xl);
   font-weight: 600;
   line-height: 1.3;
+  letter-spacing: -0.015em;
 }
 h2 {
   font-size: var(--fs-lg);
   font-weight: 600;
   line-height: 1.35;
+  letter-spacing: -0.015em;
 }
 h3 {
   font-size: var(--fs-md);
@@ -142,7 +144,16 @@ mark {
 .tiny {
   font-size: var(--fs-xs);
 }
-.num {
+time,
+.num,
+.num-cell,
+.count,
+.tab-count,
+.qq-item-time,
+.qq-pill,
+.aside-toggle-pill,
+.badge,
+input[type="number"] {
   font-variant-numeric: tabular-nums;
 }
 .nowrap {

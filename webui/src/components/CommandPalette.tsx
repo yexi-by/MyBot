@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import type { MutableRefObject } from "react";
 import {
   Bot,
   CornerDownLeft,
@@ -21,7 +22,7 @@ import type { LucideIcon } from "lucide-react";
 import { getConfig, save, useConfig } from "../lib/config";
 import { groupTitle, scopeLabel } from "../lib/conversations";
 import { subagentState, turnState } from "../lib/labels";
-import { navigate } from "../lib/navigation";
+import { navigate, prefersReducedMotion } from "../lib/navigation";
 import { restartMyBot } from "../lib/power";
 import {
   filesResource,
@@ -34,7 +35,7 @@ import { formatSubagentSteps, sessionRoute, subagentRoute } from "../lib/session
 import { setSkin, setTheme } from "../lib/theme";
 import { object } from "../lib/types";
 import type { Path } from "../lib/types";
-import { setConflictDialog, setPalette, toast, useUi } from "../lib/ui";
+import { isMacPlatform, modKeyLabel, setConflictDialog, setPalette, toast, useUi } from "../lib/ui";
 import { focusField, navItems, settingsSections } from "../routes";
 import { fieldInstances } from "../schema/fields";
 
@@ -63,7 +64,19 @@ function useCommands(): Command[] {
     const config = state.draft;
     const list: Command[] = [];
     for (const item of navItems)
-      list.push({ id: "page:" + item.path, group: "页面", title: item.label, icon: item.icon, run: go(item.path) });
+      list.push({
+        id: "page:" + item.path,
+        group: "页面",
+        title: item.label,
+        keywords:
+          item.page === "sessions"
+            ? "上下文 sessions"
+            : item.page === "conversations"
+              ? "会话 conversations"
+              : undefined,
+        icon: item.icon,
+        run: go(item.path),
+      });
     list.push(
       { id: "page:image", group: "页面", title: "图像生成设置", detail: "工具", icon: Sparkles, run: go("/tools/image") },
       { id: "page:mcp", group: "页面", title: "MCP 服务", detail: "工具", icon: Plug, run: go("/tools/mcp") },
@@ -81,31 +94,32 @@ function useCommands(): Command[] {
       });
     list.push({
       id: "conversation:private",
-      group: "会话",
+      group: "群与私聊",
       title: "私聊",
       detail: object(config.private).enabled === true ? "已启用" : "未启用",
+      keywords: "会话 私聊 private",
       icon: User,
       run: go("/conversations/private"),
     });
     for (const id of Object.keys(object(config.groups)))
       list.push({
         id: "conversation:" + id,
-        group: "会话",
+        group: "群与私聊",
         title: groupTitle(id, groups),
         detail: id + (object(object(config.groups)[id]).enabled === true ? " · 已启用" : " · 未启用"),
-        keywords: "群 " + id,
+        keywords: "会话 群 " + id,
         icon: Hash,
         run: go("/conversations/group/" + enc(id)),
       });
     for (const session of sessions ?? [])
       list.push({
         id: "session:" + session.scope_key,
-        group: "会话上下文",
+        group: "实时会话",
         title: scopeLabel(session.scope_key, groups),
         detail: session.cleared
           ? "已重置"
           : "第 " + session.turns + " 轮 · " + turnState(session.state).text,
-        keywords: session.scope_key,
+        keywords: "上下文 " + session.scope_key,
         icon: ScrollText,
         run: go(sessionRoute(session.scope_key)),
       });
@@ -168,7 +182,8 @@ function useCommands(): Command[] {
         id: "action:save",
         group: "操作",
         title: "立即保存配置",
-        keywords: "save ctrl+s",
+        detail: isMacPlatform() ? modKeyLabel() + "S" : modKeyLabel() + "+S",
+        keywords: "save ctrl+s cmd+s",
         icon: Save,
         run: () =>
           void (async () => {
@@ -203,44 +218,117 @@ function useCommands(): Command[] {
 }
 
 const defaultGroups = new Set(["页面", "操作"]);
+const CLOSE_MS = 120;
 
-/** Ctrl/⌘+K 打开；方向键选择，回车执行，Esc 关闭。 */
+/** Ctrl/⌘+K 打开；方向键与 Home/End 选择，回车执行，Esc 或点击外部关闭。 */
 export function CommandPalette() {
   const { palette: open } = useUi();
   const dialog = useRef<HTMLDialogElement>(null);
+  const previousFocus = useRef<HTMLElement | null>(null);
+  const composingRef = useRef(false);
+  const ranCommandRef = useRef(false);
+  const closeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const [closing, setClosing] = useState(false);
+
   useEffect(() => {
     const element = dialog.current;
     if (!element) return;
-    if (open && !element.open) element.showModal();
-    if (!open && element.open) element.close();
+    if (open) {
+      clearTimeout(closeTimer.current);
+      closeTimer.current = undefined;
+      composingRef.current = false;
+      ranCommandRef.current = false;
+      setClosing(false);
+      if (!element.open) {
+        previousFocus.current =
+          document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        element.showModal();
+      }
+      return;
+    }
+    if (!element.open) return;
+    const finishClose = () => {
+      closeTimer.current = undefined;
+      if (element.open) element.close();
+      setClosing(false);
+      const prev = previousFocus.current;
+      previousFocus.current = null;
+      if (!ranCommandRef.current) {
+        if (prev && prev.isConnected) prev.focus({ preventScroll: true });
+        else document.getElementById("main")?.focus({ preventScroll: true });
+      }
+      ranCommandRef.current = false;
+    };
+    if (prefersReducedMotion()) {
+      finishClose();
+      return;
+    }
+    setClosing(true);
+    closeTimer.current = setTimeout(finishClose, CLOSE_MS);
+    return () => {
+      clearTimeout(closeTimer.current);
+      closeTimer.current = undefined;
+    };
   }, [open]);
+
   return (
     <dialog
       ref={dialog}
-      className="dialog palette"
+      className={"dialog palette" + (closing ? " is-closing" : "")}
       aria-label="命令面板"
       onCancel={(event) => {
         event.preventDefault();
+        if (closing || composingRef.current) return;
         setPalette(false);
       }}
-      onClose={() => setPalette(false)}
+      onClose={() => {
+        if (open) setPalette(false);
+      }}
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget) setPalette(false);
+        if (closing) return;
+        if (event.target === event.currentTarget) {
+          const rect = event.currentTarget.getBoundingClientRect();
+          if (
+            event.clientX < rect.left ||
+            event.clientX > rect.right ||
+            event.clientY < rect.top ||
+            event.clientY > rect.bottom
+          )
+            setPalette(false);
+        }
       }}
     >
-      {/* 只在打开时挂载，避免启动时就读取工具目录和文件列表。 */}
-      {open && <PaletteBody />}
+      {/* 只在打开或退场期间挂载，避免启动时就读取工具目录和文件列表。 */}
+      {(open || closing) && (
+        <PaletteBody
+          composingRef={composingRef}
+          onRunCommand={() => {
+            ranCommandRef.current = true;
+          }}
+        />
+      )}
     </dialog>
   );
 }
 
-function PaletteBody() {
+function PaletteBody({
+  composingRef,
+  onRunCommand,
+}: {
+  composingRef: MutableRefObject<boolean>;
+  onRunCommand: () => void;
+}) {
   const listRef = useRef<HTMLDivElement>(null);
+  const composeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const [query, setQuery] = useState("");
   const [active, setActive] = useState(0);
   const commands = useCommands();
+  const mac = isMacPlatform();
+  const modShortcut = mac ? modKeyLabel() + "K" : modKeyLabel() + " K";
+
   useEffect(() => {
     void filesResource.refresh();
+    return () => clearTimeout(composeTimer.current);
   }, []);
   const results = useMemo(() => {
     const text = query.trim().toLowerCase();
@@ -262,6 +350,7 @@ function PaletteBody() {
   }, [active, results]);
   const run = (command: Command | undefined) => {
     if (!command) return;
+    onRunCommand();
     setPalette(false);
     command.run();
   };
@@ -281,22 +370,44 @@ function PaletteBody() {
           aria-activedescendant={results[active] ? "palette-" + active : undefined}
           autoComplete="off"
           spellCheck={false}
+          onCompositionStart={() => {
+            clearTimeout(composeTimer.current);
+            composingRef.current = true;
+          }}
+          onCompositionEnd={() => {
+            clearTimeout(composeTimer.current);
+            composeTimer.current = setTimeout(() => {
+              composingRef.current = false;
+            }, 0);
+          }}
           onChange={(event) => {
             setQuery(event.target.value);
             setActive(0);
           }}
           onKeyDown={(event) => {
-            if (event.nativeEvent.isComposing) return;
+            const isComposing =
+              event.nativeEvent.isComposing || event.keyCode === 229 || composingRef.current;
+            if (isComposing) {
+              if (event.key === "Escape") event.stopPropagation();
+              return;
+            }
             if (event.key === "ArrowDown" || event.key === "ArrowUp") {
               event.preventDefault();
               const step = event.key === "ArrowDown" ? 1 : -1;
               setActive((current) => (results.length ? (current + step + results.length) % results.length : 0));
+            } else if (event.key === "Home") {
+              event.preventDefault();
+              if (results.length) setActive(0);
+            } else if (event.key === "End") {
+              event.preventDefault();
+              if (results.length) setActive(results.length - 1);
             } else if (event.key === "Enter") {
               event.preventDefault();
               run(results[active]);
             }
           }}
         />
+        <kbd aria-hidden="true">{modShortcut}</kbd>
       </div>
       <div className="palette-list" id="palette-list" role="listbox" ref={listRef} aria-label="搜索结果">
         {results.length === 0 && <p className="palette-empty">没有匹配的结果</p>}
@@ -334,7 +445,11 @@ function PaletteBody() {
           <kbd>↓</kbd> 选择
         </span>
         <span>
-          <kbd>Enter</kbd> 打开
+          <kbd>Home</kbd>
+          <kbd>End</kbd> 首尾
+        </span>
+        <span>
+          <kbd>{mac ? "↩" : "Enter"}</kbd> 打开
         </span>
         <span>
           <kbd>Esc</kbd> 关闭

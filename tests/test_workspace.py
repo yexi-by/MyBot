@@ -683,3 +683,442 @@ def test_workspace_delete_blocks_reserved_root_via_internal_symlink(tmp_path: Pa
     finally:
         if used_junction and link_root.exists():
             link_root.rmdir()
+
+
+def _make_workspace_app(
+    tmp_path: Path, *, enabled: bool = True, auth_token: str = ""
+) -> tuple[Path, Any]:
+    cfg_dir = tmp_path / "cfg"
+    ws_dir = tmp_path / "ws"
+    cfg_dir.mkdir(exist_ok=True)
+    store = make_store(cfg_dir)
+    data = store.settings.model_dump(mode="json")
+    data["workspace"]["enabled"] = enabled
+    data["workspace"]["root"] = str(ws_dir)
+    data["server"]["auth_token"] = auth_token
+    store.save(data, store.last_sha)
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    return ws_dir, create_app(store.path, connect_mcp=False)
+
+
+def test_web_workspace_files_server_sorting_filtering_and_pagination(tmp_path: Path) -> None:
+    ws_dir, app = _make_workspace_app(tmp_path)
+
+    # 额外创建系统隐藏目录与文件，以及多个用户目录和文件
+    (ws_dir / ".venv").mkdir()
+    (ws_dir / ".env").write_text("KEY=1\n", encoding="utf-8")
+    dir_alpha = ws_dir / "alpha"
+    dir_zeta = ws_dir / "zeta"
+    dir_alpha.mkdir()
+    dir_zeta.mkdir()
+
+    f_small = ws_dir / "b_small.txt"
+    f_mid = ws_dir / "a_mid.txt"
+    f_large = ws_dir / "c_large.txt"
+    f_small.write_bytes(b"1" * 10)
+    f_mid.write_bytes(b"2" * 100)
+    f_large.write_bytes(b"3" * 500)
+
+    # 子目录内的点文件不算工作区根系统项（先建子文件再固定父目录 mtime）
+    (dir_alpha / ".local").write_text("ok", encoding="utf-8")
+    (dir_alpha / "note.md").write_text("# hi", encoding="utf-8")
+
+    # 设定明确修改时间：dir_alpha(旧) < dir_zeta(新)；f_mid(最旧) < f_large(中) < f_small(最新)
+    os.utime(dir_alpha, (1_700_000_100, 1_700_000_100))
+    os.utime(dir_zeta, (1_700_000_200, 1_700_000_200))
+    os.utime(f_mid, (1_700_000_300, 1_700_000_300))
+    os.utime(f_large, (1_700_000_400, 1_700_000_400))
+    os.utime(f_small, (1_700_000_500, 1_700_000_500))
+
+    with TestClient(app) as client:
+        # 默认向后兼容：include_system=true, sort=name, order=asc
+        default_res = client.get("/api/workspace/files").json()
+        # 5 个保留系统目录 + .venv + .env = 7 个系统项；2 个用户目录 + 3 个用户文件 = 5 个用户项
+        assert default_res["total"] == 12
+        assert default_res["hidden_system_count"] == 0
+        assert default_res["next_offset"] is None
+        default_names = [item["name"] for item in default_res["files"]]
+        assert ".cache" in default_names and ".venv" in default_names and ".env" in default_names
+
+        # include_system=false 在服务端先过滤再分页，计数精准且不漏项
+        page1 = client.get(
+            "/api/workspace/files",
+            params={"include_system": "false", "sort": "name", "offset": 0, "limit": 2},
+        ).json()
+        assert page1["total"] == 5
+        assert page1["hidden_system_count"] == 7
+        assert page1["next_offset"] == 2
+        assert [item["name"] for item in page1["files"]] == ["alpha", "zeta"]
+
+        page2 = client.get(
+            "/api/workspace/files",
+            params={"include_system": "false", "sort": "name", "offset": 2, "limit": 2},
+        ).json()
+        assert page2["total"] == 5
+        assert page2["hidden_system_count"] == 7
+        assert page2["next_offset"] == 4
+        assert [item["name"] for item in page2["files"]] == ["a_mid.txt", "b_small.txt"]
+
+        page3 = client.get(
+            "/api/workspace/files",
+            params={"include_system": "false", "sort": "name", "offset": 4, "limit": 2},
+        ).json()
+        assert page3["total"] == 5
+        assert page3["hidden_system_count"] == 7
+        assert page3["next_offset"] is None
+        assert [item["name"] for item in page3["files"]] == ["c_large.txt"]
+
+        # sort=name&order=desc：目录仍排在文件之前，各组内倒序
+        name_desc = client.get(
+            "/api/workspace/files",
+            params={"include_system": "false", "sort": "name", "order": "desc"},
+        ).json()
+        assert [item["name"] for item in name_desc["files"]] == [
+            "zeta",
+            "alpha",
+            "c_large.txt",
+            "b_small.txt",
+            "a_mid.txt",
+        ]
+
+        # sort=mtime 默认降序（最新在前），order=asc 升序（最旧在前），目录始终前置
+        mtime_default = client.get(
+            "/api/workspace/files",
+            params={"include_system": "false", "sort": "mtime"},
+        ).json()
+        assert [item["name"] for item in mtime_default["files"]] == [
+            "zeta",
+            "alpha",
+            "b_small.txt",
+            "c_large.txt",
+            "a_mid.txt",
+        ]
+        mtime_asc = client.get(
+            "/api/workspace/files",
+            params={"include_system": "false", "sort": "mtime", "order": "asc"},
+        ).json()
+        assert [item["name"] for item in mtime_asc["files"]] == [
+            "alpha",
+            "zeta",
+            "a_mid.txt",
+            "c_large.txt",
+            "b_small.txt",
+        ]
+
+        # sort=size 默认降序（最大在前），order=asc 升序（最小在前）
+        size_default = client.get(
+            "/api/workspace/files",
+            params={"include_system": "false", "sort": "size"},
+        ).json()
+        assert [item["name"] for item in size_default["files"][2:]] == [
+            "c_large.txt",
+            "a_mid.txt",
+            "b_small.txt",
+        ]
+        size_asc = client.get(
+            "/api/workspace/files",
+            params={"include_system": "false", "sort": "size", "order": "asc"},
+        ).json()
+        assert [item["name"] for item in size_asc["files"][2:]] == [
+            "b_small.txt",
+            "a_mid.txt",
+            "c_large.txt",
+        ]
+
+        # 子目录内不隐藏点文件，hidden_system_count 为 0
+        sub_res = client.get(
+            "/api/workspace/files",
+            params={"path": "alpha", "include_system": "false"},
+        ).json()
+        assert sub_res["total"] == 2
+        assert sub_res["hidden_system_count"] == 0
+        assert {item["name"] for item in sub_res["files"]} == {".local", "note.md"}
+
+        # 非法 sort / order 返回 422
+        assert client.get("/api/workspace/files", params={"sort": "invalid"}).status_code == 422
+        assert client.get("/api/workspace/files", params={"order": "sideways"}).status_code == 422
+
+
+def test_web_workspace_status_breakdown_caching_and_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws_dir, app = _make_workspace_app(tmp_path)
+    (ws_dir / "docs").mkdir()
+    (ws_dir / "docs" / "readme.md").write_bytes(b"u" * 120)
+    (ws_dir / "top.txt").write_bytes(b"t" * 30)
+    (ws_dir / ".cache").mkdir()
+    (ws_dir / ".cache" / "pkg.whl").write_bytes(b"c" * 200)
+    (ws_dir / ".tmp").mkdir()
+    (ws_dir / ".tmp" / "work.tmp").write_bytes(b"1" * 40)
+    (ws_dir / ".outputs").mkdir()
+    (ws_dir / ".outputs" / "exec.log").write_bytes(b"2" * 60)
+    (ws_dir / ".scratch").mkdir()
+    (ws_dir / ".scratch" / "frame.raw").write_bytes(b"3" * 50)
+
+    scan_calls = 0
+    real_scan = storage_mod._scan_usage_breakdown
+
+    def counting_breakdown(root: Path) -> tuple[int, dict[str, int]]:
+        nonlocal scan_calls
+        scan_calls += 1
+        return real_scan(root)
+
+    monkeypatch.setattr(storage_mod, "_scan_usage_breakdown", counting_breakdown)
+
+    with TestClient(app) as client:
+        st1 = client.get("/api/workspace/status").json()
+        assert st1["available"] is True
+        assert st1["breakdown"] == {
+            "user_bytes": 150,
+            "cache_bytes": 200,
+            "temp_bytes": 150,
+        }
+        assert st1["used_bytes"] == 500
+        assert scan_calls == 1
+
+        # TTL 内再次查询直接命中缓存，不重复扫描磁盘
+        st2 = client.get("/api/workspace/status").json()
+        assert st2["breakdown"] == st1["breakdown"]
+        assert scan_calls == 1
+
+        # 通过 Workspace 写入/删除会同步增量更新缓存分类计数
+        ws = app.state.workspace.workspace()
+        ws.write("docs/extra.txt", b"x" * 25)
+        ws.write(".cache/more.bin", b"y" * 10)
+        ws.delete("top.txt")
+        st3 = client.get("/api/workspace/status").json()
+        assert st3["breakdown"] == {
+            "user_bytes": 145,
+            "cache_bytes": 210,
+            "temp_bytes": 150,
+        }
+        assert st3["used_bytes"] == 505
+        assert scan_calls == 1
+
+        # 清理缓存后仅 cache_bytes 归零，响应附带最新 breakdown
+        cleaned_cache = client.post(
+            "/api/workspace/cleanup", json={"mode": "cache", "confirmed": True}
+        ).json()
+        assert cleaned_cache["breakdown"] == {
+            "user_bytes": 145,
+            "cache_bytes": 0,
+            "temp_bytes": 150,
+        }
+        assert cleaned_cache["used_bytes"] == 295
+
+        # 清理临时文件后 temp_bytes 归零，user_bytes 保持不变
+        cleaned_temp = client.post(
+            "/api/workspace/cleanup", json={"mode": "temp", "confirmed": True}
+        ).json()
+        assert cleaned_temp["breakdown"] == {
+            "user_bytes": 145,
+            "cache_bytes": 0,
+            "temp_bytes": 0,
+        }
+        assert cleaned_temp["used_bytes"] == 145
+
+
+def test_web_workspace_file_preview_download_limits_and_security(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    ws_dir, app = _make_workspace_app(tmp_path)
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    outside_file = outside_dir / "secret.txt"
+    outside_file.write_text("TOP_SECRET", encoding="utf-8")
+
+    # 1. 准备文本、代码、HTML、GBK、图片、SVG、二进制与超大文本文件
+    (ws_dir / "docs").mkdir()
+    (ws_dir / "docs" / "报告.md").write_text("# 标题\n正文内容\n", encoding="utf-8", newline="\n")
+    (ws_dir / "page.html").write_text("<script>alert(1)</script>", encoding="utf-8", newline="\n")
+    (ws_dir / "config.json").write_text('{"ok": true}\n', encoding="utf-8", newline="\n")
+    (ws_dir / "gbk.txt").write_bytes("中文日志".encode("gbk"))
+    (ws_dir / "README").write_text("plain readme", encoding="utf-8", newline="\n")
+
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+    jpg_bytes = b"\xff\xd8\xff\xe0" + b"\x00" * 32
+    webp_bytes = b"RIFF\x24\x00\x00\x00WEBP" + b"\x00" * 24
+    gif_bytes = b"GIF89a" + b"\x00" * 24
+    (ws_dir / "plot.png").write_bytes(png_bytes)
+    (ws_dir / "photo.jpg").write_bytes(jpg_bytes)
+    (ws_dir / "banner.webp").write_bytes(webp_bytes)
+    (ws_dir / "anim.gif").write_bytes(gif_bytes)
+
+    svg_bytes = b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'
+    (ws_dir / "icon.svg").write_bytes(svg_bytes)
+    (ws_dir / "fake.png").write_bytes(b"<html>not a png</html>")
+    (ws_dir / "archive.bin").write_bytes(b"\x00\x01\x02\x03binary")
+
+    # 超过 512 KiB 的多字节 UTF-8 文本，验证截断上限且不破坏末尾 UTF-8 字符
+    big_text = ("中文行0123456789\n") * 30_000
+    big_raw = big_text.encode("utf-8")
+    assert len(big_raw) > storage_mod.PREVIEW_MAX_TEXT_BYTES
+    (ws_dir / "huge.log").write_bytes(big_raw)
+
+    with TestClient(app) as client:
+        # 文本 / JSON / HTML / 无扩展名文本均以 text/plain; charset=utf-8 + nosniff 安全返回
+        md_res = client.get("/api/workspace/file", params={"path": "docs/报告.md"})
+        assert md_res.status_code == 200
+        assert md_res.headers["content-type"] == "text/plain; charset=utf-8"
+        assert md_res.headers["x-content-type-options"] == "nosniff"
+        assert md_res.headers["x-workspace-preview-kind"] == "text"
+        assert md_res.headers["x-workspace-truncated"] == "false"
+        assert md_res.text == "# 标题\n正文内容\n"
+
+        html_res = client.get("/api/workspace/file", params={"path": "page.html"})
+        assert html_res.status_code == 200
+        assert html_res.headers["content-type"] == "text/plain; charset=utf-8"
+        assert html_res.headers["x-content-type-options"] == "nosniff"
+        assert html_res.text == "<script>alert(1)</script>"
+
+        assert client.get("/api/workspace/file", params={"path": "config.json"}).status_code == 200
+        assert client.get("/api/workspace/file", params={"path": "README"}).text == "plain readme"
+
+        gbk_res = client.get("/api/workspace/file", params={"path": "gbk.txt"})
+        assert gbk_res.status_code == 200
+        assert gbk_res.headers.get("x-workspace-encoding-fallback") == "true"
+
+        # 超大文本预览截断在 512 KiB 内且末尾 UTF-8 无损；下载模式返回完整字节
+        huge_preview = client.get("/api/workspace/file", params={"path": "huge.log"})
+        assert huge_preview.status_code == 200
+        assert huge_preview.headers["x-workspace-truncated"] == "true"
+        assert huge_preview.headers["x-workspace-total-bytes"] == str(len(big_raw))
+        assert len(huge_preview.content) <= storage_mod.PREVIEW_MAX_TEXT_BYTES
+        assert "\ufffd" not in huge_preview.content.decode("utf-8")
+
+        huge_dl = client.get("/api/workspace/file", params={"path": "huge.log", "download": "true"})
+        assert huge_dl.status_code == 200
+        assert huge_dl.headers["x-content-type-options"] == "nosniff"
+        assert "attachment" in huge_dl.headers["content-disposition"].lower()
+        assert huge_dl.content == big_raw
+
+        # 常见光栅图片预览返回真实 image/*，SVG / 伪造图片 / 二进制文件在预览模式被拒绝 (415)
+        for name, expected_mime, expected_bytes in (
+            ("plot.png", "image/png", png_bytes),
+            ("photo.jpg", "image/jpeg", jpg_bytes),
+            ("banner.webp", "image/webp", webp_bytes),
+            ("anim.gif", "image/gif", gif_bytes),
+        ):
+            img_res = client.get("/api/workspace/file", params={"path": name})
+            assert img_res.status_code == 200
+            assert img_res.headers["content-type"] == expected_mime
+            assert img_res.headers["x-content-type-options"] == "nosniff"
+            assert img_res.headers["x-workspace-preview-kind"] == "image"
+            assert img_res.content == expected_bytes
+
+        for blocked in ("icon.svg", "fake.png", "archive.bin"):
+            res = client.get("/api/workspace/file", params={"path": blocked})
+            assert res.status_code == 415
+            assert res.headers["x-content-type-options"] == "nosniff"
+
+        # SVG 与二进制文件在 download=true 下作为附件安全下载
+        svg_dl = client.get("/api/workspace/file", params={"path": "icon.svg", "download": "true"})
+        assert svg_dl.status_code == 200
+        assert svg_dl.headers["content-type"] == "application/octet-stream"
+        assert "attachment" in svg_dl.headers["content-disposition"].lower()
+        assert svg_dl.headers["x-content-type-options"] == "nosniff"
+        assert svg_dl.content == svg_bytes
+
+        # 中文文件名附件下载正确设置 RFC 5987 Content-Disposition
+        cn_dl = client.get(
+            "/api/workspace/file", params={"path": "docs/报告.md", "download": "true"}
+        )
+        assert cn_dl.status_code == 200
+        assert "attachment" in cn_dl.headers["content-disposition"].lower()
+        assert cn_dl.content == "# 标题\n正文内容\n".encode()
+
+        # 超大图片在预览模式返回 413，下载模式仍可完整下载
+        with monkeypatch.context() as mp:
+            mp.setattr(storage_mod, "PREVIEW_MAX_IMAGE_BYTES", 16)
+            too_big = client.get("/api/workspace/file", params={"path": "plot.png"})
+            assert too_big.status_code == 413
+            assert too_big.headers["x-content-type-options"] == "nosniff"
+            ok_dl = client.get(
+                "/api/workspace/file", params={"path": "plot.png", "download": "true"}
+            )
+            assert ok_dl.status_code == 200 and ok_dl.content == png_bytes
+
+        # 缺失文件 404，目录与越界路径 400，空路径 422
+        assert client.get("/api/workspace/file", params={"path": "missing.txt"}).status_code == 404
+        assert client.get("/api/workspace/file", params={"path": "docs"}).status_code == 400
+        assert (
+            client.get("/api/workspace/file", params={"path": "docs", "download": "true"}).status_code
+            == 400
+        )
+        assert client.get("/api/workspace/file", params={"path": ""}).status_code == 422
+        for bad in ("../outside/secret.txt", "docs/../../outside/secret.txt", "/etc/passwd", "a\\b"):
+            assert client.get("/api/workspace/file", params={"path": bad}).status_code == 400
+            assert (
+                client.get(
+                    "/api/workspace/file", params={"path": bad, "download": "true"}
+                ).status_code
+                == 400
+            )
+
+        # 符号链接逃逸拒绝（工作区外部文件/目录），内部合法软链接允许
+        escape_file_link = ws_dir / "escape_secret.txt"
+        escape_dir_link = ws_dir / "escape_dir"
+        internal_link = ws_dir / "internal_readme.txt"
+        used_junction = False
+        try:
+            escape_file_link.symlink_to(outside_file)
+            escape_dir_link.symlink_to(outside_dir, target_is_directory=True)
+            internal_link.symlink_to(ws_dir / "README")
+        except OSError:
+            if os.name == "nt":
+                proc = subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", str(escape_dir_link), str(outside_dir)],
+                    capture_output=True,
+                    check=False,
+                )
+                if proc.returncode == 0:
+                    used_junction = True
+        try:
+            if escape_file_link.is_symlink():
+                assert (
+                    client.get("/api/workspace/file", params={"path": "escape_secret.txt"}).status_code
+                    == 400
+                )
+                assert (
+                    client.get(
+                        "/api/workspace/file",
+                        params={"path": "escape_secret.txt", "download": "true"},
+                    ).status_code
+                    == 400
+                )
+            if escape_dir_link.exists() or escape_dir_link.is_symlink():
+                assert (
+                    client.get(
+                        "/api/workspace/file", params={"path": "escape_dir/secret.txt"}
+                    ).status_code
+                    == 400
+                )
+                assert (
+                    client.get(
+                        "/api/workspace/file",
+                        params={"path": "escape_dir/secret.txt", "download": "true"},
+                    ).status_code
+                    == 400
+                )
+            if internal_link.is_symlink():
+                ok_internal = client.get("/api/workspace/file", params={"path": "internal_readme.txt"})
+                assert ok_internal.status_code == 200 and ok_internal.text == "plain readme"
+        finally:
+            if used_junction and escape_dir_link.exists():
+                escape_dir_link.rmdir()
+
+
+def test_web_workspace_file_requires_console_auth_when_enabled(tmp_path: Path) -> None:
+    ws_dir, app = _make_workspace_app(tmp_path, auth_token="secret-console-token")
+    (ws_dir / "note.txt").write_text("private", encoding="utf-8")
+
+    with TestClient(app) as client:
+        assert client.get("/api/workspace/file", params={"path": "note.txt"}).status_code == 401
+        ok = client.get(
+            "/api/workspace/file",
+            params={"path": "note.txt"},
+            headers={"Authorization": "Bearer secret-console-token"},
+        )
+        assert ok.status_code == 200 and ok.text == "private"

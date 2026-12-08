@@ -10,7 +10,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Literal
 
 import httpx
@@ -52,11 +52,21 @@ from .workspace import CATEGORY_LABELS as WORKSPACE_CATEGORIES
 from .workspace import CleanupMode, WorkspaceService, WorkspaceUnavailable
 from .workspace import build_tools as workspace_tools
 from .workspace.executor import WorkspaceBusyError, WorkspaceOverloadedError
+from .workspace.storage import (
+    FileSortField,
+    PreviewTooLargeError,
+    PreviewUnsupportedError,
+    SortOrder,
+)
 
 SESSION_COOKIE = "mybot_console_session"
 PUBLIC_API_PATHS = frozenset(
     {"/api/health", "/api/auth/status", "/api/auth/login", "/api/auth/logout"}
 )
+_WORKSPACE_FILE_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "Cache-Control": "no-store",
+}
 
 
 class SaveConfig(Model):
@@ -630,22 +640,117 @@ def create_app(config_path: Path, *, connect_mcp: bool = True) -> FastAPI:
             "providers_health": runtime.provider_coordinator.status(),
         }
 
+    async def attach_workspace_breakdown(result: JsonObject) -> JsonObject:
+        if result.get("available"):
+            with suppress(WorkspaceUnavailable, OSError, ValueError):
+                ws = await asyncio.to_thread(workspace_service.workspace)
+                breakdown = await asyncio.to_thread(ws.usage_breakdown, refresh_if_exec_dirty=True)
+                result["breakdown"] = JSON_OBJECT.validate_python(breakdown)
+                used = breakdown["user_bytes"] + breakdown["cache_bytes"] + breakdown["temp_bytes"]
+                result["used_bytes"] = used
+                max_bytes = result.get("max_bytes")
+                if isinstance(max_bytes, int):
+                    over = used > max_bytes
+                    result["over_limit"] = over
+                    result["reason"] = (
+                        "已超出空间预算上限，新文件写入已暂停（仍允许执行命令清理文件）"
+                        if over
+                        else ""
+                    )
+        return result
+
     @app.get("/api/workspace/status")
     async def workspace_status() -> JsonObject:
+        if store.settings.workspace.enabled:
+            with suppress(WorkspaceUnavailable, OSError, ValueError):
+                await asyncio.to_thread(workspace_service.prepare_sync)
+                ws = await asyncio.to_thread(workspace_service.workspace)
+                await asyncio.to_thread(ws.usage_breakdown, refresh_if_exec_dirty=True)
         result = await workspace_service.status()
+        await attach_workspace_breakdown(result)
         if result.get("restart_required"):
             result["configuration_notice"] = "工作区目录已改动，重启服务后完全生效"
         return result
 
     @app.get("/api/workspace/files")
     async def workspace_files(
-        path: str = "", offset: int = Query(default=0, ge=0), limit: int = Query(default=100, ge=1)
+        path: str = "",
+        offset: int = Query(default=0, ge=0),
+        limit: int = Query(default=100, ge=1),
+        sort: FileSortField = "name",
+        order: SortOrder | None = None,
+        include_system: bool = True,
     ) -> JsonObject:
-        return await workspace_service.files(path, offset, limit)
+        async with workspace_service.file_slot() as ws:
+            return await asyncio.to_thread(
+                ws.files,
+                path,
+                offset,
+                limit,
+                sort=sort,
+                order=order,
+                include_system=include_system,
+            )
+
+    @app.get("/api/workspace/file", response_model=None)
+    async def workspace_file(
+        path: str = Query(min_length=1),
+        download: bool = False,
+    ) -> Response:
+        async with workspace_service.file_slot() as ws:
+            if download:
+                resolved, st = await asyncio.to_thread(ws.resolve_regular_file, path)
+                download_name = (
+                    PurePosixPath(path).name.replace("\r", "").replace("\n", "") or resolved.name
+                )
+                return FileResponse(
+                    path=resolved,
+                    media_type="application/octet-stream",
+                    filename=download_name,
+                    content_disposition_type="attachment",
+                    stat_result=st,
+                    headers=dict(_WORKSPACE_FILE_HEADERS),
+                )
+            try:
+                preview = await asyncio.to_thread(ws.read_preview, path)
+            except PreviewTooLargeError as error:
+                return JSONResponse(
+                    {"detail": str(error)},
+                    status_code=413,
+                    headers=dict(_WORKSPACE_FILE_HEADERS),
+                )
+            except PreviewUnsupportedError as error:
+                return JSONResponse(
+                    {"detail": str(error)},
+                    status_code=415,
+                    headers=dict(_WORKSPACE_FILE_HEADERS),
+                )
+        headers = {
+            **_WORKSPACE_FILE_HEADERS,
+            "Content-Disposition": "inline",
+            "X-Workspace-Preview-Kind": preview.kind,
+            "X-Workspace-Truncated": "true" if preview.truncated else "false",
+            "X-Workspace-Total-Bytes": str(preview.total_bytes),
+        }
+        if preview.kind == "image":
+            return FileResponse(
+                path=preview.path,
+                media_type=preview.media_type,
+                stat_result=preview.stat_result,
+                headers=headers,
+            )
+        if preview.encoding_fallback:
+            headers["X-Workspace-Encoding-Fallback"] = "true"
+        return Response(
+            content=preview.content or b"",
+            media_type=preview.media_type,
+            headers=headers,
+        )
 
     @app.post("/api/workspace/cleanup")
     async def workspace_cleanup(request: Cleanup) -> JsonObject:
-        return await workspace_service.cleanup(request.mode, request.paths, request.confirmed)
+        result = await workspace_service.cleanup(request.mode, request.paths, request.confirmed)
+        return await attach_workspace_breakdown(result)
 
     @app.post("/api/workspace/cancel")
     async def workspace_cancel() -> JsonObject:

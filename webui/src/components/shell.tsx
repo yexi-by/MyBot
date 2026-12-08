@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { ReactNode } from "react";
+import type { ReactNode, Ref } from "react";
 import {
   ArrowLeft,
   Check,
@@ -17,8 +17,10 @@ import {
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import {
+  changeMany,
   changedPaths,
   discardConflict,
+  getConfig,
   overwriteConflict,
   save,
   useConfig,
@@ -26,14 +28,18 @@ import {
 import { errorMessage } from "../lib/api";
 import { formatClock } from "../lib/format";
 import { restartSections } from "../lib/labels";
-import { navigate, useLocation } from "../lib/navigation";
+import { navigate, prefersReducedMotion, useLocation } from "../lib/navigation";
 import { dismissPower, restartMyBot, usePower } from "../lib/power";
-import { setConflictDialog, toast, useUi } from "../lib/ui";
+import { equal } from "../lib/types";
+import type { Json, Path } from "../lib/types";
+import { confirm, setConflictDialog, toast, useUi } from "../lib/ui";
 import type { Tone } from "../lib/ui";
-import { focusField } from "../routes";
+import { focusField, parseRoute } from "../routes";
 import { fieldLabel } from "../schema/fields";
 import { Dialog } from "./Dialog";
-import { Banner, Button, IconButton } from "./primitives";
+import { Banner, Button, IconButton, Popover } from "./primitives";
+
+export { Popover };
 
 const qqIdPattern = /^\d{5,15}$/;
 
@@ -138,50 +144,24 @@ export function CopyButton({ text, label, size = "sm" }: { text: string; label: 
   );
 }
 
-/** 点击触发的浮层，Esc 或点击外部关闭。 */
-export function Popover({
-  trigger,
-  children,
-  open,
-  onOpenChange,
-  label,
-}: {
-  trigger: ReactNode;
-  children: ReactNode;
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  label: string;
-}) {
-  const root = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!open) return;
-    const outside = (event: Event) => {
-      if (event.target instanceof Node && !root.current?.contains(event.target)) onOpenChange(false);
-    };
-    const key = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.stopPropagation();
-        onOpenChange(false);
-        root.current?.querySelector<HTMLElement>("button")?.focus();
-      }
-    };
-    document.addEventListener("pointerdown", outside);
-    document.addEventListener("keydown", key, true);
-    return () => {
-      document.removeEventListener("pointerdown", outside);
-      document.removeEventListener("keydown", key, true);
-    };
-  }, [open, onOpenChange]);
-  return (
-    <div className="popover-anchor" ref={root}>
-      {trigger}
-      {open && (
-        <div className="popover" role="dialog" aria-label={label}>
-          {children}
-        </div>
-      )}
-    </div>
-  );
+/** 放弃当前草稿中尚未保存的配置修改，恢复到上次成功保存（或外部最新）的基线。 */
+export function discardUnsavedChanges(): boolean {
+  const current = getConfig();
+  if (current.conflict) {
+    discardConflict();
+    return true;
+  }
+  if (!current.changed.length) return false;
+  const keys = [...new Set([...Object.keys(current.base), ...Object.keys(current.draft)])];
+  const entries: [Path, Json | undefined][] = keys
+    .filter((key) => !equal(current.base[key], current.draft[key]))
+    .map((key) => [
+      [key],
+      Object.hasOwn(current.base, key) ? structuredClone(current.base[key]) : undefined,
+    ]);
+  if (!entries.length) return false;
+  changeMany(entries);
+  return true;
 }
 
 function statusOf(state: ReturnType<typeof useConfig>): {
@@ -192,7 +172,7 @@ function statusOf(state: ReturnType<typeof useConfig>): {
 } {
   if (state.conflict) return { tone: "warning", icon: TriangleAlert, text: "外部已修改" };
   if (state.issues.length)
-    return { tone: "danger", icon: CircleAlert, text: state.issues.length + " 处需要修正" };
+    return { tone: "danger", icon: CircleAlert, text: state.issues.length + " 处待修正" };
   if (state.offline) return { tone: "warning", icon: WifiOff, text: "连接中断" };
   if (state.saving) return { tone: "neutral", icon: LoaderCircle, text: "保存中…", spin: true };
   if (state.error) return { tone: "danger", icon: CircleAlert, text: "保存失败" };
@@ -201,23 +181,35 @@ function statusOf(state: ReturnType<typeof useConfig>): {
   return { tone: "success", icon: Check, text: "已保存" };
 }
 
-/** 页头的保存状态；点开查看待修正字段、未保存内容和最近保存记录。 */
-export function SaveStatus() {
+/** 页头的保存状态；点开查看待修正字段、未保存内容、放弃修改与最近保存记录。 */
+export function SaveStatus({ onDiscard }: { onDiscard?: () => void } = {}) {
   const state = useConfig();
   const [open, setOpen] = useState(false);
   if (!state.loaded) return null;
   const status = statusOf(state);
   const Icon = status.icon;
   const unsaved = [...new Set(state.changed.map((path) => fieldLabel(state.draft, path)))];
+  const handleDiscard = () => {
+    setOpen(false);
+    if (onDiscard) {
+      onDiscard();
+      return;
+    }
+    if (discardUnsavedChanges()) toast("已放弃未保存修改");
+  };
   return (
     <Popover
       open={open}
       onOpenChange={setOpen}
       label="保存状态"
+      side="bottom"
+      align="end"
+      width={340}
       trigger={
         <button
           type="button"
           className={"save-status save-" + status.tone}
+          aria-haspopup="dialog"
           aria-expanded={state.conflict ? undefined : open}
           onClick={() => (state.conflict ? setConflictDialog(true) : setOpen(!open))}
         >
@@ -229,7 +221,7 @@ export function SaveStatus() {
       <div className="save-panel">
         {state.issues.length > 0 && (
           <section>
-            <h3>需要修正后才能保存</h3>
+            <h3>修正后即可保存</h3>
             <ul className="save-list">
               {state.issues.map((issue, index) => (
                 <li key={index}>
@@ -247,27 +239,46 @@ export function SaveStatus() {
                 </li>
               ))}
             </ul>
-          </section>
-        )}
-        {state.error && !state.issues.length && (
-          <section>
-            <h3>{state.offline ? "连接中断" : "保存没有完成"}</h3>
-            <p className="secondary">{state.error}</p>
-            {!state.offline && (
-              <Button size="sm" onClick={() => void save()}>
-                重试
+            {state.changed.length > 0 && !state.saving && (
+              <Button size="sm" variant="danger-ghost" onClick={handleDiscard}>
+                放弃修改
               </Button>
             )}
           </section>
         )}
+        {state.error && !state.issues.length && (
+          <section>
+            <h3>{state.offline ? "连接中断" : "保存失败"}</h3>
+            <p className="secondary">{state.error}</p>
+            <div className="row wrap">
+              {!state.offline && (
+                <Button size="sm" onClick={() => void save()}>
+                  重试
+                </Button>
+              )}
+              {state.changed.length > 0 && !state.saving && (
+                <Button size="sm" variant="danger-ghost" onClick={handleDiscard}>
+                  放弃修改
+                </Button>
+              )}
+            </div>
+          </section>
+        )}
         {unsaved.length > 0 && !state.issues.length && (
           <section>
-            <h3>尚未保存</h3>
+            <h3>未保存（{unsaved.length} 项）</h3>
             <p className="secondary">{unsaved.join("、")}</p>
-            {!state.saving && !state.offline && (
-              <Button size="sm" onClick={() => void save()}>
-                立即保存
-              </Button>
+            {!state.saving && (
+              <div className="row wrap">
+                {!state.offline && (
+                  <Button size="sm" onClick={() => void save()}>
+                    立即保存
+                  </Button>
+                )}
+                <Button size="sm" variant="danger-ghost" onClick={handleDiscard}>
+                  放弃修改
+                </Button>
+              </div>
             )}
           </section>
         )}
@@ -283,7 +294,7 @@ export function SaveStatus() {
               ))}
             </ul>
           ) : (
-            <p className="muted">本次打开控制台后还没有保存过修改。修改会在停止输入约 1 秒后自动保存。</p>
+            <p className="muted">停止编辑约 1 秒后自动保存。</p>
           )}
         </section>
       </div>
@@ -291,28 +302,63 @@ export function SaveStatus() {
   );
 }
 
-export function PageHeader({
-  title,
-  description,
-  actions,
-  save: showSave = true,
+/** 查找元素所在的详情滚动容器（优先 .detail-body，窄屏或未溢出时回退 null 表示窗口滚动）。 */
+export function getDetailScroller(from: Element | null): HTMLElement | null {
+  const body = from?.closest<HTMLElement>(".detail-body");
+  if (body && body.scrollHeight > body.clientHeight + 4) {
+    const overflowY = getComputedStyle(body).overflowY;
+    if (overflowY === "auto" || overflowY === "scroll") return body;
+  }
+  return null;
+}
+
+/** 详情区三段骨架：固定顶栏 + 可选固定槽（遥测/筛选）+ 独立滚动体（或撑满视口）。 */
+export function DetailPane({
+  header,
+  pinned,
+  pinnedFlush = false,
+  children,
+  scroll = "auto",
+  wide = false,
+  stack = false,
+  className = "",
+  bodyClassName = "",
+  bodyRef,
 }: {
-  title: ReactNode;
-  description?: ReactNode;
-  actions?: ReactNode;
-  save?: boolean;
+  header?: ReactNode;
+  pinned?: ReactNode;
+  pinnedFlush?: boolean;
+  children: ReactNode;
+  scroll?: "auto" | "fill";
+  wide?: boolean;
+  stack?: boolean;
+  className?: string;
+  bodyClassName?: string;
+  bodyRef?: Ref<HTMLDivElement>;
 }) {
   return (
-    <header className="page-header">
-      <div className="page-heading">
-        <h1>{title}</h1>
-        {description && <p className="page-description">{description}</p>}
+    <div className={["detail", className].filter(Boolean).join(" ")}>
+      {header && <div className="detail-sticky">{header}</div>}
+      {pinned && (
+        <div className={["detail-pinned", pinnedFlush ? "is-flush" : ""].filter(Boolean).join(" ")}>
+          {pinned}
+        </div>
+      )}
+      <div
+        ref={bodyRef}
+        className={[
+          "detail-body",
+          stack ? "stack" : "",
+          scroll === "fill" ? "is-fill" : "",
+          wide ? "is-wide" : "",
+          bodyClassName,
+        ]
+          .filter(Boolean)
+          .join(" ")}
+      >
+        {children}
       </div>
-      <div className="page-actions">
-        {showSave && <SaveStatus />}
-        {actions && <div className="page-extra">{actions}</div>}
-      </div>
-    </header>
+    </div>
   );
 }
 
@@ -381,6 +427,11 @@ export function MasterDetail({
   label: string;
   mode?: "split" | "section" | "dashboard";
 }) {
+  const detailRef = useRef<HTMLDivElement>(null);
+  const pathname = useLocation().split("?")[0];
+  useEffect(() => {
+    detailRef.current?.querySelector<HTMLElement>(".detail-body")?.scrollTo({ top: 0 });
+  }, [pathname]);
   return (
     <div
       className={[
@@ -396,7 +447,9 @@ export function MasterDetail({
       <nav className="md-list" aria-label={label}>
         {list}
       </nav>
-      <div className="md-detail">{children}</div>
+      <div className="md-detail" ref={detailRef}>
+        {children}
+      </div>
       {aside && (
         <>
           <div className="aside-scrim" aria-hidden="true" onClick={onCloseAside} />
@@ -450,6 +503,17 @@ export function SearchInput({
   );
 }
 
+function routeHasInlineSave(location: string): boolean {
+  const route = parseRoute(location);
+  if (route.page === "conversations") return route.kind !== null;
+  if (route.page === "providers") return Boolean(route.id);
+  if (route.page === "tools")
+    return route.view === "image" || (route.view === "mcp" && Boolean(route.id));
+  if (route.page === "settings")
+    return route.section === "napcat" || route.section === "runtime" || route.section === "server";
+  return false;
+}
+
 export function GlobalBanners() {
   const state = useConfig();
   const location = useLocation();
@@ -457,40 +521,154 @@ export function GlobalBanners() {
   // 配置文件页自身会说明错误，不重复显示。
   const repairing = location.startsWith("/settings/config-file");
   const sections = meta.restart_sections;
-  return (
-    <div className="global-banners">
-      {state.offline ? (
-        <Banner tone="danger" icon={WifiOff} title="无法连接控制台服务">
-          正在自动重试；恢复后会继续保存未保存的修改。
-        </Banner>
-      ) : state.repairPath && !repairing ? (
+  const hasInlineSave = routeHasInlineSave(location);
+
+  const confirmDiscard = async () => {
+    const accepted = await confirm({
+      title: "放弃未保存修改？",
+      message: "将丢弃当前尚未保存的配置更改，恢复到上次成功保存的内容。",
+      confirmLabel: "放弃修改",
+      danger: true,
+    });
+    if (accepted && discardUnsavedChanges()) toast("已放弃未保存修改");
+  };
+
+  const banners: ReactNode[] = [];
+  if (state.offline) {
+    banners.push(
+      <Banner key="offline" tone="danger" icon={WifiOff} title="无法连接控制台服务">
+        正在自动重试；恢复后会继续保存未保存的修改。
+      </Banner>,
+    );
+  } else if (state.repairPath && !repairing) {
+    banners.push(
+      <Banner
+        key="repair"
+        tone="danger"
+        icon={CircleAlert}
+        title="配置文件无效"
+        actions={
+          <Button size="sm" onClick={() => void navigate("/settings/config-file")}>
+            修复配置文件
+          </Button>
+        }
+      >
+        {state.error || "配置文件不符合要求"}
+      </Banner>,
+    );
+  } else if (state.loaded && !hasInlineSave) {
+    if (state.conflict) {
+      banners.push(
         <Banner
+          key="conflict"
+          tone="warning"
+          icon={TriangleAlert}
+          title="配置文件已被外部修改"
+          actions={
+            <Button size="sm" onClick={() => setConflictDialog(true)}>
+              处理冲突
+            </Button>
+          }
+        >
+          自动保存已暂停，你的未保存修改仍保留。
+        </Banner>,
+      );
+    } else if (state.issues.length > 0) {
+      const first = state.issues[0];
+      banners.push(
+        <Banner
+          key="issues"
           tone="danger"
           icon={CircleAlert}
-          title="配置文件无效"
+          title={`有 ${state.issues.length} 处配置待修正`}
           actions={
-            <Button size="sm" onClick={() => void navigate("/settings/config-file")}>
-              修复配置文件
-            </Button>
+            <>
+              <Button size="sm" onClick={() => void focusField(first.path)}>
+                前往修正
+              </Button>
+              {state.changed.length > 0 && (
+                <Button size="sm" variant="danger-ghost" onClick={() => void confirmDiscard()}>
+                  放弃修改
+                </Button>
+              )}
+            </>
           }
         >
-          {state.error || "配置文件不符合要求"}
-        </Banner>
-      ) : null}
-      {state.loaded && sections.length > 0 && (
+          {fieldLabel(state.draft, first.path)}：{first.message}
+        </Banner>,
+      );
+    } else if (state.error) {
+      banners.push(
         <Banner
-          tone="warning"
-          icon={RotateCw}
-          title="部分修改需要重启后生效"
+          key="save-error"
+          tone="danger"
+          icon={CircleAlert}
+          title="配置保存失败"
           actions={
-            <Button size="sm" onClick={() => void restartMyBot()}>
-              重启 MyBot
-            </Button>
+            <>
+              <Button size="sm" onClick={() => void save()}>
+                重试保存
+              </Button>
+              {state.changed.length > 0 && (
+                <Button size="sm" variant="danger-ghost" onClick={() => void confirmDiscard()}>
+                  放弃修改
+                </Button>
+              )}
+            </>
           }
         >
-          {sections.map((name) => restartSections[name] ?? name).join("、")}
-        </Banner>
-      )}
+          {state.error}
+        </Banner>,
+      );
+    }
+  }
+  if (state.loaded && sections.length > 0) {
+    banners.push(
+      <Banner
+        key="restart"
+        tone="warning"
+        icon={RotateCw}
+        title="部分修改需要重启后生效"
+        actions={
+          <Button size="sm" onClick={() => void restartMyBot()}>
+            重启 MyBot
+          </Button>
+        }
+      >
+        {sections.map((name) => restartSections[name] ?? name).join("、")}
+      </Banner>,
+    );
+  }
+
+  const open = banners.length > 0;
+  const lastBanners = useRef<ReactNode[]>([]);
+  const [, setTick] = useState(0);
+  if (open) lastBanners.current = banners;
+  useEffect(() => {
+    if (open) return;
+    if (!lastBanners.current.length) return;
+    if (prefersReducedMotion()) {
+      lastBanners.current = [];
+      setTick((value) => value + 1);
+      return;
+    }
+    const timer = setTimeout(() => {
+      lastBanners.current = [];
+      setTick((value) => value + 1);
+    }, 210);
+    return () => clearTimeout(timer);
+  }, [open]);
+
+  const rendered = open ? banners : lastBanners.current;
+  return (
+    <div
+      className={"global-banners-wrap" + (open ? " is-open" : "")}
+      aria-hidden={!open || undefined}
+      inert={!open ? true : undefined}
+    >
+      <div className="global-banners-inner">
+        <div className="global-banners">{rendered}</div>
+      </div>
     </div>
   );
 }

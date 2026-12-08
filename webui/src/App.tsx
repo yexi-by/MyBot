@@ -3,14 +3,25 @@ import { CircleAlert, KeyRound, LogOut, Menu, Monitor, Moon, Search, Settings, S
 import { CommandPalette } from "./components/CommandPalette";
 import { GlobalDialog, Toasts } from "./components/Overlays";
 import { ConflictDialog, GlobalBanners, PowerOverlay, QQAvatar } from "./components/shell";
-import { Button, EmptyState, IconButton, Spinner, StatusDot } from "./components/primitives";
+import { Button, EmptyState, IconButton, Popover, Spinner, StatusDot, Tooltip } from "./components/primitives";
 import { errorMessage, loginConsole, logoutConsole, refreshAuthGate, useAuthGate } from "./lib/api";
 import { getConfig, loadConfig, pollConfig, save, useConfig } from "./lib/config";
 import { linkHandler, navigate, useLocation } from "./lib/navigation";
 import { accountResource, runtimeResource, useResource } from "./lib/resource";
 import { isSubagentActive } from "./lib/sessions";
-import { cycleTheme, themeLabels, useTheme } from "./lib/theme";
-import { activeSaver, setConflictDialog, setNav, setPalette, toast, useUi } from "./lib/ui";
+import { setSkin, setTheme, skinLabels, themeLabels, useSkin, useTheme } from "./lib/theme";
+import type { Skin, Theme } from "./lib/theme";
+import {
+  activeSaver,
+  isMacPlatform,
+  modKeyLabel,
+  setConflictDialog,
+  setNav,
+  setPalette,
+  toast,
+  useMediaQuery,
+  useUi,
+} from "./lib/ui";
 import { ConversationsPage } from "./pages/Conversations";
 import { OverviewPage } from "./pages/Overview";
 import { PromptsPage } from "./pages/Prompts";
@@ -63,9 +74,61 @@ function Logo() {
 }
 
 const themeIcons = { system: Monitor, light: Sun, dark: Moon };
+const themeOptions: Theme[] = ["light", "dark", "system"];
+const skinOptions: Skin[] = ["clean", "gradient"];
+
+function AppearancePanel() {
+  const theme = useTheme();
+  const skin = useSkin();
+  return (
+    <div className="theme-popover">
+      <div className="theme-popover-group">
+        <span className="theme-popover-label">外观主题</span>
+        <div className="theme-mode-grid">
+          {themeOptions.map((value) => {
+            const Icon = themeIcons[value];
+            const active = theme === value;
+            return (
+              <button
+                key={value}
+                type="button"
+                className={"theme-mode-btn" + (active ? " active" : "")}
+                aria-pressed={active}
+                onClick={() => setTheme(value)}
+              >
+                <Icon size={16} aria-hidden="true" />
+                <span>{themeLabels[value]}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+      <div className="theme-popover-group">
+        <span className="theme-popover-label">界面皮肤</span>
+        <div className="theme-skin-grid">
+          {skinOptions.map((value) => {
+            const active = skin === value;
+            return (
+              <button
+                key={value}
+                type="button"
+                className={"theme-skin-btn" + (active ? " active" : "")}
+                aria-pressed={active}
+                onClick={() => setSkin(value)}
+              >
+                <span className={"theme-skin-swatch is-" + value} aria-hidden="true" />
+                <span>{skinLabels[value]}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+}
 
 /** 导航轨顶部的机器人账号：头像、昵称与连接状态，点击进入 NapCat 设置。 */
-function SidebarAccount() {
+function SidebarAccount({ mobile }: { mobile: boolean }) {
   const runtime = useResource(runtimeResource, 10_000).data;
   const account = useResource(accountResource, 60_000).data;
   const known = runtime !== null;
@@ -80,25 +143,42 @@ function SidebarAccount() {
   }, [known, bot, loaded]);
   const nickname = loaded === bot ? (account?.nickname ?? "") : "";
   const status = !known ? "QQ 状态未知" : bots.length ? "QQ 已连接" : "QQ 未连接";
-  const names = bots.map((id) => (id === bot && nickname ? nickname + "（" + id + "）" : id));
+  const title = nickname || status;
+  const detailText = bots.length
+    ? status + " · " + (bots.length > 1 ? bot + " 等 " + bots.length + " 个账号" : bot)
+    : status;
   return (
-    <a
-      className="sidebar-account"
-      href="/settings/napcat"
-      onClick={linkHandler("/settings/napcat", () => setNav(false))}
-      title={bots.length ? status + "：" + names.join("、") : status}
+    <Tooltip
+      side="right"
+      offset={16}
+      delayMs={0}
+      disabled={mobile}
+      content={
+        <span className="rail-tooltip">
+          <span className="rail-tooltip-title">{title}</span>
+          {detailText !== title && <span className="rail-tooltip-sub">{detailText}</span>}
+          <span className="rail-tooltip-hint">点击配置 NapCat</span>
+        </span>
+      }
     >
-      <span className="sidebar-avatar">
-        <QQAvatar key={bot} kind="user" id={bot} name={nickname} size="md" />
-        <StatusDot tone={bots.length ? "success" : known ? "warning" : "neutral"} />
-      </span>
-      <span className="sidebar-account-text">
-        <span className="sidebar-account-name">{nickname || status}</span>
-        {bot && (
-          <span className="muted num">{bots.length > 1 ? bot + " 等 " + bots.length + " 个账号" : bot}</span>
-        )}
-      </span>
-    </a>
+      <a
+        className="sidebar-account"
+        href="/settings/napcat"
+        aria-label={(nickname ? nickname + "，" : "") + status + "，点击配置 NapCat"}
+        onClick={linkHandler("/settings/napcat", () => setNav(false))}
+      >
+        <span className="sidebar-avatar">
+          <QQAvatar key={bot} kind="user" id={bot} name={nickname} size="md" />
+          <StatusDot tone={bots.length ? "success" : known ? "warning" : "neutral"} />
+        </span>
+        <span className="sidebar-account-text">
+          <span className="sidebar-account-name">{nickname || status}</span>
+          {bot && (
+            <span className="muted num">{bots.length > 1 ? bot + " 等 " + bots.length + " 个账号" : bot}</span>
+          )}
+        </span>
+      </a>
+    </Tooltip>
   );
 }
 
@@ -106,16 +186,19 @@ function Sidebar({ route }: { route: Route }) {
   const theme = useTheme();
   const auth = useAuthGate();
   const runtime = useResource(runtimeResource, 10_000).data;
+  const mobile = useMediaQuery("(max-width: 767px)");
+  const [themeOpen, setThemeOpen] = useState(false);
   const busyTurns =
     (runtime?.turns.length ?? 0) +
     (runtime?.subagents?.filter((item) => isSubagentActive(item.state)).length ?? 0);
   const ThemeIcon = themeIcons[theme];
   const mainNav = navItems.filter((item) => item.page !== "settings");
   const settingsActive = route.page === "settings";
+  const searchShortcut = isMacPlatform() ? modKeyLabel() + "K" : modKeyLabel() + " K";
   return (
     <aside className="sidebar" aria-label="主导航">
       <div className="sidebar-head">
-        <SidebarAccount />
+        <SidebarAccount mobile={mobile} />
         <IconButton className="sidebar-close" icon={X} label="关闭导航" onClick={() => setNav(false)} />
       </div>
       <nav className="nav">
@@ -124,67 +207,101 @@ function Sidebar({ route }: { route: Route }) {
           const active = route.page === item.page;
           const badge = item.page === "sessions" && busyTurns > 0 ? busyTurns : 0;
           return (
-            <a
+            <Tooltip
               key={item.path}
-              href={item.path}
-              className={"nav-item" + (active ? " active" : "")}
-              aria-current={active ? "page" : undefined}
-              title={item.label}
-              onClick={linkHandler(item.path, () => setNav(false))}
+              content={badge > 0 ? item.label + " · " + badge + " 进行中" : item.label}
+              side="right"
+              offset={16}
+              delayMs={0}
+              disabled={mobile}
             >
-              <Icon size={20} aria-hidden="true" />
-              <span className="nav-label">{item.label}</span>
-              {badge > 0 && <span className="nav-badge num">{badge > 99 ? "99+" : badge}</span>}
-            </a>
+              <a
+                href={item.path}
+                className={"nav-item" + (active ? " active" : "")}
+                aria-current={active ? "page" : undefined}
+                aria-label={item.label}
+                onClick={linkHandler(item.path, () => setNav(false))}
+              >
+                <Icon size={20} aria-hidden="true" />
+                <span className="nav-label">{item.label}</span>
+                {badge > 0 && <span className="nav-badge num">{badge > 99 ? "99+" : badge}</span>}
+              </a>
+            </Tooltip>
           );
         })}
       </nav>
       <div className="sidebar-foot">
-        <button
-          type="button"
-          className="nav-item sidebar-search"
-          onClick={() => {
-            setNav(false);
-            setPalette(true);
-          }}
-          title="搜索或跳转（Ctrl+K）"
-          aria-label="搜索或跳转"
-        >
-          <Search size={19} aria-hidden="true" />
-          <span className="nav-label">搜索或跳转</span>
-          <kbd>Ctrl K</kbd>
-        </button>
-        <button
-          type="button"
-          className="nav-item"
-          title={"主题：" + themeLabels[theme] + "，点击切换"}
-          aria-label={"主题：" + themeLabels[theme] + "，点击切换"}
-          onClick={cycleTheme}
-        >
-          <ThemeIcon size={19} aria-hidden="true" />
-          <span className="nav-label">{"主题：" + themeLabels[theme]}</span>
-        </button>
-        <a
-          href="/settings"
-          className={"nav-item" + (settingsActive ? " active" : "")}
-          aria-current={settingsActive ? "page" : undefined}
-          title="设置"
-          onClick={linkHandler("/settings", () => setNav(false))}
-        >
-          <Settings size={19} aria-hidden="true" />
-          <span className="nav-label">设置</span>
-        </a>
-        {auth.protected && (
+        <Tooltip content="搜索或跳转" shortcut={searchShortcut} side="right" offset={16} delayMs={0} disabled={mobile}>
           <button
             type="button"
-            className="nav-item"
-            title="锁定并退出当前浏览器登录"
-            aria-label="锁定退出"
-            onClick={() => void logoutConsole()}
+            className="nav-item sidebar-search"
+            onClick={() => {
+              setNav(false);
+              setPalette(true);
+            }}
+            aria-label="搜索或跳转"
           >
-            <LogOut size={19} aria-hidden="true" />
-            <span className="nav-label">锁定退出</span>
+            <Search size={19} aria-hidden="true" />
+            <span className="nav-label">搜索或跳转</span>
+            <kbd>{searchShortcut}</kbd>
           </button>
+        </Tooltip>
+        <Popover
+          open={themeOpen}
+          onOpenChange={setThemeOpen}
+          side={mobile ? "top" : "right"}
+          align={mobile ? "start" : "end"}
+          offset={mobile ? 8 : 16}
+          width={248}
+          label="外观与皮肤"
+          trigger={
+            <Tooltip
+              content={"外观 · " + themeLabels[theme]}
+              side="right"
+              offset={16}
+              delayMs={0}
+              disabled={mobile || themeOpen}
+            >
+              <button
+                type="button"
+                className={"nav-item" + (themeOpen ? " active" : "")}
+                aria-label={"外观与皮肤（当前：" + themeLabels[theme] + "）"}
+                aria-haspopup="dialog"
+                aria-expanded={themeOpen}
+                onClick={() => setThemeOpen((open) => !open)}
+              >
+                <ThemeIcon size={19} aria-hidden="true" />
+                <span className="nav-label">{"外观：" + themeLabels[theme]}</span>
+              </button>
+            </Tooltip>
+          }
+        >
+          <AppearancePanel />
+        </Popover>
+        <Tooltip content="设置" side="right" offset={16} delayMs={0} disabled={mobile}>
+          <a
+            href="/settings"
+            className={"nav-item" + (settingsActive ? " active" : "")}
+            aria-current={settingsActive ? "page" : undefined}
+            aria-label="设置"
+            onClick={linkHandler("/settings", () => setNav(false))}
+          >
+            <Settings size={19} aria-hidden="true" />
+            <span className="nav-label">设置</span>
+          </a>
+        </Tooltip>
+        {auth.protected && (
+          <Tooltip content="锁定并退出登录" side="right" offset={16} delayMs={0} disabled={mobile}>
+            <button
+              type="button"
+              className="nav-item"
+              aria-label="锁定退出"
+              onClick={() => void logoutConsole()}
+            >
+              <LogOut size={19} aria-hidden="true" />
+              <span className="nav-label">锁定退出</span>
+            </button>
+          </Tooltip>
         )}
       </div>
     </aside>
@@ -194,6 +311,7 @@ function Sidebar({ route }: { route: Route }) {
 function UnlockScreen() {
   const theme = useTheme();
   const ThemeIcon = themeIcons[theme];
+  const [themeOpen, setThemeOpen] = useState(false);
   const [token, setToken] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
@@ -222,16 +340,30 @@ function UnlockScreen() {
             <Logo />
             <span className="brand-name">MyBot</span>
           </span>
-          <IconButton
-            icon={ThemeIcon}
-            label={"切换主题（当前：" + themeLabels[theme] + "）"}
-            onClick={cycleTheme}
-          />
+          <Popover
+            open={themeOpen}
+            onOpenChange={setThemeOpen}
+            side="bottom"
+            align="end"
+            width={248}
+            label="外观与皮肤"
+            trigger={
+              <IconButton
+                icon={ThemeIcon}
+                label={"外观与皮肤（当前：" + themeLabels[theme] + "）"}
+                aria-haspopup="dialog"
+                aria-expanded={themeOpen}
+                onClick={() => setThemeOpen((open) => !open)}
+              />
+            }
+          >
+            <AppearancePanel />
+          </Popover>
         </div>
         <div className="stack">
           <div>
             <h2>控制台已锁定</h2>
-            <p className="muted small">请输入控制台访问口令（server.auth_token）以继续管理。</p>
+            <p className="muted small">请输入访问口令解锁控制台</p>
           </div>
           <label className="unlock-field">
             <span className="sr-only">访问口令</span>
@@ -333,7 +465,7 @@ function Page({ route }: { route: Route }) {
             title="页面不存在"
             action={<Button onClick={() => void navigate("/")}>返回概览</Button>}
           >
-            地址可能已经变更，可以用 Ctrl+K 搜索要找的内容。
+            地址可能已经变更，可以用 {isMacPlatform() ? modKeyLabel() + "K" : modKeyLabel() + "+K"} 搜索要找的内容。
           </EmptyState>
         </div>
       );
