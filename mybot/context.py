@@ -503,8 +503,8 @@ class ContextLedger:
         self.compactions = 0
         self.last_request_at = 0.0
         self.last_usage = UsageDetails()
-        # (last_actual_total_tokens, estimated_tokens_at_anchor)
-        self.usage_anchor: tuple[int, int] | None = None
+        # (last_actual_total_tokens, base_est_at_anchor, extra_est_at_anchor)
+        self.usage_anchor: tuple[int, int, int] | None = None
         self.tools_est_tokens = 0
         self.prompt_tokens_total = 0
         self.cached_tokens_total = 0
@@ -929,12 +929,14 @@ class ContextLedger:
 
     def total_tokens(self, *, extra_est: int = 0) -> int:
         """上次真实 API usage + 新增条目估算；无锚点或历史被缩减后直接返回当前估算。"""
-        current_est = self.conversation_est_tokens() + self.tools_est_tokens + extra_est
+        base_est = self.conversation_est_tokens() + self.tools_est_tokens
         if self.usage_anchor is not None:
-            actual, anchor_est = self.usage_anchor
-            if current_est >= anchor_est:
-                return actual + (current_est - anchor_est)
-        return max(0, current_est)
+            actual, anchor_base_est, anchor_extra_est = self.usage_anchor
+            if base_est >= anchor_base_est:
+                return max(
+                    0, actual + (base_est - anchor_base_est) + (extra_est - anchor_extra_est)
+                )
+        return max(0, base_est + extra_est)
 
     def update_usage(
         self,
@@ -943,6 +945,7 @@ class ContextLedger:
         sent_body_est: int,
         post_step_est: int,
         tools_est: int,
+        action_est: int = 0,
     ) -> None:
         self.last_usage = details
         self.last_request_at = time.monotonic()
@@ -956,7 +959,13 @@ class ContextLedger:
                 if details.output_tokens is not None
                 else max(0, post_step_est - sent_body_est)
             )
-            self.usage_anchor = (details.input_tokens + output_tokens, post_step_est)
+            anchor_extra = max(0, action_est)
+            anchor_base = max(0, post_step_est - anchor_extra)
+            self.usage_anchor = (
+                details.input_tokens + output_tokens,
+                anchor_base,
+                anchor_extra,
+            )
 
     @staticmethod
     def _plan_unload_media_parts(

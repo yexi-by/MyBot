@@ -1593,15 +1593,17 @@ class ModelSession:
         details = UsageDetails(
             data.input_tokens, data.output_tokens, data.cached_tokens, data.reasoning_tokens
         )
-        post_step_est = self.ledger.conversation_est_tokens() + tools_est + self._action_est()
+        action_est = self._action_est()
+        post_step_est = self.ledger.conversation_est_tokens() + tools_est + action_est
         self.ledger.update_usage(
             details,
             sent_body_est=sent_body_est,
             post_step_est=post_step_est,
             tools_est=tools_est,
+            action_est=action_est,
         )
         self._last_tools = list(tools)
-        self._event("checking", self.ledger.total_tokens(extra_est=self._action_est()))
+        self._event("checking", self.ledger.total_tokens(extra_est=action_est))
         return reply
 
     @staticmethod
@@ -2100,7 +2102,7 @@ class ModelSession:
                 self.settings.cache_cold_seconds > 0
                 and self.ledger.is_cache_cold(self.settings.cache_cold_seconds)
             )
-            and in_prefix_est < int(hard_limit * 0.95)
+            and in_prefix_est < hard_limit
             and (self.coordinator is None or self.coordinator.is_available(self.settings))
         )
 

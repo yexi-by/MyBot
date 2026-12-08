@@ -163,22 +163,27 @@ class AgentRuntime:
             if model is None:
                 self._cancel_pre_expiry_now(key)
                 continue
-            ctx = self.store.settings.conversation(retained.scope).context
-            model.settings = model.settings.model_copy(
-                update={
-                    "compaction_trigger_percent": ctx.trigger_percent,
-                    "compaction_target_percent": ctx.target_percent,
-                    "prune_relief_percent": ctx.prune_relief_percent,
-                    "tool_output_max_chars": ctx.tool_output_max_chars,
-                    "cache_cold_seconds": ctx.cache_cold_seconds,
-                    "cold_trim_min_savings_percent": ctx.cold_trim_min_savings_percent,
-                    "cold_trim_min_savings_tokens": ctx.cold_trim_min_savings_tokens,
-                    "in_prefix_compaction": ctx.in_prefix_compaction,
-                    "pre_expiry_compact_seconds": ctx.pre_expiry_compact_seconds,
-                    "pre_expiry_compact_percent": ctx.pre_expiry_compact_percent,
-                    "pre_expiry_keep_recent_turns": ctx.pre_expiry_keep_recent_turns,
-                }
-            )
+            conv = self.store.settings.conversation(retained.scope)
+            ctx = conv.context
+            updates: dict[str, object] = {
+                "compaction_trigger_percent": ctx.trigger_percent,
+                "compaction_target_percent": ctx.target_percent,
+                "prune_relief_percent": ctx.prune_relief_percent,
+                "tool_output_max_chars": ctx.tool_output_max_chars,
+                "cache_cold_seconds": ctx.cache_cold_seconds,
+                "cold_trim_min_savings_percent": ctx.cold_trim_min_savings_percent,
+                "cold_trim_min_savings_tokens": ctx.cold_trim_min_savings_tokens,
+                "in_prefix_compaction": ctx.in_prefix_compaction,
+                "pre_expiry_compact_seconds": ctx.pre_expiry_compact_seconds,
+                "pre_expiry_compact_percent": ctx.pre_expiry_compact_percent,
+                "pre_expiry_keep_recent_turns": ctx.pre_expiry_keep_recent_turns,
+            }
+            endpoints = self.store.settings.session_endpoints(retained.scope)
+            if matched := next(
+                (ep for ep in endpoints if ep.route_key() == model.settings.route_key()), None
+            ):
+                updates["max_context_tokens"] = matched.max_context_tokens
+            model.settings = model.settings.model_copy(update=updates)
             self._schedule_pre_expiry(key)
 
     def _cancel_pre_expiry_now(self, key: str, *, pop: bool = True) -> asyncio.Task[None] | None:

@@ -445,3 +445,90 @@ async def test_subagent_propagates_parent_cache_session_id_header(tmp_path: Path
             assert "可用技能目录" not in str(msgs[1]["content"])  # type: ignore[index]
         finally:
             await manager.close()
+
+
+async def test_api_calibrated_usage_preserved_for_pre_expiry_and_95_percent_trigger_in_prefix() -> None:
+    """复现线上双场景：本地粗估偏低时空闲预压缩仍须命中 API 校准锚点；95% 触发线仍须走热前缀压缩。"""
+    seen_bodies: list[JsonObject] = []
+    seen_headers: list[dict[str, str]] = []
+    step_no = 0
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal step_no
+        body = json.loads(request.content)
+        seen_bodies.append(body)
+        seen_headers.append(dict(request.headers))
+        if IN_PREFIX_COMPACTION_MARKER in json.dumps(body, ensure_ascii=False):
+            return httpx.Response(200, json=_answer("chat_completions", "热前缀高占比摘要"))
+        step_no += 1
+        if step_no == 1:
+            # 模拟群 539522193：本地粗估仅约几百 token，但真实 API 校准已达 343,544 / 512,000 (67.1%)
+            return httpx.Response(
+                200,
+                json=_answer(
+                    "chat_completions",
+                    "第一轮回答",
+                    usage={"prompt_tokens": 343_494, "completion_tokens": 50},
+                ),
+            )
+        if step_no == 2:
+            # 模拟群 417632316：真实 API 校准到达 487,135 / 512,000 (95.14%)
+            return httpx.Response(
+                200,
+                json=_answer(
+                    "chat_completions",
+                    "第二轮回答",
+                    usage={"prompt_tokens": 485_962, "completion_tokens": 1_173},
+                ),
+            )
+        return httpx.Response(200, json=_answer("chat_completions", "第三轮回答"))
+
+    tool_defs: list[JsonObject] = [
+        {"name": "lookup", "description": "查询", "parameters": {"type": "object", "properties": {}}}
+    ]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        session = ModelSession(
+            ModelEndpoint(
+                protocol="chat_completions",
+                model="gemini-4-neon-xhigh",
+                reasoning_effort="xhigh",
+                max_context_tokens=512_000,
+                compaction_trigger_percent=95,
+                compaction_target_percent=35,
+                pre_expiry_compact_seconds=2_700,
+                pre_expiry_compact_percent=60,
+                pre_expiry_keep_recent_turns=1,
+                stream=False,
+            ),
+            "固定系统提示",
+            "第一轮输入",
+            client=client,
+        )
+        # 带非空 action_state（模拟发送回执使 _action_est() 变大），验证锚点不被临时尾部破坏。
+        session.action_state = {
+            "send_attempts": 1,
+            "sent_receipts": [{"action": "send_group_msg", "status": "ok", "message_id": "12345678"}],
+        }
+        await session.step(tool_defs)
+        session.end_turn("completed")
+
+        # 空闲无额外尾部时 total_tokens() 仍保持 ~343k（不再跌回几百 token 粗估），且满足临期预压缩条件！
+        assert session.ledger.total_tokens() > 340_000
+        assert session.can_pre_expiry_compact() is True
+
+        # 下一轮把真实用量推到 95.14% (487,135 / 512,000)，再进入第三轮触发 95% 轮内压缩：
+        session.begin_turn("第二轮短输入")
+        await session.step(tool_defs)
+        session.end_turn("completed")
+        assert session.ledger.total_tokens() > 486_400
+
+        session.begin_turn("第三轮短输入")
+        await session.step(tool_defs)
+        assert session.ledger.compactions == 1
+        # 确认 95% 触发时仍然命中热前缀压缩（保留 tools、xhigh、Session-Id），没有被 0.95 上限错误拦截！
+        comp_idx = next(
+            i for i, b in enumerate(seen_bodies) if IN_PREFIX_COMPACTION_MARKER in json.dumps(b, ensure_ascii=False)
+        )
+        assert "tools" in seen_bodies[comp_idx]
+        assert seen_bodies[comp_idx].get("reasoning_effort") == "xhigh"
+        assert seen_headers[comp_idx].get("session-id") == session.cache_session_id()
