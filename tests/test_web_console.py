@@ -1,11 +1,11 @@
 """Web 控制台精简 API 契约测试：移除工作流与闲时压缩接口，透出嵌套子代理字段。"""
 
 from fastapi.testclient import TestClient
-from test_harness_core import make_store
+from test_mybot_core import make_store
 
-from qq_agent_harness.contracts import ConversationScope
-from qq_agent_harness.subagent import SubagentRecord
-from qq_agent_harness.web import create_app
+from mybot.contracts import ConversationScope
+from mybot.subagent import SubagentRecord
+from mybot.web import create_app
 
 DEPRECATED_SUBAGENT_KEYS = (
     "profile",

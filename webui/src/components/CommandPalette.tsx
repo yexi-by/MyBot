@@ -22,7 +22,7 @@ import { getConfig, save, useConfig } from "../lib/config";
 import { groupTitle, scopeLabel } from "../lib/conversations";
 import { subagentState, turnState } from "../lib/labels";
 import { navigate } from "../lib/navigation";
-import { restartHarness } from "../lib/power";
+import { restartMyBot } from "../lib/power";
 import {
   filesResource,
   runtimeResource,
@@ -196,7 +196,7 @@ function useCommands(): Command[] {
       { id: "action:system", group: "操作", title: "主题跟随系统", keywords: "theme", icon: Monitor, run: () => setTheme("system") },
       { id: "action:skin-clean", group: "操作", title: "切换到纯净默认风格", keywords: "skin ntqq", icon: Monitor, run: () => setSkin("clean") },
       { id: "action:skin-gradient", group: "操作", title: "切换到清透微渐变风格", keywords: "skin gradient ntqq", icon: Sparkles, run: () => setSkin("gradient") },
-      { id: "action:restart", group: "操作", title: "重启 MyBot", keywords: "restart mybot", icon: RotateCw, run: () => void restartHarness() },
+      { id: "action:restart", group: "操作", title: "重启 MyBot", keywords: "restart mybot", icon: RotateCw, run: () => void restartMyBot() },
     );
     return list;
   }, [state.draft, groups, tools, files, sessions, subagents]);

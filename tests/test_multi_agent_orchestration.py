@@ -10,11 +10,11 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
-from test_harness_core import Empty, FakeHub, make_store
+from test_mybot_core import Empty, FakeHub, make_store
 from test_napcat import Bot
 from test_provider_context import answer
 
-from qq_agent_harness.contracts import (
+from mybot.contracts import (
     ConversationScope,
     JsonObject,
     Message,
@@ -26,14 +26,14 @@ from qq_agent_harness.contracts import (
     model_binding,
     schema,
 )
-from qq_agent_harness.engine import ExecutionHooks, LoopGuard, execute_tool_calls
-from qq_agent_harness.mcp_tools import MCPManager
-from qq_agent_harness.napcat.arguments import MediaPart
-from qq_agent_harness.providers import ModelSession, ToolCall
-from qq_agent_harness.registry import ToolRegistry
-from qq_agent_harness.runtime import AgentRuntime
-from qq_agent_harness.settings import MCPSettings, ModelChoice
-from qq_agent_harness.web import create_app
+from mybot.engine import ExecutionHooks, LoopGuard, execute_tool_calls
+from mybot.mcp_tools import MCPManager
+from mybot.napcat.arguments import MediaPart
+from mybot.providers import ModelSession, ToolCall
+from mybot.registry import ToolRegistry
+from mybot.runtime import AgentRuntime
+from mybot.settings import MCPSettings, ModelChoice
+from mybot.web import create_app
 
 
 def _chat_tool_calls(*calls: tuple[str, str, JsonObject]) -> JsonObject:
@@ -371,7 +371,7 @@ def test_config_hot_schedule_launches_queued_subagent_and_preserves_toml_comment
 ) -> None:
     """PUT /api/config 扩容全局子代理并发上限时立即拉起排队任务，并保留 TOML 原注释。"""
     (tmp_path / "persona.md").write_text("你是一个简洁的助手。", encoding="utf-8")
-    cfg_path = tmp_path / "harness.toml"
+    cfg_path = tmp_path / "mybot.toml"
     cfg_path.write_text(
         """# 顶部注释保留
 [runtime]

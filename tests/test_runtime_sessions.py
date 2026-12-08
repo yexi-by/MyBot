@@ -7,10 +7,10 @@ from typing import Literal
 
 import httpx
 import pytest
-from test_harness_core import Empty, FakeHub, make_store
+from test_mybot_core import Empty, FakeHub, make_store
 from test_provider_context import answer
 
-from qq_agent_harness.contracts import (
+from mybot.contracts import (
     ConversationScope,
     JsonObject,
     Message,
@@ -20,13 +20,13 @@ from qq_agent_harness.contracts import (
     model_binding,
     schema,
 )
-from qq_agent_harness.napcat.arguments import ReadMedia
-from qq_agent_harness.napcat.media import MediaBatch
-from qq_agent_harness.prompts import SILENT_RESPONSE
-from qq_agent_harness.providers import ModelSession, current_time_text
-from qq_agent_harness.registry import ToolRegistry
-from qq_agent_harness.runtime import AgentRuntime
-from qq_agent_harness.settings import ParameterRule
+from mybot.napcat.arguments import ReadMedia
+from mybot.napcat.media import MediaBatch
+from mybot.prompts import SILENT_RESPONSE
+from mybot.providers import ModelSession, current_time_text
+from mybot.registry import ToolRegistry
+from mybot.runtime import AgentRuntime
+from mybot.settings import ParameterRule
 
 
 def tool_response(protocol, *identifiers):
@@ -114,7 +114,7 @@ async def test_same_group_reuses_history_and_tool_results_but_resets_turn_limits
         tick += 1
         return current_time_text(base_time + timedelta(seconds=tick))
 
-    monkeypatch.setattr("qq_agent_harness.providers.current_time_text", fake_time)
+    monkeypatch.setattr("mybot.providers.current_time_text", fake_time)
 
     async def send(context, _arguments):
         sent.append(context.turn_id)
@@ -561,8 +561,8 @@ async def test_idle_lru_capacity_and_shutdown_release_retained_sessions(tmp_path
 
 @pytest.mark.parametrize("protocol", ["chat_completions", "responses"])
 async def test_previous_turn_input_is_compactable_and_summary_survives_next_wake(protocol):
-    from qq_agent_harness.providers import IN_PREFIX_COMPACTION_MARKER
-    from qq_agent_harness.settings import ModelEndpoint
+    from mybot.providers import IN_PREFIX_COMPACTION_MARKER
+    from mybot.settings import ModelEndpoint
 
     bodies = []
 
@@ -600,7 +600,7 @@ async def test_previous_turn_input_is_compactable_and_summary_survives_next_wake
 
 
 async def test_protocol_switch_preserves_visible_facts_without_old_wire_objects():
-    from qq_agent_harness.settings import ModelEndpoint
+    from mybot.settings import ModelEndpoint
 
     bodies = []
 

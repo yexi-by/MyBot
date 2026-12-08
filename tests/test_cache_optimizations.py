@@ -11,24 +11,24 @@ from typing import Any, Literal
 
 import httpx
 import pytest
-from test_harness_core import FakeHub, make_store
+from test_mybot_core import FakeHub, make_store
 from test_napcat import Bot
 
-from qq_agent_harness.contracts import (
+from mybot.contracts import (
     ConversationScope,
     JsonObject,
     Message,
     ToolContext,
     ToolResult,
 )
-from qq_agent_harness.providers import IN_PREFIX_COMPACTION_MARKER, ModelSession
-from qq_agent_harness.registry import ToolRegistry
-from qq_agent_harness.runtime import AgentRuntime
-from qq_agent_harness.settings import ContextSettings, ModelEndpoint
-from qq_agent_harness.skills import build_tools as skill_tools
-from qq_agent_harness.spill import OutputSpillStore
-from qq_agent_harness.subagent import SubagentManager
-from qq_agent_harness.subagent import build_tools as subagent_tools
+from mybot.providers import IN_PREFIX_COMPACTION_MARKER, ModelSession
+from mybot.registry import ToolRegistry
+from mybot.runtime import AgentRuntime
+from mybot.settings import ContextSettings, ModelEndpoint
+from mybot.skills import build_tools as skill_tools
+from mybot.spill import OutputSpillStore
+from mybot.subagent import SubagentManager
+from mybot.subagent import build_tools as subagent_tools
 
 
 def _answer(protocol: Literal["chat_completions", "responses"], text: str = "ok", **extra: Any) -> JsonObject:

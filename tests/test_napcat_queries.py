@@ -3,8 +3,8 @@
 import pytest
 from test_napcat import Bot, registry
 
-from qq_agent_harness.contracts import JsonObject, JsonValue
-from qq_agent_harness.settings import HarnessSettings, ParameterRule
+from mybot.contracts import JsonObject, JsonValue
+from mybot.settings import MyBotSettings, ParameterRule
 
 
 async def test_member_search_filters_before_paging_and_omits_protocol_noise() -> None:
@@ -143,7 +143,7 @@ async def test_member_profile_aggregation_checks_each_capability_and_parameter_p
 
 @pytest.mark.parametrize("stop", ["cancel", "revoke"])
 async def test_member_query_rechecks_before_each_extra_read(stop: str) -> None:
-    settings: HarnessSettings
+    settings: MyBotSettings
     cancelled = False
 
     async def remote(action: str, _: JsonObject) -> JsonValue:

@@ -15,11 +15,11 @@ from pathlib import Path
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from test_harness_core import make_store
+from test_mybot_core import make_store
 from test_napcat import Bot
 from test_provider_context import answer
 
-from qq_agent_harness.contracts import (
+from mybot.contracts import (
     ConversationScope,
     JsonObject,
     Model,
@@ -28,30 +28,30 @@ from qq_agent_harness.contracts import (
     ToolResult,
     model_binding,
 )
-from qq_agent_harness.diagnostics import DiagnosticFormatter
-from qq_agent_harness.engine import ExecutionHooks, LoopGuard, execute_tool_calls
-from qq_agent_harness.providers import (
+from mybot.diagnostics import DiagnosticFormatter
+from mybot.engine import ExecutionHooks, LoopGuard, execute_tool_calls
+from mybot.providers import (
     ModelSession,
     ProviderCoordinator,
     ToolCall,
 )
-from qq_agent_harness.registry import ToolRegistry
-from qq_agent_harness.settings import (
+from mybot.registry import ToolRegistry
+from mybot.settings import (
     ModelEndpoint,
     ProviderSettings,
     WorkspaceSettings,
 )
-from qq_agent_harness.subagent import (
+from mybot.subagent import (
     SpawnSubagentInput,
     SubagentManager,
 )
-from qq_agent_harness.subagent import (
+from mybot.subagent import (
     build_tools as subagent_tools,
 )
-from qq_agent_harness.web import create_app
-from qq_agent_harness.workspace import ExecuteRequest, WorkspaceService
-from qq_agent_harness.workspace import build_tools as workspace_tools
-from qq_agent_harness.workspace.executor import RunningProcess
+from mybot.web import create_app
+from mybot.workspace import ExecuteRequest, WorkspaceService
+from mybot.workspace import build_tools as workspace_tools
+from mybot.workspace.executor import RunningProcess
 
 
 def _chat_tool_calls(*calls: tuple[str, str, JsonObject]) -> JsonObject:
@@ -232,7 +232,7 @@ async def test_subagent_retry_logging_and_observability_across_attempt_and_recov
 
     scope = ConversationScope(bot_id="bot", kind="group", peer_id="a")
     ctx = ToolContext(scope=scope, turn_id="t-retry", napcat=Bot())
-    caplog.set_level(logging.INFO, logger="qq_agent_harness.subagent")
+    caplog.set_level(logging.INFO, logger="mybot.subagent")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
         mgr = SubagentManager(
@@ -618,7 +618,7 @@ async def test_provider_coordinator_shared_429_cooldown_and_endpoint_isolation()
 
 
 def test_head_tail_retainer_tail_text_handles_multibyte_utf8_boundaries() -> None:
-    from qq_agent_harness.workspace import HeadTailRetainer
+    from mybot.workspace import HeadTailRetainer
 
     retainer = HeadTailRetainer(limit=64)
     # 写入多段 3 字节中文字符，刻意让截取窗口落在多字节字符中间
@@ -644,7 +644,7 @@ async def test_subagent_terminal_model_failure_emits_error_log_and_records_last_
 
     scope = ConversationScope(bot_id="bot", kind="group", peer_id="a")
     ctx = ToolContext(scope=scope, turn_id="t-fail", napcat=Bot())
-    caplog.set_level(logging.INFO, logger="qq_agent_harness.subagent")
+    caplog.set_level(logging.INFO, logger="mybot.subagent")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
         mgr = SubagentManager(
@@ -815,7 +815,7 @@ async def test_model_session_429_retry_honors_longer_shared_cooldown() -> None:
 async def test_workspace_spilled_output_live_tail_and_invalid_prefix_utf8_trim(
     tmp_path: Path,
 ) -> None:
-    from qq_agent_harness.workspace.executor import HeadTailRetainer, _trim_utf8_end
+    from mybot.workspace.executor import HeadTailRetainer, _trim_utf8_end
 
     # 1. 前部存在非法字节时，_trim_utf8_end 仍须准确剔除尾部被截断的多字节 UTF-8 序列
     mixed = b"ok\xffmid" + "汉".encode()[:2]

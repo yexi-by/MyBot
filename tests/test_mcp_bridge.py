@@ -21,13 +21,13 @@ from mcp.types import (
     Tool,
     ToolAnnotations,
 )
-from test_harness_core import FakeConnection
+from test_mybot_core import FakeConnection
 
-from qq_agent_harness import mcp_tools
-from qq_agent_harness.contracts import ConversationScope, JsonObject, ToolContext
-from qq_agent_harness.mcp_tools import DEFAULT_DEFER_THRESHOLD, MCPManager, normalize_mcp_tool_name
-from qq_agent_harness.registry import ToolRegistry
-from qq_agent_harness.settings import ConversationSettings, HarnessSettings, MCPSettings, Policy
+from mybot import mcp_tools
+from mybot.contracts import ConversationScope, JsonObject, ToolContext
+from mybot.mcp_tools import DEFAULT_DEFER_THRESHOLD, MCPManager, normalize_mcp_tool_name
+from mybot.registry import ToolRegistry
+from mybot.settings import ConversationSettings, MCPSettings, MyBotSettings, Policy
 
 
 @pytest.mark.asyncio
@@ -52,7 +52,7 @@ if __name__ == '__main__':
         command=sys.executable,
         args=[str(server)],
     )
-    settings = HarnessSettings(
+    settings = MyBotSettings(
         groups={
             "g": ConversationSettings(enabled=True, policy=Policy(categories={"mcp.fixture": True}))
         }
@@ -161,7 +161,7 @@ for line in sys.stdin:
         timeout=3,
         disconnect_grace_seconds=disconnect_grace_seconds,
     )
-    settings = HarnessSettings(
+    settings = MyBotSettings(
         groups={
             "g": ConversationSettings(enabled=True, policy=Policy(categories={"mcp.fixture": True}))
         }
@@ -318,7 +318,7 @@ async def test_mcp_name_normalization_draft07_digest_diff_and_sanitized_errors()
     assert normalize_mcp_tool_name("bad name with space") is None
     assert normalize_mcp_tool_name("...") is None
 
-    settings = HarnessSettings(
+    settings = MyBotSettings(
         groups={"g": ConversationSettings(enabled=True, policy=Policy(categories={"mcp.srv": True}))}
     )
     registry = ToolRegistry(lambda: settings)
@@ -461,7 +461,7 @@ async def test_streamable_http_passes_optional_proxy(monkeypatch: pytest.MonkeyP
             eager_tools=[],
         ),
     )
-    registry = ToolRegistry(HarnessSettings)
+    registry = ToolRegistry(MyBotSettings)
     manager = MCPManager({"remote": cfg}, registry)
     await manager.start()
     try:

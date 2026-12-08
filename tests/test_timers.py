@@ -6,12 +6,12 @@ from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
-from test_harness_core import make_store
+from test_mybot_core import make_store
 from test_napcat import Bot
 
-from qq_agent_harness.contracts import ConversationScope, ToolContext
-from qq_agent_harness.registry import ToolRegistry
-from qq_agent_harness.timers import (
+from mybot.contracts import ConversationScope, ToolContext
+from mybot.registry import ToolRegistry
+from mybot.timers import (
     MAX_NOTE_LENGTH,
     MAX_SCOPE_TIMERS,
     TimerManager,
@@ -156,7 +156,7 @@ async def test_timer_note_length_4000_and_error_handling(
         # 清空一个后触发 on_fire 异常，runner 捕获并记日志
         first_id = next(iter(manager.timers))
         manager.cancel(first_id)
-        with caplog.at_level(logging.ERROR, logger="qq_agent_harness.timers"):
+        with caplog.at_level(logging.ERROR, logger="mybot.timers"):
             entry = manager.schedule(ctx_a.scope, 0.02, "trigger-fail")
             await asyncio.wait_for(boom_called.wait(), 1.5)
             await entry.task  # 不应向外抛出 RuntimeError

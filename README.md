@@ -44,7 +44,7 @@
 ```powershell
 uv sync --locked
 Copy-Item -Recurse config.example config   # 仅首次初始化本地配置时执行
-uv run --locked python -m qq_agent_harness --config config/harness.toml
+uv run --locked python -m mybot --config config/mybot.toml
 ```
 
 - **WebUI 与接入端口**：默认监听 `6055`（同时承载控制台页面、API 与 NapCat 接入）。前端独立开发可执行 `npm --prefix webui ci && npm --prefix webui run dev`（默认将 `/api` 代理至 `6056`，后端配合 `--port 6056` 启动）。
@@ -57,7 +57,7 @@ uv run --locked python -m qq_agent_harness --config config/harness.toml
 
 ```bash
 docker build -t mybot:1.0.0 .
-HARNESS_IMAGE=mybot:1.0.0 WORKSPACE_DIR=/data/mybot-workspace docker compose up -d
+MYBOT_IMAGE=mybot:1.0.0 WORKSPACE_DIR=/data/mybot-workspace docker compose up -d
 ```
 
 ## 开发验证

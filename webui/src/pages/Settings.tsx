@@ -7,7 +7,7 @@ import { CopyButton, DetailHeader, MasterDetail, QQAvatar } from "../components/
 import { useConfig } from "../lib/config";
 import { formatDuration } from "../lib/format";
 import { linkHandler, navigate } from "../lib/navigation";
-import { restartHarness, shutdownHarness } from "../lib/power";
+import { restartMyBot, shutdownMyBot } from "../lib/power";
 import { runtimeResource, useResource } from "../lib/resource";
 import { setSkin, setTheme, skinLabels, themeLabels, useSkin, useTheme } from "../lib/theme";
 import type { Skin, Theme } from "../lib/theme";
@@ -163,7 +163,7 @@ function Service() {
               <h3>重启 MyBot</h3>
               <p className="muted small">让 NapCat 接入、MCP 服务等需要重启的修改生效。正在进行的对话会被中断。</p>
             </div>
-            <Button icon={RotateCw} onClick={() => void restartHarness()}>
+            <Button icon={RotateCw} onClick={() => void restartMyBot()}>
               重启
             </Button>
           </div>
@@ -172,7 +172,7 @@ function Service() {
               <h3>关闭 MyBot</h3>
               <p className="muted small">停止服务进程。关闭后需要在服务器上重新启动容器。</p>
             </div>
-            <Button variant="danger-ghost" icon={Power} onClick={() => void shutdownHarness()}>
+            <Button variant="danger-ghost" icon={Power} onClick={() => void shutdownMyBot()}>
               关闭
             </Button>
           </div>

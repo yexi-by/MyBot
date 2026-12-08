@@ -13,12 +13,12 @@ from pathlib import Path
 
 import httpx
 import pytest
-from test_harness_core import Empty, FakeHub, make_store
+from test_mybot_core import Empty, FakeHub, make_store
 from test_provider_context import answer
 from test_runtime_sessions import message, wake
 
-from qq_agent_harness.configuration import ConfigError, ConfigStore
-from qq_agent_harness.contracts import (
+from mybot.configuration import ConfigError, ConfigStore
+from mybot.contracts import (
     ConversationScope,
     JsonObject,
     JsonValue,
@@ -28,23 +28,23 @@ from qq_agent_harness.contracts import (
     json_binding,
     model_binding,
 )
-from qq_agent_harness.engine import ExecutionHooks, LoopGuard, execute_tool_calls
-from qq_agent_harness.napcat.tools import build_tools
-from qq_agent_harness.providers import MediaInput, ModelSession, ToolCall
-from qq_agent_harness.registry import ToolRegistry
-from qq_agent_harness.resilience import (
+from mybot.engine import ExecutionHooks, LoopGuard, execute_tool_calls
+from mybot.napcat.tools import build_tools
+from mybot.providers import MediaInput, ModelSession, ToolCall
+from mybot.registry import ToolRegistry
+from mybot.resilience import (
     QUOTA_DEFAULT_OPEN_SECONDS,
     ProviderCoordinator,
     classify_provider_error,
 )
-from qq_agent_harness.runtime import AgentRuntime
-from qq_agent_harness.settings import (
+from mybot.runtime import AgentRuntime
+from mybot.settings import (
     ModelChoice,
     ModelEndpoint,
     ProviderSettings,
 )
-from qq_agent_harness.spill import OutputSpillStore
-from qq_agent_harness.subagent import (
+from mybot.spill import OutputSpillStore
+from mybot.subagent import (
     SpawnSubagentInput,
     SubagentManager,
 )
@@ -645,7 +645,7 @@ async def test_multi_account_isolation_failover_preserves_media_rollback_and_url
     tmp_path: Path,
 ) -> None:
     store = make_store(tmp_path)
-    from qq_agent_harness.resilience import sanitize_endpoint_url
+    from mybot.resilience import sanitize_endpoint_url
 
     assert (
         sanitize_endpoint_url("https://user:topsecret@shared.example/v1?api_key=sk-leak")
@@ -845,7 +845,7 @@ async def test_cold_trim_protects_reasoning_tool_pairs_and_budget_and_compact_pr
 def test_invalid_config_fail_closed_auth_and_toml_comment_preservation(tmp_path: Path) -> None:
     from fastapi.testclient import TestClient
 
-    from qq_agent_harness.web import create_app
+    from mybot.web import create_app
 
     cfg_dir = tmp_path / "fail_closed"
     cfg_dir.mkdir()
@@ -869,7 +869,7 @@ def test_invalid_config_fail_closed_auth_and_toml_comment_preservation(tmp_path:
     # TOML 语法彻底损坏时强制锁定，拒绝任何未认证访问
     broken_dir = tmp_path / "corrupt_toml"
     broken_dir.mkdir()
-    broken_path = broken_dir / "harness.toml"
+    broken_path = broken_dir / "mybot.toml"
     broken_path.write_text("[[[broken toml", encoding="utf-8")
     app_broken = create_app(broken_path, connect_mcp=False)
     with TestClient(app_broken) as client:
@@ -903,7 +903,7 @@ def test_invalid_config_fail_closed_auth_and_toml_comment_preservation(tmp_path:
 def test_provider_health_manual_reset_api_and_probe_isolation(tmp_path: Path) -> None:
     from fastapi.testclient import TestClient
 
-    from qq_agent_harness.web import create_app
+    from mybot.web import create_app
 
     store = make_store(tmp_path)
     app = create_app(store.path, connect_mcp=False)

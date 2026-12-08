@@ -10,32 +10,32 @@ import pytest
 from fastapi.testclient import TestClient
 from test_napcat import GROUP, Bot, message
 
-import qq_agent_harness.contracts as contracts
-from qq_agent_harness.contracts import (
+import mybot.contracts as contracts
+from mybot.contracts import (
     ConversationScope,
     GeneratedMedia,
     JsonObject,
     ToolContext,
     remember_generated,
 )
-from qq_agent_harness.image import CATEGORY_LABELS as IMAGE_CATEGORIES
-from qq_agent_harness.image import build_tools as build_image_tools
-from qq_agent_harness.napcat import MediaReader
-from qq_agent_harness.napcat import build_tools as build_qq_tools
-from qq_agent_harness.providers import ModelSession, ToolCall
-from qq_agent_harness.registry import ToolRegistry
-from qq_agent_harness.runtime import ConversationSession
-from qq_agent_harness.settings import (
+from mybot.image import CATEGORY_LABELS as IMAGE_CATEGORIES
+from mybot.image import build_tools as build_image_tools
+from mybot.napcat import MediaReader
+from mybot.napcat import build_tools as build_qq_tools
+from mybot.providers import ModelSession, ToolCall
+from mybot.registry import ToolRegistry
+from mybot.runtime import ConversationSession
+from mybot.settings import (
     ConversationSettings,
-    HarnessSettings,
     ImageSettings,
     ModelEndpoint,
+    MyBotSettings,
     Policy,
     WorkspaceSettings,
 )
-from qq_agent_harness.web import create_app
-from qq_agent_harness.workspace import WorkspaceService
-from qq_agent_harness.workspace import build_tools as build_workspace_tools
+from mybot.web import create_app
+from mybot.workspace import WorkspaceService
+from mybot.workspace import build_tools as build_workspace_tools
 
 PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3ioAAAAASUVORK5CYII="
@@ -47,16 +47,16 @@ async def public_ip(_: str) -> str:
     return "8.8.8.8"
 
 
-def setup_image_harness(
+def setup_image_test(
     bot: Bot | None = None,
     *,
     image: ImageSettings | None = None,
     scope: ConversationScope = GROUP,
     reader: MediaReader | None = None,
     client: httpx.AsyncClient | None = None,
-) -> tuple[ToolRegistry, ToolContext, HarnessSettings, Bot]:
+) -> tuple[ToolRegistry, ToolContext, MyBotSettings, Bot]:
     active_bot = bot or Bot()
-    settings = HarnessSettings(
+    settings = MyBotSettings(
         image=image
         or ImageSettings(
             enabled=True,
@@ -90,7 +90,7 @@ def setup_image_harness(
 
 
 async def test_image_tool_visibility_requires_enabled_service_and_policy() -> None:
-    reg, context, settings, _ = setup_image_harness(
+    reg, context, settings, _ = setup_image_test(
         image=ImageSettings(enabled=False, base_url="https://image.example/v1", model="gpt-image-1")
     )
     assert "image__generate" not in reg.available(context.scope)
@@ -128,7 +128,7 @@ async def test_text_to_image_forwards_parameters_attaches_multimodal_and_sends_t
         raise AssertionError(f"unexpected path: {request.url}")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as http_client:
-        reg, context, settings, bot = setup_image_harness(client=http_client)
+        reg, context, settings, bot = setup_image_test(client=http_client)
         # 工作区禁用时也不影响纯内存生图与直发
         settings.workspace.enabled = False
         result = await reg.execute(
@@ -252,7 +252,7 @@ async def test_image_edits_combines_qq_workspace_and_generated_sources_and_write
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as http_client:
         reader = MediaReader(client=http_client, resolver=public_ip)
-        reg, context, _, _ = setup_image_harness(
+        reg, context, _, _ = setup_image_test(
             Bot(bot_handler), reader=reader, client=http_client
         )
 
@@ -322,7 +322,7 @@ async def test_reference_and_workspace_permissions_are_enforced_before_upstream_
         return httpx.Response(500)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as http_client:
-        reg, context, settings, _ = setup_image_harness(client=http_client)
+        reg, context, settings, _ = setup_image_test(client=http_client)
         # 禁用 qq__read_media 时禁止读取 QQ 消息图作为参考图
         settings.groups["10"].policy.tools["qq__read_media"] = False
         denied_qq = await reg.execute(
@@ -369,9 +369,9 @@ async def test_image_retry_and_error_sanitization_never_leak_api_key(
     async def fast_sleep(_: float) -> None:
         return None
 
-    monkeypatch.setattr("qq_agent_harness.image.asyncio.sleep", fast_sleep)
+    monkeypatch.setattr("mybot.image.asyncio.sleep", fast_sleep)
     async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as http_client:
-        reg, context, _, _ = setup_image_harness(client=http_client)
+        reg, context, _, _ = setup_image_test(client=http_client)
         ok = await reg.execute(context, "image__generate", {"prompt": "重试生图", "inspect": False})
         assert ok.status == "ok" and attempts == 2
 
@@ -379,7 +379,7 @@ async def test_image_retry_and_error_sanitization_never_leak_api_key(
         return httpx.Response(401, text="invalid key sk-image-secret-token")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(serve_401)) as http_client:
-        reg, context, _, _ = setup_image_harness(client=http_client)
+        reg, context, _, _ = setup_image_test(client=http_client)
         failed = await reg.execute(context, "image__generate", {"prompt": "鉴权失败"})
         assert failed.status == "error"
         assert "sk-image-secret-token" not in (failed.message or "")
@@ -399,12 +399,12 @@ def test_webui_image_models_endpoint_and_bootstrap_catalog(
 
     real_client = httpx.AsyncClient
     monkeypatch.setattr(
-        "qq_agent_harness.web.httpx.AsyncClient",
+        "mybot.web.httpx.AsyncClient",
         lambda **kwargs: real_client(**{**kwargs, "transport": httpx.MockTransport(serve)}),
     )
 
     (tmp_path / "persona.md").write_text("测试人格", encoding="utf-8")
-    config_file = tmp_path / "harness.toml"
+    config_file = tmp_path / "mybot.toml"
     config_file.write_text(
         """
 [image]
@@ -439,7 +439,7 @@ async def test_openai_images_supports_data_url_response_and_rejects_invalid_data
         return httpx.Response(200, json={"data": [{"url": "data:text/plain;base64,aGVsbG8="}]})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as http_client:
-        reg, context, _, _ = setup_image_harness(client=http_client)
+        reg, context, _, _ = setup_image_test(client=http_client)
         ok = await reg.execute(
             context,
             "image__generate",
@@ -523,7 +523,7 @@ async def test_chat_completions_protocol_handles_cpa_openrouter_and_markdown_for
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as http_client:
-        reg, context, _, _ = setup_image_harness(
+        reg, context, _, _ = setup_image_test(
             image=ImageSettings(
                 enabled=True,
                 protocol="chat_completions",
@@ -599,7 +599,7 @@ async def test_responses_protocol_generates_edits_and_reports_failed_status() ->
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as http_client:
-        reg, context, _, _ = setup_image_harness(
+        reg, context, _, _ = setup_image_test(
             image=ImageSettings(
                 enabled=True,
                 protocol="responses",
@@ -706,7 +706,7 @@ async def test_gemini_protocol_uses_header_auth_skips_thought_images_and_validat
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as http_client:
-        reg, context, settings, _ = setup_image_harness(
+        reg, context, settings, _ = setup_image_test(
             image=ImageSettings(
                 enabled=True,
                 protocol="gemini",
@@ -821,7 +821,7 @@ async def test_xai_ark_and_dashscope_protocols_send_native_payloads() -> None:
         reader = MediaReader(client=http_client, resolver=public_ip)
 
         # 1) xAI Grok Imagine：文生图映射 size -> aspect_ratio/resolution；单图 image vs 多图 images 互斥
-        reg, context, settings, _ = setup_image_harness(
+        reg, context, settings, _ = setup_image_test(
             image=ImageSettings(
                 enabled=True,
                 protocol="xai_images",
@@ -969,12 +969,12 @@ def test_webui_gemini_image_models_endpoint_strips_models_prefix(
 
     real_client = httpx.AsyncClient
     monkeypatch.setattr(
-        "qq_agent_harness.web.httpx.AsyncClient",
+        "mybot.web.httpx.AsyncClient",
         lambda **kwargs: real_client(**{**kwargs, "transport": httpx.MockTransport(serve)}),
     )
 
     (tmp_path / "persona.md").write_text("测试人格", encoding="utf-8")
-    config_file = tmp_path / "harness.toml"
+    config_file = tmp_path / "mybot.toml"
     config_file.write_text(
         """
 [image]
@@ -1048,12 +1048,12 @@ def test_webui_image_preview_endpoint_succeeds_when_disabled_and_diagnoses_proto
 
     real_client = httpx.AsyncClient
     monkeypatch.setattr(
-        "qq_agent_harness.image.httpx.AsyncClient",
+        "mybot.image.httpx.AsyncClient",
         lambda **kwargs: real_client(**{**kwargs, "transport": httpx.MockTransport(serve)}),
     )
 
     (tmp_path / "persona.md").write_text("测试人格", encoding="utf-8")
-    config_file = tmp_path / "harness.toml"
+    config_file = tmp_path / "mybot.toml"
     config_file.write_text(
         """
 [image]
@@ -1097,7 +1097,7 @@ model = "gemini-3.1-flash-image"
 
 
 async def test_generated_media_types_and_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
-    registry, context, _, bot = setup_image_harness()
+    registry, context, _, bot = setup_image_test()
     context.generated_media["gen_image"] = GeneratedMedia("gen_image", PNG, "image/png")
     context.generated_media["gen_audio"] = GeneratedMedia("gen_audio", b"RIFF", "audio/wav")
     attempts: list[tuple[str, JsonObject]] = [
@@ -1154,7 +1154,7 @@ async def test_image_reports_protocol_ignored_params_and_redacted_error_message(
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as http_client:
-        reg, context, _, _ = setup_image_harness(
+        reg, context, _, _ = setup_image_test(
             image=ImageSettings(
                 enabled=True,
                 protocol="gemini",
@@ -1205,7 +1205,7 @@ async def test_image_proxy_download_skips_local_dns_and_allows_public_reference_
         reader = MediaReader(
             client=http_client, resolver=fail_resolver, proxy="http://proxy.internal:8080"
         )
-        reg, context, _, _ = setup_image_harness(
+        reg, context, _, _ = setup_image_test(
             image=ImageSettings(
                 enabled=True,
                 protocol="openai_images",
@@ -1234,7 +1234,7 @@ async def test_image_proxy_download_skips_local_dns_and_allows_public_reference_
 async def test_single_output_protocol_runs_concurrently_and_keeps_partial_on_size_limit() -> None:
     import asyncio
 
-    from qq_agent_harness.settings import NapCatSettings
+    from mybot.settings import NapCatSettings
 
     png_b64 = base64.b64encode(PNG).decode("ascii")
     both_started = asyncio.Event()
@@ -1252,7 +1252,7 @@ async def test_single_output_protocol_runs_concurrently_and_keeps_partial_on_siz
     async with httpx.AsyncClient(transport=ConcurrentTransport()) as http_client:
         # 预算仅够容纳 1 张 PNG，第 2 张触发累计上限时应保留第 1 张并提示 warnings
         reader = MediaReader(NapCatSettings(media_max_bytes=len(PNG) + 4), resolver=public_ip)
-        reg, context, _, _ = setup_image_harness(
+        reg, context, _, _ = setup_image_test(
             image=ImageSettings(
                 enabled=True,
                 protocol="ark_images",
@@ -1272,7 +1272,7 @@ async def test_single_output_protocol_runs_concurrently_and_keeps_partial_on_siz
 
 
 async def test_image_workspace_overwrite_and_per_file_permission_check() -> None:
-    from qq_agent_harness.settings import ParameterRule
+    from mybot.settings import ParameterRule
 
     png_b64 = base64.b64encode(PNG).decode("ascii")
 
@@ -1285,7 +1285,7 @@ async def test_image_workspace_overwrite_and_per_file_permission_check() -> None
         writes.append((path, data, overwrite))
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as http_client:
-        reg, context, settings, _ = setup_image_harness(client=http_client)
+        reg, context, settings, _ = setup_image_test(client=http_client)
         context.write_workspace = write_ws
 
         # 放行模板路径和第 1 张，拒绝第 2 张实际路径 -> 整批拦截且不写入任何文件

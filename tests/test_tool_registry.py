@@ -5,7 +5,7 @@ from typing import Literal
 import pytest
 from pydantic import Field, field_validator
 
-from qq_agent_harness.contracts import (
+from mybot.contracts import (
     ConversationScope,
     JsonObject,
     JsonValue,
@@ -17,14 +17,14 @@ from qq_agent_harness.contracts import (
     model_binding,
     schema,
 )
-from qq_agent_harness.registry import ToolRegistry
-from qq_agent_harness.settings import (
+from mybot.registry import ToolRegistry
+from mybot.settings import (
     ConversationSettings,
-    HarnessSettings,
+    MyBotSettings,
     ParameterRule,
     Policy,
 )
-from qq_agent_harness.spill import OutputSpillStore
+from mybot.spill import OutputSpillStore
 
 
 class Empty(Model):
@@ -63,7 +63,7 @@ async def user_echo(context: ToolContext, request: UserInput) -> ToolResult:
 
 def setup_registry() -> tuple[ToolRegistry, ToolContext, Policy]:
     policy = Policy(categories={"fixture": True})
-    settings = HarnessSettings(
+    settings = MyBotSettings(
         groups={"10": ConversationSettings(enabled=True, policy=policy)},
         private=ConversationSettings(enabled=True, policy=policy),
     )

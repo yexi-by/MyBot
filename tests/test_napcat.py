@@ -12,18 +12,18 @@ import pytest
 from fastapi import WebSocket, WebSocketDisconnect
 from pydantic import JsonValue
 
-from qq_agent_harness.contracts import ConversationScope, JsonObject, Message, ToolContext
-from qq_agent_harness.napcat import MediaReader, NapCatHub, build_tools
-from qq_agent_harness.napcat.connection import (
+from mybot.contracts import ConversationScope, JsonObject, Message, ToolContext
+from mybot.napcat import MediaReader, NapCatHub, build_tools
+from mybot.napcat.connection import (
     NapCatUnavailable,
     normalize_ids,
     parse_message,
     scoped_history,
     scoped_message,
 )
-from qq_agent_harness.napcat.media import resolve_public_all
-from qq_agent_harness.registry import ToolRegistry
-from qq_agent_harness.settings import ConversationSettings, HarnessSettings, NapCatSettings, Policy
+from mybot.napcat.media import resolve_public_all
+from mybot.registry import ToolRegistry
+from mybot.settings import ConversationSettings, MyBotSettings, NapCatSettings, Policy
 
 GROUP = ConversationScope(bot_id="1", kind="group", peer_id="10")
 
@@ -64,10 +64,10 @@ class Bot:
 
 def registry(
     bot: Bot, *, scope: ConversationScope = GROUP
-) -> tuple[ToolRegistry, ToolContext, HarnessSettings]:
+) -> tuple[ToolRegistry, ToolContext, MyBotSettings]:
     tools = build_tools()
     policy = Policy(categories={tool.category: True for tool in tools})
-    settings = HarnessSettings(
+    settings = MyBotSettings(
         groups={"10": ConversationSettings(enabled=True, policy=policy)},
         private=ConversationSettings(enabled=True, policy=policy),
     )
@@ -432,7 +432,7 @@ async def test_media_count_and_batch_budget_are_explicit_partial_errors() -> Non
 
 @pytest.mark.parametrize("invalid", ["", "order", "length", "quota"])
 async def test_download_stream_waits_for_complete_and_rejects_corrupt_frames(invalid: str) -> None:
-    from qq_agent_harness.napcat.connection import WebSocketConnection
+    from mybot.napcat.connection import WebSocketConnection
 
     socket = Socket()
     connection = WebSocketConnection(cast(WebSocket, socket), "1", 2, media_limit=10)
@@ -541,7 +541,7 @@ async def test_nested_forward_paths_preserve_tree_and_reject_cycles_or_other_sco
 
 
 def test_action_coverage_points_to_existing_registered_tools() -> None:
-    from qq_agent_harness.napcat import action_coverage
+    from mybot.napcat import action_coverage
 
     coverage = action_coverage()
     names = {tool.name for tool in build_tools()}
@@ -555,7 +555,7 @@ def test_action_coverage_points_to_existing_registered_tools() -> None:
 
 
 async def test_revoking_group_policy_after_first_receipt_blocks_remaining_parts() -> None:
-    settings: HarnessSettings
+    settings: MyBotSettings
 
     async def remote(action: str, _: JsonObject) -> JsonValue:
         assert action == "send_group_msg"
@@ -745,7 +745,7 @@ async def test_media_read_skips_duplicate_failed_url_after_napcat_refresh() -> N
 
 
 async def test_filtered_groups_preserves_scalar_fields_and_set_group_add_request() -> None:
-    from qq_agent_harness.napcat.tools import filtered_groups
+    from mybot.napcat.tools import filtered_groups
 
     raw: JsonObject = {
         "invited_requests": [
@@ -927,7 +927,7 @@ async def test_tool_catalog_pruned_merged_and_eager_core_tools() -> None:
 
 
 async def test_record_prefers_mp3_transcode_and_falls_back_to_raw_url() -> None:
-    from qq_agent_harness.napcat.connection import NapCatError
+    from mybot.napcat.connection import NapCatError
 
     http_paths: list[str] = []
 
@@ -1011,7 +1011,7 @@ async def test_mface_and_marketface_read_and_official_domains(
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as client:
         reader = MediaReader(client=client, resolver=resolver)
-        monkeypatch.setattr("qq_agent_harness.napcat.tools.MediaReader", lambda _: reader)
+        monkeypatch.setattr("mybot.napcat.tools.MediaReader", lambda _: reader)
         tools, context, _ = registry(Bot(remote))
 
         res = await tools.execute(context, "qq__read_media", {"message_id": "30"})
@@ -1028,7 +1028,7 @@ async def test_mface_and_marketface_read_and_official_domains(
 
 
 async def test_send_message_custom_forward_nodes_image_attrs_video_gen_and_digest_cache() -> None:
-    from qq_agent_harness.contracts import GeneratedMedia
+    from mybot.contracts import GeneratedMedia
 
     png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
     bot = Bot()
@@ -1122,8 +1122,8 @@ async def test_send_message_custom_forward_nodes_image_attrs_video_gen_and_diges
 
 
 async def test_save_media_to_workspace_batch_and_destinations() -> None:
-    from qq_agent_harness.contracts import ToolDefinition, ToolResult, json_binding, schema
-    from qq_agent_harness.napcat.arguments import Empty
+    from mybot.contracts import ToolDefinition, ToolResult, json_binding, schema
+    from mybot.napcat.arguments import Empty
 
     png = b"\x89PNG\r\n\x1a\n1"
     jpg = b"\xff\xd8\xff2"
@@ -1184,7 +1184,7 @@ async def test_save_media_to_workspace_batch_and_destinations() -> None:
 async def test_history_flexible_time_formats_single_bound_and_empty_hint() -> None:
     from datetime import datetime
 
-    from qq_agent_harness.napcat.arguments import BEIJING
+    from mybot.napcat.arguments import BEIJING
 
     t1 = int(datetime(2026, 5, 1, 9, 0, 0, tzinfo=BEIJING).timestamp())
     t2 = int(datetime(2026, 5, 1, 22, 30, 0, tzinfo=BEIJING).timestamp())
@@ -1259,10 +1259,10 @@ async def test_media_reader_proxy_skips_local_dns_and_respects_allow_private(
 def test_napcat_and_image_wire_schemas_have_zero_hazards() -> None:
     from jsonschema import Draft202012Validator
 
-    from qq_agent_harness.contracts import JSON_OBJECT
-    from qq_agent_harness.image import build_tools as image_tools
+    from mybot.contracts import JSON_OBJECT
+    from mybot.image import build_tools as image_tools
 
-    settings = HarnessSettings()
+    settings = MyBotSettings()
     reg = ToolRegistry(lambda: settings)
     forbidden = {
         "$defs",

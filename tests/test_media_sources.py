@@ -6,7 +6,7 @@ import httpx
 import pytest
 from test_napcat import GROUP, Bot, message, registry
 
-from qq_agent_harness.contracts import (
+from mybot.contracts import (
     ConversationScope,
     JsonObject,
     JsonValue,
@@ -16,10 +16,10 @@ from qq_agent_harness.contracts import (
     json_binding,
     schema,
 )
-from qq_agent_harness.napcat.arguments import Empty, ReadMedia
-from qq_agent_harness.napcat.media import MediaReader
-from qq_agent_harness.napcat.media_sources import non_message_segment
-from qq_agent_harness.settings import NapCatSettings
+from mybot.napcat.arguments import Empty, ReadMedia
+from mybot.napcat.media import MediaReader
+from mybot.napcat.media_sources import non_message_segment
+from mybot.settings import NapCatSettings
 
 PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3ioAAAAASUVORK5CYII="
@@ -43,7 +43,7 @@ async def test_avatar_and_album_sources_return_images_without_message_lookup(
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as client:
         reader = MediaReader(client=client, resolver=public_ip)
-        monkeypatch.setattr("qq_agent_harness.napcat.tools.MediaReader", lambda _: reader)
+        monkeypatch.setattr("mybot.napcat.tools.MediaReader", lambda _: reader)
         bot = Bot()
         tools, context, settings = registry(bot)
         settings.groups["10"].policy.cross_groups = ["11"]
@@ -185,7 +185,7 @@ async def test_save_public_image_obeys_cancellation_before_workspace_write(
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as client:
         reader = MediaReader(client=client, resolver=public_ip)
-        monkeypatch.setattr("qq_agent_harness.napcat.tools.MediaReader", lambda _: reader)
+        monkeypatch.setattr("mybot.napcat.tools.MediaReader", lambda _: reader)
         tools, context, settings = registry(Bot())
         settings.workspace.enabled = True
         tools.add(

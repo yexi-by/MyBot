@@ -1,4 +1,4 @@
-"""Agent Harness 升级回归：工作区治理、流式协议、零 LLM 预裁剪、并发只读、打断、死循环、技能/子代理/定时器与控制台鉴权。"""
+"""MyBot 升级回归：工作区治理、流式协议、零 LLM 预裁剪、并发只读、打断、死循环、技能/子代理/定时器与控制台鉴权。"""
 
 import asyncio
 import base64
@@ -11,12 +11,12 @@ import httpx
 import pytest
 import tomlkit
 from fastapi.testclient import TestClient
-from test_harness_core import Empty, FakeHub, make_store
+from test_mybot_core import Empty, FakeHub, make_store
 from test_napcat import Bot
 from test_napcat import registry as napcat_registry
 from test_provider_context import answer
 
-from qq_agent_harness.contracts import (
+from mybot.contracts import (
     ConversationScope,
     GeneratedMedia,
     JsonObject,
@@ -30,22 +30,22 @@ from qq_agent_harness.contracts import (
     remember_generated,
     schema,
 )
-from qq_agent_harness.napcat.media import MediaReader
-from qq_agent_harness.prompts import SILENT_RESPONSE, compose_prompt
-from qq_agent_harness.providers import MediaInput, ModelSession
-from qq_agent_harness.registry import ToolRegistry
-from qq_agent_harness.runtime import AgentRuntime
-from qq_agent_harness.session_view import project
-from qq_agent_harness.settings import ModelEndpoint, WorkspaceSettings
-from qq_agent_harness.skills import build_tools as skill_tools
-from qq_agent_harness.subagent import SubagentManager
-from qq_agent_harness.subagent import build_tools as subagent_tools
-from qq_agent_harness.timers import TimerManager
-from qq_agent_harness.timers import build_tools as timer_tools
-from qq_agent_harness.web import create_app
-from qq_agent_harness.workspace import ExecuteRequest, WorkspaceService
-from qq_agent_harness.workspace import build_tools as workspace_tools
-from qq_agent_harness.workspace.executor import RunningProcess
+from mybot.napcat.media import MediaReader
+from mybot.prompts import SILENT_RESPONSE, compose_prompt
+from mybot.providers import MediaInput, ModelSession
+from mybot.registry import ToolRegistry
+from mybot.runtime import AgentRuntime
+from mybot.session_view import project
+from mybot.settings import ModelEndpoint, WorkspaceSettings
+from mybot.skills import build_tools as skill_tools
+from mybot.subagent import SubagentManager
+from mybot.subagent import build_tools as subagent_tools
+from mybot.timers import TimerManager
+from mybot.timers import build_tools as timer_tools
+from mybot.web import create_app
+from mybot.workspace import ExecuteRequest, WorkspaceService
+from mybot.workspace import build_tools as workspace_tools
+from mybot.workspace.executor import RunningProcess
 
 PNG_BYTES = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3ioAAAAASUVORK5CYII="
@@ -267,7 +267,7 @@ async def test_save_media_defaults_to_scratch_and_supports_overwrite(
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as http_client:
         reader = MediaReader(client=http_client, resolver=public_ip)
-        monkeypatch.setattr("qq_agent_harness.napcat.tools.MediaReader", lambda _: reader)
+        monkeypatch.setattr("mybot.napcat.tools.MediaReader", lambda _: reader)
         bot = Bot()
         tools, context, settings = napcat_registry(bot)
         settings.workspace.enabled = True

@@ -303,7 +303,7 @@ def _transcode_audio_to_mp3(encoded_b64: str, mime_type: str = "") -> str | None
     if not raw:
         return None
     try:
-        with tempfile.TemporaryDirectory(prefix="harness-audio-") as tmpdir:
+        with tempfile.TemporaryDirectory(prefix="mybot-audio-") as tmpdir:
             tmp = Path(tmpdir)
             input_path = tmp / f"input{_audio_input_suffix(mime_type)}"
             output_path = tmp / "output.mp3"
@@ -707,7 +707,7 @@ class ModelSession:
         return str(
             uuid.uuid5(
                 uuid.NAMESPACE_URL,
-                f"qq-agent-harness:session:{self._session_seed}",
+                f"mybot:session:{self._session_seed}",
             )
         )
 

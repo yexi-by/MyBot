@@ -16,42 +16,42 @@ import httpx
 import pytest
 from test_provider_context import answer, call_answer
 
-from qq_agent_harness.configuration import ConfigStore
-from qq_agent_harness.context import (
+from mybot.configuration import ConfigStore
+from mybot.context import (
     COLD_PRUNE_PREVIEW_CHARS,
     ContextLedger,
     MediaInput,
     ToolCall,
     estimate_tokens,
 )
-from qq_agent_harness.contracts import ConversationScope, JsonObject, ToolResult
-from qq_agent_harness.diagnostics import remote_error_metadata, sanitize_error_message
-from qq_agent_harness.engine import LoopGuard
-from qq_agent_harness.prompts import SYSTEM_RULES
-from qq_agent_harness.providers import (
+from mybot.contracts import ConversationScope, JsonObject, ToolResult
+from mybot.diagnostics import remote_error_metadata, sanitize_error_message
+from mybot.engine import LoopGuard
+from mybot.prompts import SYSTEM_RULES
+from mybot.providers import (
     DEFAULT_MEDIA_LIMIT,
     ModelSession,
     ProviderError,
     _has_mp3_audio_frames,
     _transcode_audio_to_mp3,
 )
-from qq_agent_harness.resilience import (
+from mybot.resilience import (
     CircuitOpenError,
     ProviderCoordinator,
     classify_provider_error,
 )
-from qq_agent_harness.runtime import ConversationSession
-from qq_agent_harness.settings import (
+from mybot.runtime import ConversationSession
+from mybot.settings import (
     ContextSettings,
-    HarnessSettings,
     MCPSettings,
     ModelChoice,
     ModelEndpoint,
+    MyBotSettings,
     NapCatSettings,
     ProviderSettings,
     SubagentSettings,
 )
-from qq_agent_harness.spill import (
+from mybot.spill import (
     DEFAULT_SPILL_READ_LIMIT,
     MAX_SPILL_READ_LIMIT,
     OutputSpillStore,
@@ -62,7 +62,7 @@ from qq_agent_harness.spill import (
 def test_settings_defaults_legacy_ignore_and_modalities_override(tmp_path: Path) -> None:
     (tmp_path / "persona.md").write_text("你是简洁高效的助手。", encoding="utf-8")
     (tmp_path / "knowledge.md").write_text("知识库", encoding="utf-8")
-    cfg_path = tmp_path / "harness.toml"
+    cfg_path = tmp_path / "mybot.toml"
     cfg_path.write_text(
         """
 [providers.p1]
@@ -133,10 +133,10 @@ stall_notice_seconds = 300.0
     assert NapCatSettings().proxy == ""
     assert NapCatSettings().allow_private_media_urls is False
     assert ModelChoice().modalities is None
-    assert not hasattr(HarnessSettings, "session_endpoint")
-    assert not hasattr(HarnessSettings, "compaction_endpoints")
-    assert not hasattr(HarnessSettings, "compaction_endpoint")
-    assert not hasattr(HarnessSettings, "turn_compaction_endpoints")
+    assert not hasattr(MyBotSettings, "session_endpoint")
+    assert not hasattr(MyBotSettings, "compaction_endpoints")
+    assert not hasattr(MyBotSettings, "compaction_endpoint")
+    assert not hasattr(MyBotSettings, "turn_compaction_endpoints")
 
     with pytest.raises(ValueError, match="必须小于触发比例"):
         ContextSettings(trigger_percent=60, target_percent=60)
@@ -161,8 +161,8 @@ def test_diagnostics_preserves_message_and_redacts_secrets() -> None:
     assert "topsecret" not in meta
 
     # 统一脱敏回归：普通英文词不被误伤，任意 scheme 凭据、查询参数、KV 密钥与 URL-safe base64 均脱敏
-    from qq_agent_harness.contracts import sanitize_error_text
-    from qq_agent_harness.image import _sanitize_error_message
+    from mybot.contracts import sanitize_error_text
+    from mybot.image import _sanitize_error_message
 
     prose = _sanitize_error_message("Cannot skip skin sketch via https://u:p@proxy.local/v1")
     assert prose == "Cannot skip skin sketch via https://[REDACTED]@proxy.local/v1"
@@ -285,7 +285,7 @@ async def test_multimodal_audio_file_video_and_100mb_limit(
         session = ModelSession(ep, "sys", "wake", client=client)
         assert session.media_limit == DEFAULT_MEDIA_LIMIT == 100_000_000
         # ffmpeg 不可用时 audio/ogg 直接按 ogg 透传
-        monkeypatch.setattr("qq_agent_harness.providers.shutil.which", lambda _: None)
+        monkeypatch.setattr("mybot.providers.shutil.which", lambda _: None)
         call = (await session.step([])).calls[0]
         session.result(
             call,
@@ -378,8 +378,8 @@ def test_audio_transcode_to_mp3_with_ffmpeg(monkeypatch: pytest.MonkeyPatch) -> 
         out_path.write_bytes(_VALID_MOCK_MP3)
         return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
 
-    monkeypatch.setattr("qq_agent_harness.providers.shutil.which", lambda _: "/usr/bin/ffmpeg")
-    monkeypatch.setattr("qq_agent_harness.providers.subprocess.run", fake_run)
+    monkeypatch.setattr("mybot.providers.shutil.which", lambda _: "/usr/bin/ffmpeg")
+    monkeypatch.setattr("mybot.providers.subprocess.run", fake_run)
     session = ModelSession(
         ModelEndpoint(protocol="responses", model="m", modalities=["text", "audio"]),
         "sys",
@@ -420,8 +420,8 @@ def test_audio_transcode_rejects_header_only_mp3_and_falls_back(
         Path(cmd[-1]).write_bytes(_HEADER_ONLY_MP3)
         return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"partial file")
 
-    monkeypatch.setattr("qq_agent_harness.providers.shutil.which", lambda _: "/usr/bin/ffmpeg")
-    monkeypatch.setattr("qq_agent_harness.providers.subprocess.run", fake_header_only)
+    monkeypatch.setattr("mybot.providers.shutil.which", lambda _: "/usr/bin/ffmpeg")
+    monkeypatch.setattr("mybot.providers.subprocess.run", fake_header_only)
 
     raw_b64 = base64.b64encode(b"fake-m4a").decode("ascii")
     assert _transcode_audio_to_mp3(raw_b64, "audio/mp4") is None
@@ -484,8 +484,8 @@ async def test_audio_transcode_offloaded_to_thread_in_async_paths(
         Path(cmd[-1]).write_bytes(_VALID_MOCK_MP3)
         return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
 
-    monkeypatch.setattr("qq_agent_harness.providers.shutil.which", lambda _: "/usr/bin/ffmpeg")
-    monkeypatch.setattr("qq_agent_harness.providers.subprocess.run", fake_run)
+    monkeypatch.setattr("mybot.providers.shutil.which", lambda _: "/usr/bin/ffmpeg")
+    monkeypatch.setattr("mybot.providers.subprocess.run", fake_run)
 
     amr_b64 = base64.b64encode(b"amr").decode("ascii")
     mp3_b64 = base64.b64encode(_VALID_MOCK_MP3).decode("ascii")
@@ -886,7 +886,7 @@ async def test_no_deepcopy_without_fallback_and_fast_measure(monkeypatch: pytest
             calls += 1
         return real_deepcopy(obj, memo)
 
-    monkeypatch.setattr("qq_agent_harness.providers.copy.deepcopy", spy_deepcopy)
+    monkeypatch.setattr("mybot.providers.copy.deepcopy", spy_deepcopy)
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _: httpx.Response(200, json=answer("responses", "ok")))
     ) as client:
@@ -899,7 +899,7 @@ async def test_no_deepcopy_without_fallback_and_fast_measure(monkeypatch: pytest
         def forbid_dumps(*_a, **_kw):
             raise AssertionError("measure() 不应调用 json.dumps")
 
-        monkeypatch.setattr("qq_agent_harness.runtime.json.dumps", forbid_dumps)
+        monkeypatch.setattr("mybot.runtime.json.dumps", forbid_dumps)
         assert retained.measure() > 0
 
 

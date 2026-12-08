@@ -3,8 +3,8 @@
 import pytest
 from test_napcat import Bot, registry
 
-from qq_agent_harness.contracts import JsonObject, JsonValue
-from qq_agent_harness.napcat.connection import NapCatError
+from mybot.contracts import JsonObject, JsonValue
+from mybot.napcat.connection import NapCatError
 
 SEND_TIMEOUT = (
     "Timeout: NTEvent serviceAndMethod:NodeIKernelMsgService/sendMsg "

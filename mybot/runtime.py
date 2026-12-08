@@ -46,7 +46,7 @@ from .providers import (
 )
 from .registry import ToolRegistry
 from .session_view import project, scrub
-from .settings import HarnessSettings, ModelEndpoint, compaction_reasoning_effort
+from .settings import ModelEndpoint, MyBotSettings, compaction_reasoning_effort
 from .skills import SKILL_TOOL_NAME, discover_skills
 from .spill import OutputSpillStore
 
@@ -348,7 +348,7 @@ class AgentRuntime:
             if v not in (None, "")
         )
         logger.info(
-            "harness_event kind=%s scope=%s status=%s%s",
+            "mybot_event kind=%s scope=%s status=%s%s",
             kind,
             scope_key,
             extra.get("status", ""),
@@ -973,7 +973,7 @@ class AgentRuntime:
             )
 
     async def _load_history(
-        self, scope: ConversationScope, config: HarnessSettings
+        self, scope: ConversationScope, config: MyBotSettings
     ) -> tuple[list[Message], str]:
         history_error = ""
         try:
@@ -992,7 +992,7 @@ class AgentRuntime:
             history_error = "历史消息读取失败，本轮仅包含当前收到的消息。"
         return history, history_error
 
-    def _compose_system_prompt(self, scope: ConversationScope, config: HarnessSettings) -> str:
+    def _compose_system_prompt(self, scope: ConversationScope, config: MyBotSettings) -> str:
         persona = self.store.resolve_file(config.conversation(scope).persona_file).read_text(
             encoding="utf-8"
         )
@@ -1017,7 +1017,7 @@ class AgentRuntime:
         retained: ConversationSession,
         batch: list[Message],
         history: list[Message],
-        config: HarnessSettings,
+        config: MyBotSettings,
     ) -> None:
         scope = retained.scope
         key = scope.key
@@ -1069,7 +1069,7 @@ class AgentRuntime:
         session: ModelSession,
         context: ToolContext,
         batch: list[Message],
-        config: HarnessSettings,
+        config: MyBotSettings,
     ) -> None:
         session.media_limit = config.napcat.media_max_bytes
         scope = context.scope

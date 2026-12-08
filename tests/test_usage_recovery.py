@@ -14,8 +14,8 @@ from mcp.types import CallToolResult, ErrorData, ListToolsResult, Tool, ToolAnno
 from test_napcat import Bot, message, registry
 from test_provider_context import answer, call_answer
 
-from qq_agent_harness.context import ProviderError
-from qq_agent_harness.contracts import (
+from mybot.context import ProviderError
+from mybot.contracts import (
     JSON_OBJECT,
     JsonObject,
     JsonValue,
@@ -24,23 +24,23 @@ from qq_agent_harness.contracts import (
     ToolResult,
     json_binding,
 )
-from qq_agent_harness.mcp_tools import MCPManager
-from qq_agent_harness.napcat.media import MediaReader
-from qq_agent_harness.providers import ModelSession
-from qq_agent_harness.settings import (
+from mybot.mcp_tools import MCPManager
+from mybot.napcat.media import MediaReader
+from mybot.providers import ModelSession
+from mybot.settings import (
     MCPSettings,
     ModelEndpoint,
     NapCatSettings,
     ParameterRule,
     WorkspaceSettings,
 )
-from qq_agent_harness.workspace import (
+from mybot.workspace import (
     ExecuteRequest,
     WorkspaceOverloadedError,
     WorkspaceService,
 )
-from qq_agent_harness.workspace import build_tools as workspace_tools
-from qq_agent_harness.workspace.executor import RunningProcess
+from mybot.workspace import build_tools as workspace_tools
+from mybot.workspace.executor import RunningProcess
 
 
 @pytest.mark.parametrize("protocol", ["responses", "chat_completions"])

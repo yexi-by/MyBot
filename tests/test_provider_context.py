@@ -7,9 +7,9 @@ import json
 import httpx
 import pytest
 
-from qq_agent_harness.context import estimate_tokens
-from qq_agent_harness.contracts import ToolResult
-from qq_agent_harness.providers import (
+from mybot.context import estimate_tokens
+from mybot.contracts import ToolResult
+from mybot.providers import (
     IN_PREFIX_COMPACTION_MARKER,
     CompactionError,
     ContextLimitError,
@@ -18,7 +18,7 @@ from qq_agent_harness.providers import (
     ModelSession,
     ProviderError,
 )
-from qq_agent_harness.settings import ModelEndpoint
+from mybot.settings import ModelEndpoint
 
 
 def answer(protocol, text="完成", **extra):
@@ -597,7 +597,7 @@ async def test_provider_custom_headers_are_sent_and_can_override_authorization()
             ModelEndpoint(
                 model="test",
                 api_key="sk-key",
-                headers={"User-Agent": "MyBot/1.0", "X-Title": "Harness"},
+                headers={"User-Agent": "MyBot/1.0", "X-Title": "MyBot"},
             ),
             "system",
             "current",
@@ -617,7 +617,7 @@ async def test_provider_custom_headers_are_sent_and_can_override_authorization()
 
     assert seen[0]["authorization"] == "Bearer sk-key"
     assert seen[0]["user-agent"] == "MyBot/1.0"
-    assert seen[0]["x-title"] == "Harness"
+    assert seen[0]["x-title"] == "MyBot"
     assert seen[1]["authorization"] == "Custom token-123"
 
 

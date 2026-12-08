@@ -46,7 +46,7 @@ MyBot 采用单容器持久化共享工作区（`[workspace]`），为开放了 
 
 ```bash
 docker build -t mybot:latest .
-HARNESS_IMAGE=mybot:latest WORKSPACE_DIR=/data/mybot-workspace docker compose up -d
+MYBOT_IMAGE=mybot:latest WORKSPACE_DIR=/data/mybot-workspace docker compose up -d
 ```
 
 确保宿主机上的 `WORKSPACE_DIR` 对容器运行用户 `1000:1000` 可读写（`chown -R 1000:1000 /data/mybot-workspace`）。

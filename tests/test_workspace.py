@@ -12,23 +12,23 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
-from test_harness_core import make_store
+from test_mybot_core import make_store
 from test_napcat import Bot
 
-from qq_agent_harness.contracts import ConversationScope, ToolContext
-from qq_agent_harness.registry import ToolRegistry
-from qq_agent_harness.settings import WorkspaceSettings
-from qq_agent_harness.spill import _is_standard_media_list
-from qq_agent_harness.web import create_app
-from qq_agent_harness.workspace import (
+from mybot.contracts import ConversationScope, ToolContext
+from mybot.registry import ToolRegistry
+from mybot.settings import WorkspaceSettings
+from mybot.spill import _is_standard_media_list
+from mybot.web import create_app
+from mybot.workspace import (
     ExecuteRequest,
     Workspace,
     WorkspaceService,
     WorkspaceUnavailable,
 )
-from qq_agent_harness.workspace import build_tools as workspace_tools
-from qq_agent_harness.workspace import storage as storage_mod
-from qq_agent_harness.workspace.executor import LocalSpawner, RunningProcess, build_clean_env
+from mybot.workspace import build_tools as workspace_tools
+from mybot.workspace import storage as storage_mod
+from mybot.workspace.executor import LocalSpawner, RunningProcess, build_clean_env
 
 
 def _setup_workspace_registry(
@@ -355,7 +355,7 @@ async def test_real_local_subprocess_clean_env_split_streams_and_timeout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # 注入敏感凭据与允许透传的环境配置
-    monkeypatch.setenv("HARNESS_TEST_SECRET_TOKEN", "SUPER_SECRET_SENTINEL_999")
+    monkeypatch.setenv("MYBOT_TEST_SECRET_TOKEN", "SUPER_SECRET_SENTINEL_999")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-secret-do-not-leak-1234567890")
     monkeypatch.setenv("ALL_PROXY", "socks5://127.0.0.1:1080")
     monkeypatch.setenv("SSL_CERT_FILE", "/etc/ssl/certs/ca-bundle.crt")
@@ -383,7 +383,7 @@ async def test_real_local_subprocess_clean_env_split_streams_and_timeout(
     assert built_env["TERM"] == "xterm-256color"
     assert built_env["XDG_CONFIG_HOME"] == str(tmp_path / "xdg_cfg")
     assert built_env["XDG_DATA_HOME"] == str(tmp_path / "xdg_data")
-    assert "HARNESS_TEST_SECRET_TOKEN" not in built_env
+    assert "MYBOT_TEST_SECRET_TOKEN" not in built_env
     assert "OPENAI_API_KEY" not in built_env
 
     # 动态修改 concurrent_executions 不再触发 restart_required；修改 root 才触发
@@ -403,7 +403,7 @@ async def test_real_local_subprocess_clean_env_split_streams_and_timeout(
         "pathlib.Path('hello.txt').write_text('persisted-ok', encoding='utf-8'); "
         "print('WARN: deprecating soon', file=sys.stderr); "
         "print(json.dumps({"
-        "'secret': os.environ.get('HARNESS_TEST_SECRET_TOKEN'), "
+        "'secret': os.environ.get('MYBOT_TEST_SECRET_TOKEN'), "
         "'api_key': os.environ.get('OPENAI_API_KEY'), "
         "'proxy': os.environ.get('ALL_PROXY'), "
         "'helper': local_helper.VALUE"
@@ -540,7 +540,7 @@ def test_web_workspace_endpoints_status_files_and_cleanup(tmp_path: Path) -> Non
 async def test_workspace_posix_spawner_omits_uvloop_incompatible_uid_kwargs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from qq_agent_harness.workspace import executor as executor_mod
+    from mybot.workspace import executor as executor_mod
 
     captured: list[tuple[tuple[object, ...], dict[str, Any]]] = []
 
@@ -575,7 +575,7 @@ async def test_workspace_posix_spawner_omits_uvloop_incompatible_uid_kwargs(
 async def test_workspace_windows_path_preserves_host_tools(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from qq_agent_harness.workspace import executor as executor_mod
+    from mybot.workspace import executor as executor_mod
 
     custom_tool_dir = str(tmp_path / "custom_tools")
     with monkeypatch.context() as mp:
@@ -588,7 +588,7 @@ async def test_workspace_windows_path_preserves_host_tools(
 async def test_workspace_spill_sink_batches_disk_writes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from qq_agent_harness.workspace import executor as executor_mod
+    from mybot.workspace import executor as executor_mod
 
     write_calls = 0
 

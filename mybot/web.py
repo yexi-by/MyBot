@@ -53,7 +53,7 @@ from .workspace import CleanupMode, WorkspaceService, WorkspaceUnavailable
 from .workspace import build_tools as workspace_tools
 from .workspace.executor import WorkspaceBusyError, WorkspaceOverloadedError
 
-SESSION_COOKIE = "qah_console_session"
+SESSION_COOKIE = "mybot_console_session"
 PUBLIC_API_PATHS = frozenset(
     {"/api/health", "/api/auth/status", "/api/auth/login", "/api/auth/logout"}
 )
@@ -809,7 +809,7 @@ def create_app(config_path: Path, *, connect_mcp: bool = True) -> FastAPI:
 
     distribution = Path(
         os.environ.get(
-            "HARNESS_WEBUI_DIST", str(Path(__file__).resolve().parent.parent / "webui" / "dist")
+            "MYBOT_WEBUI_DIST", str(Path(__file__).resolve().parent.parent / "webui" / "dist")
         )
     ).resolve()
     assets = distribution / "assets"

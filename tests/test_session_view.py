@@ -8,11 +8,11 @@ from collections.abc import Awaitable, Callable
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from test_harness_core import Empty, FakeHub, make_store
+from test_mybot_core import Empty, FakeHub, make_store
 from test_provider_context import answer
 from test_runtime_sessions import message, wake
 
-from qq_agent_harness.contracts import (
+from mybot.contracts import (
     ConversationScope,
     JsonObject,
     JsonValue,
@@ -25,13 +25,13 @@ from qq_agent_harness.contracts import (
     model_binding,
     schema,
 )
-from qq_agent_harness.napcat.media import MediaAsset, MediaBatch
-from qq_agent_harness.providers import IN_PREFIX_COMPACTION_MARKER, ModelSession
-from qq_agent_harness.registry import ToolRegistry
-from qq_agent_harness.runtime import AgentRuntime, ConversationSession, SessionBusy
-from qq_agent_harness.session_view import project
-from qq_agent_harness.settings import ModelEndpoint
-from qq_agent_harness.web import create_app
+from mybot.napcat.media import MediaAsset, MediaBatch
+from mybot.providers import IN_PREFIX_COMPACTION_MARKER, ModelSession
+from mybot.registry import ToolRegistry
+from mybot.runtime import AgentRuntime, ConversationSession, SessionBusy
+from mybot.session_view import project
+from mybot.settings import ModelEndpoint
+from mybot.web import create_app
 
 REASONING = "PRIVATE_REASONING_TEXT"
 MEDIA = "TUVESUFfUkFXX0RBVEE" * 32

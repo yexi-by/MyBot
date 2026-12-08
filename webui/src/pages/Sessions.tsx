@@ -1866,7 +1866,7 @@ function SubagentView({
   );
 }
 
-const ASIDE_PREF_KEY = "qq-harness:sessions-aside-open";
+const ASIDE_PREF_KEY = "mybot:sessions-aside-open";
 
 function readAsidePref(): boolean {
   try {

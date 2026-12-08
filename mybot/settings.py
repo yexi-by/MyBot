@@ -367,7 +367,7 @@ class ServerSettings(Model):
     auth_token: str = ""
 
 
-class HarnessSettings(Model):
+class MyBotSettings(Model):
     server: ServerSettings = Field(default_factory=ServerSettings)
     napcat: NapCatSettings = Field(default_factory=NapCatSettings)
     runtime: RuntimeSettings = Field(default_factory=RuntimeSettings)

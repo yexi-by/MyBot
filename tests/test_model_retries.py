@@ -7,23 +7,23 @@ from contextlib import suppress
 
 import httpx
 import pytest
-from test_harness_core import Empty, FakeHub, make_store
+from test_mybot_core import Empty, FakeHub, make_store
 from test_provider_context import answer, call_answer
 from test_runtime_sessions import message, wake
 
-from qq_agent_harness.contracts import ToolDefinition, ToolResult, json_binding, schema
-from qq_agent_harness.diagnostics import DiagnosticFormatter
-from qq_agent_harness.prompts import SILENT_RESPONSE
-from qq_agent_harness.providers import ModelSession, ProviderError
-from qq_agent_harness.registry import ToolRegistry
-from qq_agent_harness.runtime import AgentRuntime
-from qq_agent_harness.session_view import project
-from qq_agent_harness.settings import ModelEndpoint
+from mybot.contracts import ToolDefinition, ToolResult, json_binding, schema
+from mybot.diagnostics import DiagnosticFormatter
+from mybot.prompts import SILENT_RESPONSE
+from mybot.providers import ModelSession, ProviderError
+from mybot.registry import ToolRegistry
+from mybot.runtime import AgentRuntime
+from mybot.session_view import project
+from mybot.settings import ModelEndpoint
 
 
 @pytest.fixture
 def immediate_backoff(monkeypatch):
-    monkeypatch.setattr("qq_agent_harness.providers.retry_delay", lambda *_: 0)
+    monkeypatch.setattr("mybot.providers.retry_delay", lambda *_: 0)
 
 
 @pytest.mark.parametrize("protocol", ["chat_completions", "responses"])
@@ -437,7 +437,7 @@ async def test_retry_after_tool_result_does_not_repeat_completed_action(
             raise httpx.ReadTimeout("PRIVATE_ERROR")
         return httpx.Response(200, json=answer(protocol, "RECOVERED"))
 
-    caplog.set_level(logging.INFO, logger="qq_agent_harness.runtime")
+    caplog.set_level(logging.INFO, logger="mybot.runtime")
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         runtime = AgentRuntime(
             store,

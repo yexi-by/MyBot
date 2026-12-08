@@ -7,7 +7,7 @@ import pytest
 from jsonschema import Draft202012Validator, FormatChecker
 from pydantic import BaseModel
 
-from qq_agent_harness.contracts import (
+from mybot.contracts import (
     JSON_OBJECT,
     ConversationScope,
     JsonObject,
@@ -17,23 +17,23 @@ from qq_agent_harness.contracts import (
     provider_schema,
     schema,
 )
-from qq_agent_harness.image import build_tools as image_tools
-from qq_agent_harness.napcat.arguments import GroupMemberList, MemberInfo, ReadMedia, SendMessage
-from qq_agent_harness.napcat.tools import build_tools as napcat_tools
-from qq_agent_harness.registry import (
+from mybot.image import build_tools as image_tools
+from mybot.napcat.arguments import GroupMemberList, MemberInfo, ReadMedia, SendMessage
+from mybot.napcat.tools import build_tools as napcat_tools
+from mybot.registry import (
     _CALL_TOOL_DEFINITION,
     _READ_SPILL_TOOL_DEFINITION,
     _SEARCH_TOOL_DEFINITION,
     ToolRegistry,
 )
-from qq_agent_harness.settings import HarnessSettings, WorkspaceSettings
-from qq_agent_harness.skills import build_tools as skill_tools
-from qq_agent_harness.subagent import SubagentManager
-from qq_agent_harness.subagent import build_tools as subagent_tools
-from qq_agent_harness.timers import TimerManager
-from qq_agent_harness.timers import build_tools as timer_tools
-from qq_agent_harness.workspace import WorkspaceService
-from qq_agent_harness.workspace import build_tools as workspace_tools
+from mybot.settings import MyBotSettings, WorkspaceSettings
+from mybot.skills import build_tools as skill_tools
+from mybot.subagent import SubagentManager
+from mybot.subagent import build_tools as subagent_tools
+from mybot.timers import TimerManager
+from mybot.timers import build_tools as timer_tools
+from mybot.workspace import WorkspaceService
+from mybot.workspace import build_tools as workspace_tools
 
 
 def assert_equivalent(original: JsonObject, compacted: JsonObject, values: list[JsonValue]) -> None:
@@ -235,7 +235,7 @@ def test_reference_into_nullable_branch_keeps_its_json_pointer_target(reference:
 
 def test_all_builtin_tool_provider_schemas_are_flat_and_valid() -> None:
     """全部内置工具发给模型的 wire schema 不得残留易被 Gemini/CPA 剥离的结构，同时保持合法 JSON Schema。"""
-    settings = HarnessSettings()
+    settings = MyBotSettings()
     registry = ToolRegistry(lambda: settings)
     scope = ConversationScope(bot_id="bot", kind="group", peer_id="group-1")
     all_defs: dict[str, JsonObject] = {}

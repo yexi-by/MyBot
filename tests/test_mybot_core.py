@@ -7,8 +7,8 @@ import pytest
 import tomlkit
 from fastapi.testclient import TestClient
 
-from qq_agent_harness.configuration import ConfigError, ConfigStore, ConflictError, checksum
-from qq_agent_harness.contracts import (
+from mybot.configuration import ConfigError, ConfigStore, ConflictError, checksum
+from mybot.contracts import (
     ConversationScope,
     JsonObject,
     JsonValue,
@@ -19,21 +19,21 @@ from qq_agent_harness.contracts import (
     ToolResult,
     model_binding,
 )
-from qq_agent_harness.napcat import NapCatError
-from qq_agent_harness.prompts import SILENT_RESPONSE
-from qq_agent_harness.providers import MediaInput, ModelReply, ModelSession
-from qq_agent_harness.registry import ToolRegistry
-from qq_agent_harness.runtime import AgentRuntime
-from qq_agent_harness.settings import (
+from mybot.napcat import NapCatError
+from mybot.prompts import SILENT_RESPONSE
+from mybot.providers import MediaInput, ModelReply, ModelSession
+from mybot.registry import ToolRegistry
+from mybot.runtime import AgentRuntime
+from mybot.settings import (
     ConversationSettings,
-    HarnessSettings,
     ModelEndpoint,
+    MyBotSettings,
     Policy,
     ProviderSettings,
     RuntimeSettings,
     SessionModelSettings,
 )
-from qq_agent_harness.web import create_app
+from mybot.web import create_app
 
 
 class Empty(Model):
@@ -86,7 +86,7 @@ def make_store(tmp_path: Path) -> ConfigStore:
     def model() -> SessionModelSettings:
         return SessionModelSettings(provider="test", name="test")
 
-    config = HarnessSettings(
+    config = MyBotSettings(
         providers={"test": ProviderSettings()},
         groups={
             "a": ConversationSettings(enabled=True, model=model()),
@@ -95,7 +95,7 @@ def make_store(tmp_path: Path) -> ConfigStore:
         private=ConversationSettings(enabled=True, model=model()),
         runtime=RuntimeSettings(history_count=0),
     )
-    path = tmp_path / "harness.toml"
+    path = tmp_path / "mybot.toml"
     path.write_text(
         "# 保留此注释\n" + tomlkit.dumps(config.model_dump(mode="json", exclude_none=True)),
         encoding="utf-8",
@@ -192,11 +192,11 @@ def test_configuration_roundtrip_conflict_and_repair(tmp_path):
         store.snapshot()
     assert "SECRET_SENTINEL" not in str(error.value.issues)
     assert store.settings.groups["a"].policy.allow_at_all
-    raw = store.read_file("harness.toml")
+    raw = store.read_file("mybot.toml")
     store.save_file(
-        "harness.toml",
+        "mybot.toml",
         tomlkit.dumps(
-            HarnessSettings.model_validate(data).model_dump(mode="json", exclude_none=True)
+            MyBotSettings.model_validate(data).model_dump(mode="json", exclude_none=True)
         ),
         str(raw["sha"]),
     )
@@ -392,12 +392,12 @@ def test_web_config_conflict_and_broken_toml_editor_recovery(tmp_path):
         )
         store.path.write_text("broken = [", encoding="utf-8")
         broken = client.get("/api/config")
-        assert broken.status_code == 422 and broken.json()["repair_path"] == "harness.toml"
+        assert broken.status_code == 422 and broken.json()["repair_path"] == "mybot.toml"
         config_file = original["meta"]["config_file"]
         assert config_file == broken.json()["repair_path"]
         raw = client.get("/api/files", params={"path": config_file}).json()
         fixed = tomlkit.dumps(
-            HarnessSettings.model_validate(original["config"]).model_dump(
+            MyBotSettings.model_validate(original["config"]).model_dump(
                 mode="json", exclude_none=True
             )
         )
@@ -621,8 +621,8 @@ async def test_multiple_tool_results_precede_attached_media():
 async def test_send_workspace_bridge_respects_read_parameter_policy(tmp_path):
     from pydantic import Field
 
-    from qq_agent_harness.napcat import build_tools
-    from qq_agent_harness.settings import ParameterRule
+    from mybot.napcat import build_tools
+    from mybot.settings import ParameterRule
 
     store = make_store(tmp_path)
     store.settings.workspace.enabled = True
@@ -913,7 +913,7 @@ async def test_context_request_counter_is_visible_while_response_is_pending(tmp_
 def test_runtime_config_cannot_be_attached_as_knowledge(tmp_path):
     store = make_store(tmp_path)
     data = store.settings.model_dump(mode="json")
-    data["private"]["knowledge_files"] = ["harness.toml"]
+    data["private"]["knowledge_files"] = ["mybot.toml"]
     with pytest.raises(ConfigError):
         store.save(data, store.last_sha)
 

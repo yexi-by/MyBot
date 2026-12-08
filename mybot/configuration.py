@@ -12,7 +12,7 @@ from tomlkit.container import Container, OutOfOrderTableProxy
 from tomlkit.exceptions import ConvertError
 
 from .contracts import JsonObject
-from .settings import HarnessSettings
+from .settings import MyBotSettings
 
 
 class ConfigError(ValueError):
@@ -132,7 +132,7 @@ class ConfigStore:
         self.lock = threading.RLock()
         self.revision = 0
         self.last_sha = ""
-        self.settings: HarnessSettings = HarnessSettings()
+        self.settings: MyBotSettings = MyBotSettings()
         self.config_valid = False
         self.fallback_auth_token = ""
         self.auth_locked = False
@@ -155,9 +155,9 @@ class ConfigStore:
             raise ValueError("路径超出配置目录")
         return resolved
 
-    def validate(self, data: object) -> HarnessSettings:
+    def validate(self, data: object) -> MyBotSettings:
         try:
-            settings = HarnessSettings.model_validate(data)
+            settings = MyBotSettings.model_validate(data)
         except ValidationError as exc:
             issues: list[JsonObject] = []
             for error in exc.errors(include_input=False, include_url=False):
@@ -304,7 +304,7 @@ class ConfigStore:
 
     @staticmethod
     def _write(path: Path, text: str) -> None:
-        fd, temporary = tempfile.mkstemp(prefix=".harness-", dir=path.parent)
+        fd, temporary = tempfile.mkstemp(prefix=".mybot-", dir=path.parent)
         try:
             with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as output:
                 output.write(text)

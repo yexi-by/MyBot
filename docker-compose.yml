@@ -1,9 +1,9 @@
-name: qq-agent-harness
+name: mybot
 services:
-  harness:
+  mybot:
     container_name: mybot
-    image: ${HARNESS_IMAGE:?use an explicit application image tag}
-    command: ["qq-agent-harness", "--config", "/app/config/harness.toml"]
+    image: ${MYBOT_IMAGE:?use an explicit application image tag}
+    command: ["mybot", "--config", "/app/config/mybot.toml"]
     network_mode: host
     volumes:
       - ./config:/app/config:rw

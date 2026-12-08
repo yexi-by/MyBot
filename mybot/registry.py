@@ -21,7 +21,7 @@ from .contracts import (
     provider_schema,
     sanitize_error_text,
 )
-from .settings import HarnessSettings, Policy
+from .settings import MyBotSettings, Policy
 from .spill import DEFAULT_SPILL_READ_LIMIT, MAX_SPILL_READ_LIMIT
 
 _SEARCH_TOOL_NAME = "qq__search_tools"
@@ -301,7 +301,7 @@ def has_at_all(value: JsonValue) -> bool:
 
 
 class ToolRegistry:
-    def __init__(self, settings: Callable[[], HarnessSettings]) -> None:
+    def __init__(self, settings: Callable[[], MyBotSettings]) -> None:
         self.settings = settings
         self.tools: dict[str, ToolDefinition] = {}
         # 分类 ID 到控制台名称；插入顺序即展示顺序。

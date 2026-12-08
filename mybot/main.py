@@ -11,7 +11,7 @@ from .web import create_app
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="MyBot")
-    parser.add_argument("--config", type=Path, default=Path("config/harness.toml"))
+    parser.add_argument("--config", type=Path, default=Path("config/mybot.toml"))
     parser.add_argument("--host")
     parser.add_argument("--port", type=int)
     options = parser.parse_args()

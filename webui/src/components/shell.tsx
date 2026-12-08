@@ -27,7 +27,7 @@ import { errorMessage } from "../lib/api";
 import { formatClock } from "../lib/format";
 import { restartSections } from "../lib/labels";
 import { navigate, useLocation } from "../lib/navigation";
-import { dismissPower, restartHarness, usePower } from "../lib/power";
+import { dismissPower, restartMyBot, usePower } from "../lib/power";
 import { setConflictDialog, toast, useUi } from "../lib/ui";
 import type { Tone } from "../lib/ui";
 import { focusField } from "../routes";
@@ -483,7 +483,7 @@ export function GlobalBanners() {
           icon={RotateCw}
           title="部分修改需要重启后生效"
           actions={
-            <Button size="sm" onClick={() => void restartHarness()}>
+            <Button size="sm" onClick={() => void restartMyBot()}>
               重启 MyBot
             </Button>
           }

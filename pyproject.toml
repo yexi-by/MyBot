@@ -1,7 +1,7 @@
 [project]
-name = "qq-agent-harness"
+name = "mybot"
 version = "1.0.0"
-description = "QQ 环境中的自主对话 Agent Harness"
+description = "QQ 环境中的自主对话智能体服务"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
@@ -11,18 +11,18 @@ dependencies = [
   "anyio>=4.12.0",
 ]
 [project.scripts]
-qq-agent-harness = "qq_agent_harness.main:main"
+mybot = "mybot.main:main"
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
-packages = ["qq_agent_harness"]
+packages = ["mybot"]
 [dependency-groups]
 dev = ["basedpyright>=1.38.4", "pytest>=9.0.3", "pytest-asyncio>=1.2.0", "ruff>=0.14.0", "types-jsonschema>=4.25.0"]
 [tool.basedpyright]
 typeCheckingMode = "standard"
 pythonVersion = "3.14"
-include = ["qq_agent_harness", "tests"]
+include = ["mybot", "tests"]
 exclude = [".venv", "tmp", "webui"]
 [tool.pytest.ini_options]
 pythonpath = ["."]
@@ -31,6 +31,6 @@ asyncio_mode = "auto"
 [tool.ruff]
 target-version = "py314"
 line-length = 100
-include = ["qq_agent_harness/**/*.py", "tests/**/*.py"]
+include = ["mybot/**/*.py", "tests/**/*.py"]
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F", "I", "UP"]

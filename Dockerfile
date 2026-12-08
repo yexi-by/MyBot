@@ -65,16 +65,16 @@ RUN apt-get update \
       markdown \
       qrcode \
       imageio \
- && useradd --uid 1000 --create-home harness \
+ && useradd --uid 1000 --create-home mybot \
  && mkdir -p /workspace \
  && chown 1000:1000 /workspace
 WORKDIR /app
 COPY pyproject.toml uv.lock README.md ./
-COPY qq_agent_harness/ ./qq_agent_harness/
-RUN uv sync --locked --no-dev --no-editable && rm -rf /app/qq_agent_harness
+COPY mybot/ ./mybot/
+RUN uv sync --locked --no-dev --no-editable && rm -rf /app/mybot
 COPY --from=webui_build /webui/dist/ ./webui/dist/
 COPY config.example/ ./config.example/
-ENV PATH="/app/.venv/bin:$PATH" PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 HARNESS_WEBUI_DIST=/app/webui/dist
+ENV PATH="/app/.venv/bin:$PATH" PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 MYBOT_WEBUI_DIST=/app/webui/dist
 USER 1000:1000
 EXPOSE 6055
-CMD ["qq-agent-harness", "--config", "/app/config/harness.toml"]
+CMD ["mybot", "--config", "/app/config/mybot.toml"]

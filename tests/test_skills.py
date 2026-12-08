@@ -4,11 +4,11 @@ import logging
 from pathlib import Path
 
 import pytest
-from test_harness_core import FakeConnection, make_store
+from test_mybot_core import FakeConnection, make_store
 
-from qq_agent_harness.contracts import ConversationScope, ToolContext
-from qq_agent_harness.registry import ToolRegistry
-from qq_agent_harness.skills import build_tools, discover_skills, parse_skill_header
+from mybot.contracts import ConversationScope, ToolContext
+from mybot.registry import ToolRegistry
+from mybot.skills import build_tools, discover_skills, parse_skill_header
 
 
 def test_parse_skill_header_supports_folded_literal_and_continuation_lines() -> None:
@@ -102,7 +102,7 @@ async def test_skill_load_reference_file_boundaries_and_warnings(
         expected_sha=None,
     )
 
-    with caplog.at_level(logging.WARNING, logger="qq_agent_harness.skills"):
+    with caplog.at_level(logging.WARNING, logger="mybot.skills"):
         catalog = discover_skills(store)
     assert [item.name for item in catalog] == ["audio-kit", "other-skill", "quick"]
     audio_summary = next(item for item in catalog if item.name == "audio-kit")
@@ -131,9 +131,9 @@ async def test_skill_load_reference_file_boundaries_and_warnings(
     assert ref_res.data["content"] == "Khim = program 15\n"
     assert ref_res.data["path"] == "skills/audio-kit/refs/presets.md"
 
-    # 拒绝越界路径（包含尝试读取 harness.toml 或跨技能目录）
+    # 拒绝越界路径（包含尝试读取 mybot.toml 或跨技能目录）
     for bad_file in (
-        "../../harness.toml",
+        "../../mybot.toml",
         "../other-skill/secret.md",
         "/etc/passwd",
         "refs\\presets.md",
@@ -142,7 +142,7 @@ async def test_skill_load_reference_file_boundaries_and_warnings(
         denied = await reg.execute(ctx, "skill__load", {"name": "audio-kit", "file": bad_file})
         assert denied.status == "error" and denied.error_type == "InvalidArguments"
 
-    # 若平台支持软链接，拒绝读取指向外部或 harness.toml 的符号链接
+    # 若平台支持软链接，拒绝读取指向外部或 mybot.toml 的符号链接
     sym = tmp_path / "skills" / "audio-kit" / "leak.toml"
     try:
         sym.symlink_to(store.path)

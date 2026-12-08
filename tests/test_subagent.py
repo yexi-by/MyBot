@@ -13,11 +13,11 @@ import httpx
 import pytest
 import tomlkit
 from fastapi.testclient import TestClient
-from test_harness_core import Empty, FakeHub, make_store
+from test_mybot_core import Empty, FakeHub, make_store
 from test_napcat import Bot
 from test_provider_context import answer
 
-from qq_agent_harness.contracts import (
+from mybot.contracts import (
     ConversationScope,
     GeneratedMedia,
     JsonObject,
@@ -32,27 +32,27 @@ from qq_agent_harness.contracts import (
     remember_generated,
     schema,
 )
-from qq_agent_harness.providers import ModelSession
-from qq_agent_harness.registry import ToolRegistry
-from qq_agent_harness.runtime import AgentRuntime, SessionBusy
-from qq_agent_harness.settings import WorkspaceSettings
-from qq_agent_harness.skills import build_tools as skill_tools
-from qq_agent_harness.spill import OutputSpillStore
-from qq_agent_harness.subagent import (
+from mybot.providers import ModelSession
+from mybot.registry import ToolRegistry
+from mybot.runtime import AgentRuntime, SessionBusy
+from mybot.settings import WorkspaceSettings
+from mybot.skills import build_tools as skill_tools
+from mybot.spill import OutputSpillStore
+from mybot.subagent import (
     DEFAULT_REPORT_LIMIT,
     SpawnSubagentInput,
     SubagentManager,
 )
-from qq_agent_harness.subagent import (
+from mybot.subagent import (
     build_tools as subagent_tools,
 )
-from qq_agent_harness.subagent.models import format_wakeup
-from qq_agent_harness.timers import TimerManager
-from qq_agent_harness.timers import build_tools as timer_tools
-from qq_agent_harness.web import create_app
-from qq_agent_harness.workspace import WorkspaceService
-from qq_agent_harness.workspace import build_tools as workspace_tools
-from qq_agent_harness.workspace.executor import RunningProcess
+from mybot.subagent.models import format_wakeup
+from mybot.timers import TimerManager
+from mybot.timers import build_tools as timer_tools
+from mybot.web import create_app
+from mybot.workspace import WorkspaceService
+from mybot.workspace import build_tools as workspace_tools
+from mybot.workspace.executor import RunningProcess
 
 PNG_BYTES = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3ioAAAAASUVORK5CYII="
@@ -689,9 +689,9 @@ async def test_threshold_reminders_do_not_kill_subagent_and_error_only_loop_guar
 ) -> None:
     from pydantic import ValidationError
 
-    from qq_agent_harness.settings import SubagentSettings
-    from qq_agent_harness.subagent.models import SendSubagentInput
-    from qq_agent_harness.web import SendSubagentRequest
+    from mybot.settings import SubagentSettings
+    from mybot.subagent.models import SendSubagentInput
+    from mybot.web import SendSubagentRequest
 
     # 校验：timeout_seconds 支持 0（关闭）及 >=30..86400，拒绝 (0, 30) 区间
     assert SubagentSettings(default_timeout_seconds=0).default_timeout_seconds == 0.0
@@ -1323,7 +1323,7 @@ def test_subagent_web_api_detail_version_send_and_cancel(tmp_path: Path) -> None
 async def test_nested_child_notifications_and_fallback_to_main_wake(
     tmp_path: Path,
 ) -> None:
-    from qq_agent_harness.subagent import SubagentRecord
+    from mybot.subagent import SubagentRecord
 
     store = make_store(tmp_path)
     registry = ToolRegistry(lambda: store.settings)
