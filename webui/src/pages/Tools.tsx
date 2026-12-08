@@ -366,7 +366,7 @@ function McpDetail({
                       !next &&
                       !(await confirm({
                         title: "停用 " + name + "？",
-                        message: "重启 Harness 后，这个服务提供的工具将不再可用。",
+                        message: "重启 MyBot 后，这个服务提供的工具将不再可用。",
                         confirmLabel: "停用",
                         danger: true,
                       }))
@@ -999,7 +999,7 @@ export function ToolsPage({ route }: { route: ToolsRoute }) {
                   </Button>
                 }
               >
-                MCP 服务可以为 Agent 提供额外的工具，例如搜索或文档查询。添加后需要重启 Harness 才会连接。
+                MCP 服务可以为 Agent 提供额外的工具，例如搜索或文档查询。添加后需要重启 MyBot 才会连接。
               </EmptyState>
             </div>
           </div>

@@ -237,7 +237,7 @@ def create_app(config_path: Path, *, connect_mcp: bool = True) -> FastAPI:
             await mcp.close()
             await workspace_service.close()
 
-    app = FastAPI(title="QQ Agent Harness", lifespan=lifespan)
+    app = FastAPI(title="MyBot", lifespan=lifespan)
     app.state.store = store
     app.state.runtime = runtime
     app.state.registry = registry

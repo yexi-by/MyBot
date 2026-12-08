@@ -484,7 +484,7 @@ export function GlobalBanners() {
           title="部分修改需要重启后生效"
           actions={
             <Button size="sm" onClick={() => void restartHarness()}>
-              重启 Harness
+              重启 MyBot
             </Button>
           }
         >
@@ -575,13 +575,13 @@ export function PowerOverlay() {
         {power.phase === "restarting" ? (
           <>
             <LoaderCircle className="spin" size={28} aria-hidden="true" />
-            <h2>正在重启 Harness…</h2>
+            <h2>正在重启 MyBot…</h2>
             <p>服务恢复后会自动重新加载数据。</p>
           </>
         ) : power.phase === "stopped" ? (
           <>
             <PowerOff size={28} aria-hidden="true" />
-            <h2>Harness 已关闭</h2>
+            <h2>MyBot 已关闭</h2>
             <p>需要在服务器上重新启动容器后，才能继续使用控制台。</p>
           </>
         ) : (

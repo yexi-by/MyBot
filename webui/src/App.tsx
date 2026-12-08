@@ -220,7 +220,7 @@ function UnlockScreen() {
         <div className="unlock-head">
           <span className="brand">
             <Logo />
-            <span className="brand-name">QQ Agent Harness</span>
+            <span className="brand-name">MyBot</span>
           </span>
           <IconButton
             icon={ThemeIcon}
@@ -265,7 +265,7 @@ function TopBar() {
       <IconButton icon={Menu} label="打开导航" onClick={() => setNav(true)} />
       <a className="brand topbar-title" href="/" onClick={linkHandler("/")}>
         <Logo />
-        <span className="brand-name">QQ Agent Harness</span>
+        <span className="brand-name">MyBot</span>
       </a>
       <IconButton icon={Search} label="搜索或跳转" onClick={() => setPalette(true)} />
     </header>
@@ -296,7 +296,7 @@ function Unavailable() {
           </div>
         }
       >
-        {state.offline ? "请确认 Harness 正在运行，页面会自动重试。" : state.error}
+        {state.offline ? "请确认 MyBot 正在运行，页面会自动重试。" : state.error}
       </EmptyState>
     </div>
   );

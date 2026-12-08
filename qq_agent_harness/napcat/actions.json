@@ -2,7 +2,7 @@
   "version": "v4.18.41",
   "commit": "859eb530c5801577633c2c3ae871d23586edf281",
   "source_url": "https://github.com/NapNeko/NapCatQQ/tree/859eb530c5801577633c2c3ae871d23586edf281/packages/napcat-onebot/action",
-  "aliases": "上游为注册动作自动生成 _async 和 _rate_limited 别名；Harness 不调用这些异步/限流别名，只使用可等待最终回执的基础动作。",
+  "aliases": "上游为注册动作自动生成 _async 和 _rate_limited 别名；MyBot 不调用这些异步/限流别名，只使用可等待最终回执的基础动作。",
   "actions": [
     {
       "action": ".get_word_slices",
@@ -253,7 +253,7 @@
       "action": "download_file",
       "status": "excluded",
       "tool": null,
-      "reason": "Harness 已有按权限读取公网资源的本地 HTTP 客户端；不让模型在 NapCat 宿主发起任意下载",
+      "reason": "MyBot 已有按权限读取公网资源的本地 HTTP 客户端；不让模型在 NapCat 宿主发起任意下载",
       "source": "packages/napcat-onebot/action/go-cqhttp/DownloadFile.ts"
     },
     {

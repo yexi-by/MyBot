@@ -160,7 +160,7 @@ function Service() {
         <div className="card-body stack">
           <div className="action-row">
             <div className="grow">
-              <h3>重启 Harness</h3>
+              <h3>重启 MyBot</h3>
               <p className="muted small">让 NapCat 接入、MCP 服务等需要重启的修改生效。正在进行的对话会被中断。</p>
             </div>
             <Button icon={RotateCw} onClick={() => void restartHarness()}>
@@ -169,7 +169,7 @@ function Service() {
           </div>
           <div className="action-row">
             <div className="grow">
-              <h3>关闭 Harness</h3>
+              <h3>关闭 MyBot</h3>
               <p className="muted small">停止服务进程。关闭后需要在服务器上重新启动容器。</p>
             </div>
             <Button variant="danger-ghost" icon={Power} onClick={() => void shutdownHarness()}>

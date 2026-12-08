@@ -625,7 +625,7 @@ export const promptsSection: SectionDef = {
 export const mcpConnectionSection: SectionDef = {
   id: "mcp-connection",
   title: "连接",
-  description: "MCP 服务的所有设置都在重启 Harness 后生效。",
+  description: "MCP 服务的所有设置都在重启 MyBot 后生效。",
   fields: [
     {
       key: "transport",

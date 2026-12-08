@@ -1258,7 +1258,7 @@ function SessionView({
               title="这个会话没有保留的上下文"
               action={<Button onClick={() => void navigate(settings)}>打开会话设置</Button>}
             >
-              它可能还没有被唤醒、已被容量回收，或者 Harness 重启过。
+              它可能还没有被唤醒、已被容量回收，或者 MyBot 重启过。
             </EmptyState>
           ) : error ? (
             <EmptyState icon={CircleAlert} title="无法读取会话" action={<Button onClick={refresh}>重试</Button>}>
@@ -1731,7 +1731,7 @@ function SubagentView({
               title="这个子代理记录不存在或已被回收"
               action={<Button onClick={() => void navigate(sessionRoute(effectiveScopeKey))}>返回主会话</Button>}
             >
-              子代理仅保留在有界运行内存中；主会话重置、记录淘汰或 Harness 重启后会清空。
+              子代理仅保留在有界运行内存中；主会话重置、记录淘汰或 MyBot 重启后会清空。
             </EmptyState>
           ) : error ? (
             <EmptyState icon={CircleAlert} title="无法读取子代理详情" action={<Button onClick={refresh}>重试</Button>}>

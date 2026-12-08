@@ -10,7 +10,7 @@ from .web import create_app
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="QQ Agent Harness")
+    parser = argparse.ArgumentParser(description="MyBot")
     parser.add_argument("--config", type=Path, default=Path("config/harness.toml"))
     parser.add_argument("--host")
     parser.add_argument("--port", type=int)

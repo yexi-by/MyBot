@@ -926,7 +926,7 @@ export function OverviewPage() {
   const runtime = useResource(runtimeResource, 3000);
   const data = runtime.data;
   const uptimeText = data
-    ? "Harness 已运行 " + formatDuration(Date.now() / 1000 - data.started_at)
+    ? "MyBot 已运行 " + formatDuration(Date.now() / 1000 - data.started_at)
     : "运行状态与最近活动";
   return (
     <MasterDetail

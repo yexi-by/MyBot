@@ -1,6 +1,6 @@
 # 共享工作区说明
 
-QQ Agent Harness 采用单容器持久化共享工作区（`[workspace]`），为开放了 `workspace` 能力的会话提供文件读写、精确文本编辑、全文搜索及受控本地子进程执行能力。
+MyBot 采用单容器持久化共享工作区（`[workspace]`），为开放了 `workspace` 能力的会话提供文件读写、精确文本编辑、全文搜索及受控本地子进程执行能力。
 
 ## 目录结构与隔离边界
 
@@ -45,8 +45,8 @@ QQ Agent Harness 采用单容器持久化共享工作区（`[workspace]`），�
 ## 容器部署示例
 
 ```bash
-docker build -t qq-agent-harness:latest .
-HARNESS_IMAGE=qq-agent-harness:latest WORKSPACE_DIR=/data/mybot-workspace docker compose up -d
+docker build -t mybot:latest .
+HARNESS_IMAGE=mybot:latest WORKSPACE_DIR=/data/mybot-workspace docker compose up -d
 ```
 
 确保宿主机上的 `WORKSPACE_DIR` 对容器运行用户 `1000:1000` 可读写（`chown -R 1000:1000 /data/mybot-workspace`）。

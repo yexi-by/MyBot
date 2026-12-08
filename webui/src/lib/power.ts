@@ -35,7 +35,7 @@ async function bootId(): Promise<string | null> {
 /** 请求重启并等待新进程（boot_id 改变）就绪，最多 90 秒。 */
 export async function restartHarness(): Promise<void> {
   const accepted = await confirm({
-    title: "重启 Harness",
+    title: "重启 MyBot",
     message: "正在进行的对话会被中断，所有保留的会话上下文会清空。已经发出的消息和执行过的操作不会撤回。重启通常需要几秒钟。",
     confirmLabel: "重启",
     danger: true,
@@ -56,7 +56,7 @@ export async function restartHarness(): Promise<void> {
     if (current && current !== before) {
       emit({ phase: "idle", message: "" });
       await loadConfig();
-      toast("Harness 已重启", "success");
+      toast("MyBot 已重启", "success");
       return;
     }
   }
@@ -68,7 +68,7 @@ export async function restartHarness(): Promise<void> {
 
 export async function shutdownHarness(): Promise<void> {
   const accepted = await confirm({
-    title: "关闭 Harness",
+    title: "关闭 MyBot",
     message: "关闭后 Agent 停止响应，控制台也无法访问，需要在服务器上重新启动容器才能恢复。",
     confirmLabel: "关闭服务",
     danger: true,

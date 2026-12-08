@@ -1,6 +1,6 @@
-# QQ Agent Harness
+# MyBot
 
-运行在 QQ 环境中的自主对话智能体框架。NapCat 提供 OneBot v11 协议接入与动作执行；Harness 统一管理模型路由、会话上下文、群级工具授权、持久化工作区与多模态扩展。默认示例人格为「耄耋」。
+运行在 QQ 环境中的自主对话智能体服务。NapCat 提供 OneBot v11 协议接入与动作执行；MyBot 统一管理模型路由、会话上下文、群级工具授权、持久化工作区与多模态扩展。默认示例人格为「耄耋」。
 
 群聊与私聊消息仅作为上下文输入，智能体自主决定是否回应及调用何种工具。普通模型回复正文仅保留在内部上下文中，只有显式调用 `qq__send_message` 才会向 QQ 发送消息；主动静默时输出 `本轮不发言。`。
 
@@ -48,7 +48,7 @@ uv run --locked python -m qq_agent_harness --config config/harness.toml
 ```
 
 - **WebUI 与接入端口**：默认监听 `6055`（同时承载控制台页面、API 与 NapCat 接入）。前端独立开发可执行 `npm --prefix webui ci && npm --prefix webui run dev`（默认将 `/api` 代理至 `6056`，后端配合 `--port 6056` 启动）。
-- **NapCat 配置**：使用反向 WebSocket 连接 `ws://<harness-host>:6055/napcat/ws`，消息格式设为 `array`，填写与 `napcat.token` 一致的 Bearer Token（空 Token 拒绝接入）。接口清单锁定 NapCat `v4.18.41`。
+- **NapCat 配置**：使用反向 WebSocket 连接 `ws://<mybot-host>:6055/napcat/ws`，消息格式设为 `array`，填写与 `napcat.token` 一致的 Bearer Token（空 Token 拒绝接入）。接口清单锁定 NapCat `v4.18.41`。
 - **控制台鉴权与配置写回**：可在「设置 → 控制台服务」配置 `server.auth_token` 启用登录口令保护。TOML 配置修改自动增量保存（`Ctrl+S` 立即保存），保留注释并校验文件乐观锁；群权限实时生效，人格与知识库下一轮生效，接入与并发拓扑变更在页面顶部提示一键重启生效。
 
 ### 单容器部署
@@ -56,8 +56,8 @@ uv run --locked python -m qq_agent_harness --config config/harness.toml
 单镜像内置后端、WebUI 静态产物与工作区工具链（Python 3.14、`uv`、Node.js 26、Git、FFmpeg、ripgrep/fd/jq、Poppler、CJK/Emoji 字体及常用数据处理/绘图库），以非特权 `1000:1000` 用户运行。
 
 ```bash
-docker build -t qq-agent-harness:1.0.0 .
-HARNESS_IMAGE=qq-agent-harness:1.0.0 WORKSPACE_DIR=/data/mybot-workspace docker compose up -d
+docker build -t mybot:1.0.0 .
+HARNESS_IMAGE=mybot:1.0.0 WORKSPACE_DIR=/data/mybot-workspace docker compose up -d
 ```
 
 ## 开发验证
