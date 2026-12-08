@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useId,
   useLayoutEffect,
@@ -8,20 +9,24 @@ import {
 } from "react";
 import type { CSSProperties, KeyboardEvent } from "react";
 import { createPortal } from "react-dom";
-import { Check, ChevronDown, RefreshCw } from "lucide-react";
+import { Check, ChevronDown, RefreshCw, Search, X } from "lucide-react";
 
-interface Option {
+export interface ComboboxOption {
   value: string;
   label: string;
+  description?: string;
 }
-interface ComboboxProps {
+
+export interface ComboboxProps {
   id?: string;
   label: string;
   value: string;
-  options: readonly Option[];
+  options: readonly ComboboxOption[];
   onChange: (value: string) => void;
   disabled?: boolean;
   editable?: boolean;
+  /** 非编辑模式下显式控制清空按钮；未指定时在存在空值候选项且当前非空时自动启用。 */
+  clearable?: boolean;
   placeholder?: string;
   className?: string;
   loading?: boolean;
@@ -34,6 +39,7 @@ interface ComboboxProps {
   refreshLabel?: string;
   invalid?: boolean;
 }
+
 interface Position {
   left: number;
   top: number;
@@ -53,7 +59,32 @@ function highlighted(label: string, query: string) {
   );
 }
 
-/** 固定选项与自由输入共用主题弹层，保留调用方的输入和选择写回语义。 */
+/** Portal 落在带 backdrop-filter/transform 的 <dialog> 内时，fixed 定位以 dialog padding-box 为原点。 */
+function adjustForDialogContainer(pos: Position, container: Element): Position {
+  if (container === document.body) return pos;
+  const style = getComputedStyle(container) as CSSStyleDeclaration & {
+    webkitBackdropFilter?: string;
+  };
+  const createsContainingBlock =
+    (style.backdropFilter && style.backdropFilter !== "none") ||
+    (style.webkitBackdropFilter && style.webkitBackdropFilter !== "none") ||
+    style.transform !== "none" ||
+    style.filter !== "none" ||
+    style.perspective !== "none" ||
+    style.contain.includes("paint") ||
+    style.contain.includes("layout");
+  if (!createsContainingBlock) return pos;
+  const rect = container.getBoundingClientRect();
+  const bl = parseFloat(style.borderLeftWidth) || 0;
+  const bt = parseFloat(style.borderTopWidth) || 0;
+  return {
+    ...pos,
+    left: Math.round(pos.left - rect.left - bl),
+    top: Math.round(pos.top - rect.top - bt),
+  };
+}
+
+/** 固定选项与自由输入共用主题弹层；editable 模式将搜索草稿与写回解耦，避免输入半截词触发自动保存。 */
 export function Combobox({
   id,
   label,
@@ -62,6 +93,7 @@ export function Combobox({
   onChange,
   disabled = false,
   editable = false,
+  clearable,
   placeholder = "请选择",
   className = "",
   loading = false,
@@ -81,61 +113,147 @@ export function Combobox({
     control = useRef<HTMLInputElement | HTMLButtonElement>(null),
     popup = useRef<HTMLDivElement>(null),
     list = useRef<HTMLDivElement>(null),
+    popupSearchRef = useRef<HTMLInputElement>(null),
     search = useRef({ text: "", at: 0 });
   const [open, setOpen] = useState(false),
+    [draftText, setDraftText] = useState(value),
     [filter, setFilter] = useState(""),
     [active, setActive] = useState<string | null>(null),
     [position, setPosition] = useState<Position | null>(null);
-  const query = filter.trim(),
-    visible = useMemo(
-      () =>
-        editable && query
-          ? options.filter((option) =>
-              option.label
-                .toLocaleLowerCase()
-                .includes(query.toLocaleLowerCase()),
-            )
-          : options,
-      [editable, options, query],
-    ),
-    activeIndex = visible.findIndex((option) => option.value === active),
+
+  const draftRef = useRef(value);
+  const committedRef = useRef(value);
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
+
+  useEffect(() => {
+    setDraftText(value);
+    draftRef.current = value;
+    committedRef.current = value;
+  }, [value]);
+
+  const showPopupSearch = !editable && options.length >= 8;
+  const query = filter.trim();
+  const visible = useMemo(() => {
+    if ((!editable && !showPopupSearch) || !query) return options;
+    const lowered = query.toLocaleLowerCase();
+    return options.filter(
+      (option) =>
+        option.label.toLocaleLowerCase().includes(lowered) ||
+        option.value.toLocaleLowerCase().includes(lowered) ||
+        (option.description?.toLocaleLowerCase().includes(lowered) ?? false),
+    );
+  }, [editable, showPopupSearch, options, query]);
+
+  const activeIndex = visible.findIndex((option) => option.value === active),
     selected = options.find((option) => option.value === value),
     expanded = open && !disabled;
+
+  const hasEmptyOption = useMemo(
+    () => options.some((option) => option.value === ""),
+    [options],
+  );
+  const showClear =
+    !disabled &&
+    (editable
+      ? draftText.length > 0
+      : value !== "" &&
+        (clearable === true || (clearable !== false && hasEmptyOption)));
+
   const status = loading
     ? "正在读取…"
     : error ||
       (!visible.length
         ? query && options.length
-          ? freeTextHint
+          ? editable
+            ? freeTextHint
+            : "没有匹配项"
           : emptyText
         : "");
 
-  const close = () => {
+  const close = useCallback(() => {
     setOpen(false);
     setFilter("");
     search.current = { text: "", at: 0 };
-  };
-  const show = (edge?: "first" | "last") => {
-    if (disabled || control.current?.matches(":disabled")) return;
+  }, []);
+
+  const commitDraft = useCallback(() => {
+    if (!editable) return;
+    const next = draftRef.current;
+    if (next !== committedRef.current) {
+      committedRef.current = next;
+      onChangeRef.current(next);
+    }
+  }, [editable]);
+
+  const cancelDraft = useCallback(() => {
+    if (!editable) return;
+    const original = committedRef.current;
+    setDraftText(original);
+    draftRef.current = original;
+  }, [editable]);
+
+  const show = useCallback(
+    (edge?: "first" | "last") => {
+      if (disabled || control.current?.matches(":disabled")) return;
+      setFilter("");
+      setActive(
+        selected?.value ??
+          (editable && !edge
+            ? null
+            : (options.at(edge === "last" ? -1 : 0)?.value ?? null)),
+      );
+      setOpen(true);
+    },
+    [disabled, editable, options, selected?.value],
+  );
+
+  const choose = useCallback(
+    (next: string) => {
+      if (disabled || control.current?.matches(":disabled")) return;
+      setDraftText(next);
+      draftRef.current = next;
+      close();
+      control.current?.focus({ preventScroll: true });
+      if (next !== committedRef.current) {
+        committedRef.current = next;
+        onChangeRef.current(next);
+      }
+    },
+    [close, disabled],
+  );
+
+  const clearValue = () => {
+    if (disabled) return;
     setFilter("");
-    setActive(
-      selected?.value ??
-        (editable && !edge
-          ? null
-          : (options.at(edge === "last" ? -1 : 0)?.value ?? null)),
-    );
-    setOpen(true);
-  };
-  const choose = (next: string) => {
-    if (disabled || control.current?.matches(":disabled")) return;
-    close();
-    control.current?.focus({ preventScroll: true });
-    if (next !== value) onChange(next);
+    setActive(null);
+    if (editable) {
+      setDraftText("");
+      draftRef.current = "";
+      setOpen(true);
+      control.current?.focus({ preventScroll: true });
+    } else {
+      if ("" !== committedRef.current) {
+        committedRef.current = "";
+        onChangeRef.current("");
+      }
+      setOpen(true);
+      if (!showPopupSearch) control.current?.focus({ preventScroll: true });
+    }
   };
 
   useEffect(() => {
     if (disabled) setOpen(false);
   }, [disabled]);
+
+  useEffect(() => {
+    if (expanded && showPopupSearch) {
+      const frame = requestAnimationFrame(() => {
+        popupSearchRef.current?.focus({ preventScroll: true });
+      });
+      return () => cancelAnimationFrame(frame);
+    }
+  }, [expanded, showPopupSearch]);
 
   useLayoutEffect(() => {
     if (!expanded) {
@@ -159,41 +277,47 @@ export function Combobox({
         rect.right <= viewLeft ||
         rect.left >= viewLeft + viewWidth
       ) {
-        setOpen(false);
+        close();
         return;
       }
       const margin = 10,
         gap = 6;
-      const width = Math.min(
-        Math.max(rect.width, editable ? 280 : 180),
-        viewWidth - margin * 2,
-      );
+      const hasDesc = options.some((option) => Boolean(option.description));
+      const minW = editable ? 280 : hasDesc ? 300 : showPopupSearch ? 240 : 180;
+      const width = Math.min(Math.max(rect.width, minW), viewWidth - margin * 2);
       const above = Math.max(0, rect.top - viewTop - margin - gap);
-      const below = Math.max(
-        0,
-        viewTop + viewHeight - rect.bottom - margin - gap,
-      );
+      const below = Math.max(0, viewTop + viewHeight - rect.bottom - margin - gap);
       const headHeight =
         panel.querySelector<HTMLElement>(".choice-head")?.offsetHeight ?? 0;
+      const searchHeight =
+        panel.querySelector<HTMLElement>(".choice-search")?.offsetHeight ?? 0;
       const statusHeight =
         panel.querySelector<HTMLElement>(".choice-status")?.offsetHeight ?? 0;
       const desired = Math.min(
-        360,
-        (list.current?.scrollHeight ?? 0) + headHeight + statusHeight + 2,
+        380,
+        (list.current?.scrollHeight ?? 0) +
+          headHeight +
+          searchHeight +
+          statusHeight +
+          2,
       );
       const upwards = below < desired && above > below;
-      const height = Math.min(360, upwards ? above : below);
-      const next = {
-        left: Math.max(
-          viewLeft + margin,
-          Math.min(rect.left, viewLeft + viewWidth - width - margin),
-        ),
-        top: upwards
-          ? rect.top - gap - Math.min(desired, height)
-          : rect.bottom + gap,
-        width,
-        height,
-      };
+      const height = Math.min(380, upwards ? above : below);
+      const portalTarget = anchor.closest("dialog") ?? document.body;
+      const next = adjustForDialogContainer(
+        {
+          left: Math.max(
+            viewLeft + margin,
+            Math.min(rect.left, viewLeft + viewWidth - width - margin),
+          ),
+          top: upwards
+            ? rect.top - gap - Math.min(desired, height)
+            : rect.bottom + gap,
+          width,
+          height,
+        },
+        portalTarget,
+      );
       setPosition((current) =>
         current &&
         Object.keys(next).every(
@@ -218,8 +342,10 @@ export function Combobox({
         event.target instanceof Node &&
         !root.current?.contains(event.target) &&
         !popup.current?.contains(event.target)
-      )
-        setOpen(false);
+      ) {
+        if (editable) commitDraft();
+        close();
+      }
     };
     place();
     const observer = new ResizeObserver(() => schedule());
@@ -241,7 +367,16 @@ export function Combobox({
       document.removeEventListener("pointerdown", outside);
       document.removeEventListener("focusin", outside);
     };
-  }, [expanded, editable, visible.length, status]);
+  }, [
+    expanded,
+    editable,
+    showPopupSearch,
+    options,
+    visible.length,
+    status,
+    close,
+    commitDraft,
+  ]);
 
   useLayoutEffect(() => {
     if (!expanded || activeIndex < 0) return;
@@ -257,18 +392,36 @@ export function Combobox({
       container.scrollTop += itemRect.bottom - listRect.bottom;
   }, [expanded, activeIndex, position]);
 
+  const moveActive = (delta: number) => {
+    if (!visible.length) {
+      setActive(null);
+      return;
+    }
+    const next =
+      activeIndex < 0
+        ? delta < 0
+          ? visible.length - 1
+          : 0
+        : Math.max(0, Math.min(visible.length - 1, activeIndex + delta));
+    setActive(visible[next]?.value ?? null);
+  };
+
   const keyDown = (
     event: KeyboardEvent<HTMLInputElement | HTMLButtonElement>,
   ) => {
     if (disabled || event.nativeEvent.isComposing) return;
     if (event.key === "Tab") {
+      if (editable) commitDraft();
       close();
       return;
     }
-    if (event.key === "Escape" && expanded) {
-      event.preventDefault();
-      event.stopPropagation();
-      close();
+    if (event.key === "Escape") {
+      if (expanded || (editable && draftRef.current !== committedRef.current)) {
+        event.preventDefault();
+        event.stopPropagation();
+        cancelDraft();
+        close();
+      }
       return;
     }
     if (event.altKey || event.ctrlKey || event.metaKey) return;
@@ -276,21 +429,7 @@ export function Combobox({
       event.preventDefault();
       event.stopPropagation();
       if (!expanded) show(event.key === "ArrowUp" ? "last" : "first");
-      else {
-        const next =
-          activeIndex < 0
-            ? event.key === "ArrowUp"
-              ? visible.length - 1
-              : 0
-            : Math.max(
-                0,
-                Math.min(
-                  visible.length - 1,
-                  activeIndex + (event.key === "ArrowDown" ? 1 : -1),
-                ),
-              );
-        setActive(visible[next]?.value ?? null);
-      }
+      else moveActive(event.key === "ArrowDown" ? 1 : -1);
       return;
     }
     if (!editable && (event.key === "Home" || event.key === "End")) {
@@ -302,9 +441,17 @@ export function Combobox({
     if (event.key === "Enter" || (!editable && event.key === " ")) {
       event.preventDefault();
       event.stopPropagation();
-      if (!expanded) show();
-      else if (activeIndex >= 0) choose(visible[activeIndex].value);
-      else close();
+      if (!expanded) {
+        if (editable && draftRef.current !== committedRef.current) commitDraft();
+        else show();
+      } else if (activeIndex >= 0) {
+        choose(visible[activeIndex].value);
+      } else if (editable) {
+        commitDraft();
+        close();
+      } else {
+        close();
+      }
       return;
     }
     if (!editable && event.key.length === 1) {
@@ -333,6 +480,32 @@ export function Combobox({
       }
     }
   };
+
+  const popupSearchKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.nativeEvent.isComposing) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      close();
+      control.current?.focus({ preventScroll: true });
+      return;
+    }
+    if (event.key === "Tab") {
+      close();
+      return;
+    }
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      moveActive(event.key === "ArrowDown" ? 1 : -1);
+      return;
+    }
+    if (event.key === "Enter") {
+      event.preventDefault();
+      if (activeIndex >= 0) choose(visible[activeIndex].value);
+      else if (visible.length === 1) choose(visible[0].value);
+    }
+  };
+
   const aria = {
     id: controlId,
     role: "combobox",
@@ -356,6 +529,8 @@ export function Combobox({
       } as CSSProperties)
     : undefined;
 
+  const editableActionCount = 1 + (onRefresh ? 1 : 0) + (showClear ? 1 : 0);
+
   return (
     <span
       ref={root}
@@ -368,8 +543,15 @@ export function Combobox({
             ref={(element) => {
               control.current = element;
             }}
-            className={"choice-input" + (onRefresh ? " has-refresh" : "")}
-            value={value}
+            className={
+              "choice-input" +
+              (editableActionCount >= 3
+                ? " has-actions-3"
+                : editableActionCount === 2
+                  ? " has-refresh"
+                  : "")
+            }
+            value={draftText}
             placeholder={placeholder}
             autoComplete="off"
             spellCheck={false}
@@ -380,14 +562,40 @@ export function Combobox({
             onClick={() => {
               if (!expanded) show();
             }}
+            onBlur={(event) => {
+              const related = event.relatedTarget;
+              if (
+                related instanceof Node &&
+                (root.current?.contains(related) ||
+                  popup.current?.contains(related))
+              )
+                return;
+              commitDraft();
+              close();
+            }}
             onChange={(event) => {
-              onChange(event.target.value);
-              setFilter(event.target.value);
+              const next = event.target.value;
+              setDraftText(next);
+              draftRef.current = next;
+              setFilter(next);
               setActive(null);
               setOpen(true);
             }}
           />
           <span className="choice-actions">
+            {showClear && (
+              <button
+                type="button"
+                className="choice-icon choice-clear"
+                tabIndex={-1}
+                aria-label={"清空" + label}
+                title="清空"
+                onPointerDown={(event) => event.preventDefault()}
+                onClick={clearValue}
+              >
+                <X size={14} aria-hidden="true" />
+              </button>
+            )}
             {onRefresh && (
               <button
                 type="button"
@@ -395,6 +603,7 @@ export function Combobox({
                 aria-label={refreshLabel}
                 title={refreshLabel}
                 disabled={disabled || loading}
+                onPointerDown={(event) => event.preventDefault()}
                 onClick={() => {
                   show();
                   onRefresh();
@@ -428,28 +637,43 @@ export function Combobox({
           </span>
         </>
       ) : (
-        <button
-          {...aria}
-          type="button"
-          className="choice-trigger"
-          ref={(element) => {
-            control.current = element;
-          }}
-          onClick={() => (expanded ? close() : show())}
-        >
-          <span
-            className={
-              "choice-value" + (!selected && !value ? " placeholder" : "")
-            }
+        <>
+          <button
+            {...aria}
+            type="button"
+            className={"choice-trigger" + (showClear ? " has-clear" : "")}
+            ref={(element) => {
+              control.current = element;
+            }}
+            onClick={() => (expanded ? close() : show())}
           >
-            {selected?.label ?? (value || placeholder)}
-          </span>
-          <ChevronDown
-            size={16}
-            className={"choice-chevron" + (expanded ? " open" : "")}
-            aria-hidden="true"
-          />
-        </button>
+            <span
+              className={
+                "choice-value" + (!selected && !value ? " placeholder" : "")
+              }
+            >
+              {selected?.label ?? (value || placeholder)}
+            </span>
+            <ChevronDown
+              size={16}
+              className={"choice-chevron" + (expanded ? " open" : "")}
+              aria-hidden="true"
+            />
+          </button>
+          {showClear && (
+            <button
+              type="button"
+              className="choice-icon choice-trigger-clear"
+              tabIndex={-1}
+              aria-label={"清空" + label}
+              title="清空"
+              onPointerDown={(event) => event.preventDefault()}
+              onClick={clearValue}
+            >
+              <X size={14} aria-hidden="true" />
+            </button>
+          )}
+        </>
       )}
       {expanded &&
         createPortal(
@@ -465,11 +689,45 @@ export function Combobox({
             {(listLabel || editable) && (
               <div className="choice-head">
                 <span>{listLabel || label}</span>
-                <span>
+                <span className="num">
                   {query
                     ? visible.length + " / " + options.length
                     : options.length + " 项"}
                 </span>
+              </div>
+            )}
+            {showPopupSearch && (
+              <div className="choice-search">
+                <Search size={14} aria-hidden="true" />
+                <input
+                  ref={popupSearchRef}
+                  type="text"
+                  value={filter}
+                  placeholder="搜索选项…"
+                  aria-label={"搜索" + label}
+                  autoComplete="off"
+                  spellCheck={false}
+                  onChange={(event) => {
+                    setFilter(event.target.value);
+                    setActive(null);
+                  }}
+                  onKeyDown={popupSearchKeyDown}
+                />
+                {filter && (
+                  <button
+                    type="button"
+                    className="choice-search-clear"
+                    aria-label="清空搜索"
+                    onPointerDown={(event) => event.preventDefault()}
+                    onClick={() => {
+                      setFilter("");
+                      setActive(null);
+                      popupSearchRef.current?.focus();
+                    }}
+                  >
+                    <X size={13} aria-hidden="true" />
+                  </button>
+                )}
               </div>
             )}
             <div
@@ -488,6 +746,7 @@ export function Combobox({
                   aria-selected={option.value === value}
                   className={
                     "choice-option" +
+                    (option.description ? " has-desc" : "") +
                     (index === activeIndex ? " active" : "") +
                     (option.value === value ? " selected" : "")
                   }
@@ -495,8 +754,21 @@ export function Combobox({
                   onPointerMove={() => setActive(option.value)}
                   onClick={() => choose(option.value)}
                 >
-                  <span>
-                    {highlighted(option.label, editable ? query : "")}
+                  <span className="choice-option-text">
+                    <span className="choice-option-label">
+                      {highlighted(
+                        option.label,
+                        editable || showPopupSearch ? query : "",
+                      )}
+                    </span>
+                    {option.description && (
+                      <span className="choice-option-desc">
+                        {highlighted(
+                          option.description,
+                          editable || showPopupSearch ? query : "",
+                        )}
+                      </span>
+                    )}
                   </span>
                   <span className="choice-check" aria-hidden="true">
                     {option.value === value && <Check size={15} />}

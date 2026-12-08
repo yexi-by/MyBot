@@ -4,24 +4,54 @@ import {
   ArrowDown,
   Bot,
   ChevronDown,
-  ChevronUp,
+  ChevronRight,
   CircleAlert,
   CircleStop,
-  CornerDownRight,
+  Code2,
+  FileText,
   Play,
   RotateCcw,
   ScrollText,
   Send,
   SlidersHorizontal,
+  Sparkles,
   Terminal,
+  Wrench,
 } from "lucide-react";
-import { Badge, Banner, Button, EmptyState, Meter, Spinner, StatusDot } from "../components/primitives";
-import { CopyButton, DetailHeader, MasterDetail, QQAvatar, SearchInput } from "../components/shell";
+import { Dialog } from "../components/Dialog";
+import { Menu } from "../components/Menu";
+import type { MenuItem } from "../components/Menu";
+import {
+  Badge,
+  Banner,
+  Button,
+  Disclosure,
+  EmptyState,
+  Kbd,
+  Meter,
+  MetricChip,
+  Popover,
+  Segmented,
+  SegmentedBar,
+  StatusDot,
+  Tooltip,
+} from "../components/primitives";
+import type { SegmentedBarSegment } from "../components/primitives";
+import {
+  CopyButton,
+  DetailHeader,
+  DetailPane,
+  MasterDetail,
+  QQAvatar,
+  SearchInput,
+  getDetailScroller,
+} from "../components/shell";
 import { SubagentRailToggle, SubagentsAside } from "../components/SubagentsAside";
 import { conversationRoute, scopeLabel } from "../lib/conversations";
 import {
   formatBytes,
   formatClock,
+  formatCompactTokens,
   formatDuration,
   formatNumber,
   formatRelative,
@@ -30,12 +60,19 @@ import {
 import {
   resultStatus,
   subagentState,
+  toolScopes,
   turnState,
   usageSources,
 } from "../lib/labels";
 import { linkHandler, navigate, prefersReducedMotion } from "../lib/navigation";
-import { runtimeResource, toolsResource, useGroupNames, useResource } from "../lib/resource";
+import { runtimeResource, useGroupNames, useResource } from "../lib/resource";
 import {
+  assignStableKeys,
+  blockFingerprint,
+  cacheHitStats,
+  entryFingerprint,
+  estimateTextStats,
+  formatCompactElapsed,
   formatSubagentSteps,
   groupEntries,
   isBusy,
@@ -48,32 +85,40 @@ import {
   sendSubagentInstruction,
   senderLabel,
   sessionRoute,
+  shortModelName,
   stopSubagent,
   stopTurn,
   subagentRoute,
+  summarizeToolCallArgs,
+  useInlineConfirm,
   useSessionDetail,
   useSubagentDetail,
+  useToolCatalog,
 } from "../lib/sessions";
-import type { TimelineBlock } from "../lib/sessions";
+import type { TimelineBlock, ToolCatalog } from "../lib/sessions";
 import { object } from "../lib/types";
 import type {
   Json,
   LiveExecution,
+  ObjectValue,
   QQMessage,
+  QueuedSteer,
   RuntimeEnvelope,
   SessionCapacity,
-  SessionDetail,
   SessionEntry,
   SubagentDetail,
   SubagentSummary,
+  Tool,
   ToolOutcome,
+  TurnContext,
 } from "../lib/types";
-import { useMediaQuery } from "../lib/ui";
+import { modKeyLabel, useMediaQuery } from "../lib/ui";
 import type { Tone } from "../lib/ui";
 import type { Route } from "../routes";
 
 type SessionsRoute = Extract<Route, { page: "sessions" }>;
 type EntryOf<K extends SessionEntry["kind"]> = Extract<SessionEntry, { kind: K }>;
+type TimelineViewMode = "full" | "chat";
 
 interface Row {
   key: string;
@@ -81,6 +126,8 @@ interface Row {
   turns: number;
   updatedAt: number;
   tokens: number;
+  maxTokens: number;
+  triggerTokens: number;
   cleared: boolean;
   activeSubagents: number;
   /** 首次唤醒正在准备，会话对象还没有建立。 */
@@ -95,6 +142,8 @@ function rowsOf(data: RuntimeEnvelope | null): Row[] {
     turns: session.turns,
     updatedAt: session.updated_at,
     tokens: session.context.input_tokens ?? 0,
+    maxTokens: session.context.max_tokens ?? 0,
+    triggerTokens: session.context.trigger_tokens ?? 0,
     cleared: session.cleared,
     activeSubagents: session.active_subagents ?? 0,
     preparing: false,
@@ -107,7 +156,9 @@ function rowsOf(data: RuntimeEnvelope | null): Row[] {
         state: turn.state,
         turns: 0,
         updatedAt: turn.started_at,
-        tokens: 0,
+        tokens: turn.context?.input_tokens ?? 0,
+        maxTokens: turn.context?.max_tokens ?? 0,
+        triggerTokens: turn.context?.trigger_tokens ?? 0,
         cleared: false,
         activeSubagents: 0,
         preparing: true,
@@ -122,25 +173,183 @@ function rowsOf(data: RuntimeEnvelope | null): Row[] {
 const stateTone = (state: string): Tone =>
   state === "running" ? "accent" : state === "compacting" || state === "retrying" ? "warning" : "neutral";
 
-function formatElapsed(seconds: number) {
-  if (seconds >= 60) return formatDuration(seconds);
-  return (seconds < 10 ? Math.max(0, seconds).toFixed(1) : Math.round(seconds)) + " 秒";
+/* ---------- 通用内联二次确认按钮（用于应急停止，减少模态打断） ---------- */
+
+function InlineStopButton({
+  label,
+  confirmLabel = "确认停止",
+  size = "sm",
+  onConfirm,
+}: {
+  label: string;
+  confirmLabel?: string;
+  size?: "sm" | "md";
+  onConfirm: () => Promise<void> | void;
+}) {
+  const { armed, busy, trigger, cancel } = useInlineConfirm(onConfirm);
+  return (
+    <Button
+      size={size}
+      variant={armed ? "danger" : "danger-ghost"}
+      icon={CircleStop}
+      loading={busy}
+      onBlur={cancel}
+      onKeyDown={(event) => {
+        if (armed && event.key === "Escape") {
+          event.stopPropagation();
+          cancel();
+        }
+      }}
+      onClick={trigger}
+    >
+      {armed ? confirmLabel : label}
+    </Button>
+  );
 }
 
-function useToolTitles() {
-  const tools = useResource(toolsResource).data;
-  return useMemo(() => new Map((tools?.tools ?? []).map((tool) => [tool.name, tool.title])), [tools]);
+/* ---------- 轻量 JSON 语义着色与负载查看器 ---------- */
+
+const JSON_TOKEN_RE =
+  /("(?:\\u[0-9a-fA-F]{4}|\\[^u]|[^\\"])*"(?:\s*:)?|\b(?:true|false|null)\b|-?\d+(?:\.\d*)?(?:[eE][+-]?\d+)?)/g;
+
+const HIGHLIGHT_BYTE_LIMIT = 24 * 1024;
+
+function renderHighlightedJson(text: string): ReactNode {
+  const nodes: ReactNode[] = [];
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+  let index = 0;
+  JSON_TOKEN_RE.lastIndex = 0;
+  while ((match = JSON_TOKEN_RE.exec(text)) !== null) {
+    if (match.index > cursor) {
+      nodes.push(text.slice(cursor, match.index));
+    }
+    const token = match[0];
+    let cls = "json-num";
+    if (token.startsWith('"')) {
+      if (token.endsWith(":")) {
+        const keyPart = token.slice(0, -1);
+        nodes.push(
+          <span key={`k${index++}`} className="json-key">
+            {keyPart}
+          </span>,
+          ":",
+        );
+        cursor = match.index + token.length;
+        continue;
+      }
+      cls = "json-str";
+    } else if (token === "true" || token === "false") {
+      cls = "json-bool";
+    } else if (token === "null") {
+      cls = "json-null";
+    }
+    nodes.push(
+      <span key={`t${index++}`} className={cls}>
+        {token}
+      </span>,
+    );
+    cursor = match.index + token.length;
+  }
+  if (cursor < text.length) {
+    nodes.push(text.slice(cursor));
+  }
+  return nodes;
 }
+
+/** 仅含 ≤3 个标量字段的小对象生成单行紧凑预览。 */
+function compactScalarPreview(value: Json | undefined): Array<[string, string]> | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const entries = Object.entries(value);
+  if (entries.length === 0 || entries.length > 3) return null;
+  const pairs: Array<[string, string]> = [];
+  let totalChars = 0;
+  for (const [key, item] of entries) {
+    if (item !== null && typeof item === "object") return null;
+    const raw = typeof item === "string" ? item.replace(/\s+/g, " ").trim() : String(item);
+    const short = raw.length > 42 ? raw.slice(0, 41) + "…" : raw;
+    totalChars += key.length + short.length;
+    if (totalChars > 108) return null;
+    pairs.push([key, short]);
+  }
+  return pairs;
+}
+
+function PayloadViewer({
+  label,
+  value,
+  defaultOpen = false,
+  variant = "row",
+}: {
+  label: string;
+  value: Json | undefined;
+  defaultOpen?: boolean;
+  variant?: "row" | "subtle" | "card";
+}) {
+  const isString = typeof value === "string";
+  const text = useMemo(() => pretty(value), [value]);
+  const stats = useMemo(() => estimateTextStats(text), [text]);
+  const scalarPairs = useMemo(() => (isString ? null : compactScalarPreview(value)), [isString, value]);
+  const shouldHighlight = !isString && stats.bytes <= HIGHLIGHT_BYTE_LIMIT;
+  const rendered = useMemo(
+    () => (shouldHighlight ? renderHighlightedJson(text) : text),
+    [shouldHighlight, text],
+  );
+
+  const meta =
+    stats.lines > 1
+      ? `${formatNumber(stats.lines)} 行 · ${formatBytes(stats.bytes)}`
+      : formatBytes(stats.bytes);
+
+  return (
+    <Disclosure
+      variant={variant}
+      defaultOpen={defaultOpen}
+      className="payload-viewer"
+      summary={
+        <span className="payload-summary">
+          <span className="payload-label">{label}</span>
+          {scalarPairs && (
+            <span className="payload-inline-preview mono truncate">
+              {scalarPairs.map(([k, v], i) => (
+                <span key={k} className="payload-kv">
+                  {i > 0 && <span className="muted"> · </span>}
+                  <span className="payload-kv-key">{k}</span>
+                  <span className="muted">=</span>
+                  <span className="payload-kv-val">{v || '""'}</span>
+                </span>
+              ))}
+            </span>
+          )}
+          <span className="payload-meta tiny muted num nowrap">{meta}</span>
+        </span>
+      }
+      actions={<CopyButton text={text} label={"复制" + label} />}
+    >
+      <pre className="entry-pre payload-pre">{rendered}</pre>
+    </Disclosure>
+  );
+}
+
+/* ---------- 左侧会话列表与单行容量条 ---------- */
 
 function CapacityBar({ capacity }: { capacity: SessionCapacity | undefined }) {
   if (!capacity) return null;
-  const ratio = Math.max(capacity.sessions / capacity.max_sessions, capacity.bytes / capacity.max_bytes);
+  const ratio = Math.max(
+    capacity.max_sessions > 0 ? capacity.sessions / capacity.max_sessions : 0,
+    capacity.max_bytes > 0 ? capacity.bytes / capacity.max_bytes : 0,
+  );
   return (
     <div className="session-capacity">
-      <span className="small secondary num">
-        已保留 {formatNumber(capacity.sessions)} / {formatNumber(capacity.max_sessions)} 个会话 · 内存{" "}
-        {formatBytes(capacity.bytes, "binary")} / {formatBytes(capacity.max_bytes, "binary")}
-      </span>
+      <div className="session-capacity-line tiny muted num">
+        <span>
+          会话 {formatNumber(capacity.sessions)}/{formatNumber(capacity.max_sessions)}
+        </span>
+        <span>·</span>
+        <span>
+          {formatBytes(capacity.bytes, "binary")} / {formatBytes(capacity.max_bytes, "binary")}
+        </span>
+      </div>
       <Meter label="会话容量" value={ratio} max={1} tone={ratio >= 0.9 ? "warning" : "accent"} />
     </div>
   );
@@ -163,29 +372,37 @@ function SessionList({
   );
   const busy = visible.filter((row) => isBusy(row.state) || row.activeSubagents > 0);
   const idle = visible.filter((row) => !isBusy(row.state) && row.activeSubagents === 0);
-  // 只有一个机器人时不重复显示机器人账号。
   const bots = new Set(rows.map((row) => parseScopeKey(row.key)?.bot));
+  const now = Date.now();
+
   const item = (row: Row) => {
     const scope = parseScopeKey(row.key);
     const title = scopeLabel(row.key, groups);
     const to = sessionRoute(row.key);
     const active = route.key === row.key;
-    const sub = row.preparing
+    const pct =
+      row.maxTokens > 0 ? Math.min(100, Math.round((row.tokens / row.maxTokens) * 100)) : null;
+    const barWarn =
+      row.triggerTokens > 0
+        ? row.tokens >= row.triggerTokens
+        : row.maxTokens > 0 && row.tokens / row.maxTokens >= 0.8;
+    const showBar = !row.cleared && !row.preparing && row.maxTokens > 0 && row.tokens > 0;
+
+    const usageSub = row.preparing
       ? "正在建立会话"
       : row.cleared
         ? "已重置 · 等待唤醒"
-        : [
-            "第 " + row.turns + " 轮",
-            row.updatedAt > 0 ? formatRelative(row.updatedAt) : "",
-            row.tokens ? formatNumber(row.tokens) + " token" : "",
-          ]
-            .filter(Boolean)
-            .join(" · ");
+        : row.maxTokens > 0 && row.tokens > 0
+          ? `${formatCompactTokens(row.tokens)} / ${formatCompactTokens(row.maxTokens)} · ${pct}%`
+          : row.tokens > 0
+            ? `${formatCompactTokens(row.tokens)} token`
+            : "暂无上下文";
+
     return (
       <li key={row.key}>
         <a
           href={to}
-          className={"md-item" + (active ? " active" : "")}
+          className={"md-item session-list-item" + (active ? " active" : "")}
           aria-current={active ? "page" : undefined}
           onClick={linkHandler(to)}
         >
@@ -198,19 +415,25 @@ function SessionList({
           <span className="md-item-text">
             <span className="qq-item-top">
               <span className="md-item-title">{title}</span>
-              {row.updatedAt > 0 && <time className="qq-item-time num">{formatClock(row.updatedAt)}</time>}
+              {row.updatedAt > 0 && (
+                <time className="qq-item-time num" title={formatClock(row.updatedAt)}>
+                  {formatRelative(row.updatedAt, now, { compact: true })}
+                </time>
+              )}
             </span>
             <span className="qq-item-bottom">
-              <span className="md-item-sub">
-                {bots.size > 1 && scope ? "机器人 " + scope.bot + " · " : ""}
-                {sub}
+              <span className="md-item-sub num">
+                {bots.size > 1 && scope ? `${scope.bot} · ` : ""}
+                {usageSub}
               </span>
               <span className="qq-item-badges">
                 {row.activeSubagents > 0 && (
                   <span className="qq-pill is-busy num">{row.activeSubagents}子</span>
                 )}
                 {row.turns > 0 && (
-                  <span className={"qq-pill num" + (isBusy(row.state) ? " is-busy" : "")}>{row.turns}轮</span>
+                  <span className={"qq-pill num" + (isBusy(row.state) ? " is-busy" : "")}>
+                    {row.turns}轮
+                  </span>
                 )}
                 <StatusDot
                   tone={row.activeSubagents > 0 && !isBusy(row.state) ? "accent" : stateTone(row.state)}
@@ -223,10 +446,19 @@ function SessionList({
               </span>
             </span>
           </span>
+          {showBar && (
+            <span className="session-item-bar" aria-hidden="true">
+              <span
+                className={"session-item-bar-fill" + (barWarn ? " is-warn" : "")}
+                style={{ width: `${Math.min(100, (row.tokens / row.maxTokens) * 100)}%` }}
+              />
+            </span>
+          )}
         </a>
       </li>
     );
   };
+
   return (
     <>
       <div className="md-list-head">
@@ -245,14 +477,844 @@ function SessionList({
   );
 }
 
-function JsonBlock({ label, value }: { label: string; value: Json | undefined }) {
+/* ---------- 常驻吸顶上下文遥测条（主会话与子代理共用） ---------- */
+
+function ContextTelemetryBar({
+  mode,
+  context,
+  model,
+  viewMode,
+  onViewModeChange,
+  turns,
+  retainedBytes,
+  updatedAt,
+  lastOutcome,
+  availableToolsCount = 0,
+  onOpenTools,
+  subagent,
+  toolTitles,
+}: {
+  mode: "session" | "subagent";
+  context: TurnContext;
+  model: string;
+  viewMode: TimelineViewMode;
+  onViewModeChange: (mode: TimelineViewMode) => void;
+  turns?: number;
+  retainedBytes?: number;
+  updatedAt?: number;
+  lastOutcome?: string;
+  availableToolsCount?: number;
+  onOpenTools?: () => void;
+  subagent?: SubagentDetail;
+  toolTitles: Map<string, string>;
+}) {
+  const [popOpen, setPopOpen] = useState(false);
+
+  const max = context.max_tokens ?? 0;
+  const used = context.input_tokens ?? 0;
+  const convTokens = context.conversation_tokens;
+  const toolsTokens = context.tools_tokens;
+  const reasoningTokens = context.reasoning_tokens ?? 0;
+  const triggerTokens = context.trigger_tokens ?? 0;
+  const hasBreakdown = convTokens !== undefined || toolsTokens !== undefined;
+  const convDisplay = hasBreakdown
+    ? (convTokens ?? Math.max(0, used - (toolsTokens ?? 0)))
+    : used;
+  const toolsDisplay = toolsTokens ?? 0;
+  const otherDisplay = hasBreakdown ? Math.max(0, used - convDisplay - toolsDisplay) : 0;
+
+  const pct = max > 0 ? Math.min(100, Math.round((used / max) * 100)) : 0;
+  const warn = triggerTokens > 0 ? used >= triggerTokens : max > 0 && used / max >= 0.8;
+  const cache = cacheHitStats(context);
+  const sourceBadge = context.usage_source
+    ? usageSources[context.usage_source] ?? context.usage_source
+    : "";
+
+  const compactions = context.compactions ?? 0;
+  const prunes = context.prunes ?? 0;
+  const spills = context.spill_count ?? 0;
+  const retryTotal = subagent?.retry_count ?? context.retry_count ?? 0;
+  const consecRetries = subagent?.consecutive_retries ?? 0;
+  const modelRequests = context.model_request_count ?? 0;
+  const compactionRequests = context.compaction_request_count ?? 0;
+
+  const segments = useMemo<SegmentedBarSegment[]>(() => {
+    const segs: SegmentedBarSegment[] = [];
+    if (convDisplay > 0) {
+      segs.push({
+        key: "conversation",
+        label: "对话上下文",
+        value: convDisplay,
+        tone: warn ? "warning" : "accent",
+        striped: cache.cachedTokens > 0,
+        detail:
+          cache.cachedTokens > 0
+            ? `${formatCompactTokens(convDisplay)}（含缓存 ${formatCompactTokens(cache.cachedTokens)}）`
+            : formatCompactTokens(convDisplay),
+      });
+    }
+    if (toolsDisplay > 0) {
+      segs.push({
+        key: "tools",
+        label: "工具定义",
+        value: toolsDisplay,
+        tone: "info",
+        detail: formatCompactTokens(toolsDisplay),
+      });
+    }
+    if (otherDisplay > 0) {
+      segs.push({
+        key: "other",
+        label: reasoningTokens > 0 ? "推理及其他" : "其他开销",
+        value: otherDisplay,
+        tone: "purple",
+        detail: formatCompactTokens(otherDisplay),
+      });
+    } else if (!hasBreakdown && reasoningTokens > 0 && used + reasoningTokens <= Math.max(max, used)) {
+      segs.push({
+        key: "reasoning",
+        label: "推理",
+        value: reasoningTokens,
+        tone: "purple",
+        detail: formatCompactTokens(reasoningTokens),
+      });
+    }
+    return segs;
+  }, [convDisplay, toolsDisplay, otherDisplay, reasoningTokens, hasBreakdown, warn, cache.cachedTokens, used, max]);
+
+  const executing = subagent ? isSubagentExecuting(subagent.state) : false;
+  const activeToolName = subagent ? (executing ? subagent.current_tool : subagent.last_tool) : "";
+  const activeToolLabel = activeToolName ? toolTitles.get(activeToolName) ?? activeToolName : "";
+  const shortModel = shortModelName(model);
+
+  const triggerContent = (
+    <button
+      type="button"
+      className={"telemetry-meter-btn" + (popOpen ? " is-open" : "")}
+      aria-haspopup="dialog"
+      aria-expanded={popOpen}
+      onClick={() => setPopOpen((open) => !open)}
+    >
+      {max > 0 ? (
+        <>
+          <span className="telemetry-bar-wrap">
+            <SegmentedBar
+              segments={segments}
+              max={max}
+              marker={triggerTokens > 0 ? triggerTokens : undefined}
+              markerLabel={
+                triggerTokens > 0 ? `自动压缩线：${formatCompactTokens(triggerTokens)}` : undefined
+              }
+              height={6}
+              ariaLabel="上下文占用构成"
+            />
+          </span>
+          <span className={"telemetry-ratio num" + (warn ? " is-warn" : "")}>
+            {formatCompactTokens(used)} / {formatCompactTokens(max)} · {pct}%
+          </span>
+        </>
+      ) : (
+        <span className="telemetry-ratio muted num">上下文构成</span>
+      )}
+      {sourceBadge && <span className="telemetry-source">{sourceBadge}</span>}
+      <ChevronDown size={13} className="telemetry-caret" aria-hidden="true" />
+    </button>
+  );
+
   return (
-    <details className="entry-details">
-      <summary>{label}</summary>
-      <pre className="entry-pre">{pretty(value)}</pre>
-    </details>
+    <div className="telemetry-bar" role="region" aria-label="上下文遥测摘要">
+      <div className="telemetry-left">
+        <Popover
+          open={popOpen}
+          onOpenChange={setPopOpen}
+          side="bottom"
+          align="start"
+          width={368}
+          label="上下文构成详情"
+          trigger={triggerContent}
+        >
+          <div className="telemetry-popover">
+            <header className="telemetry-pop-head">
+              <strong>上下文构成</strong>
+              <span className="row">
+                {context.epoch && context.epoch > 1 && <Badge>Epoch {context.epoch}</Badge>}
+                {sourceBadge && <Badge tone="neutral">{sourceBadge}</Badge>}
+              </span>
+            </header>
+
+            {max > 0 && (
+              <div className="telemetry-pop-list">
+                <div className="telemetry-pop-row">
+                  <span className="telemetry-pop-key">
+                    <span className={"telemetry-dot " + (warn ? "dot-warning" : "dot-accent")} />
+                    <span>对话上下文</span>
+                  </span>
+                  <span className="telemetry-pop-val num">
+                    {formatNumber(convDisplay)}
+                    {max > 0 && <span className="muted"> ({Math.round((convDisplay / max) * 100)}%)</span>}
+                  </span>
+                </div>
+                {toolsDisplay > 0 && (
+                  <div className="telemetry-pop-row">
+                    <span className="telemetry-pop-key">
+                      <span className="telemetry-dot dot-info" />
+                      <span>工具定义开销</span>
+                    </span>
+                    <span className="telemetry-pop-val num">
+                      {formatNumber(toolsDisplay)}
+                      {max > 0 && <span className="muted"> ({Math.round((toolsDisplay / max) * 100)}%)</span>}
+                    </span>
+                  </div>
+                )}
+                {reasoningTokens > 0 && (
+                  <div className="telemetry-pop-row">
+                    <span className="telemetry-pop-key">
+                      <span className="telemetry-dot dot-purple" />
+                      <span>推理开销</span>
+                    </span>
+                    <span className="telemetry-pop-val num">{formatNumber(reasoningTokens)}</span>
+                  </div>
+                )}
+                {cache.cachedTokens > 0 && (
+                  <div className="telemetry-pop-row">
+                    <span className="telemetry-pop-key">
+                      <span className="telemetry-dot dot-success" />
+                      <span>本次命中缓存</span>
+                    </span>
+                    <span className="telemetry-pop-val num">
+                      {formatNumber(cache.cachedTokens)}
+                      {cache.currentRatio !== null && (
+                        <span className="muted"> ({cache.currentRatio}%)</span>
+                      )}
+                    </span>
+                  </div>
+                )}
+                {cache.cumulativeRatio !== null && (
+                  <div className="telemetry-pop-row">
+                    <span className="telemetry-pop-key">
+                      <span className="telemetry-dot dot-success" />
+                      <span>累计缓存命中率</span>
+                    </span>
+                    <span className="telemetry-pop-val num">
+                      {cache.cumulativeRatio}%
+                      <span className="muted">
+                        {" "}
+                        ({formatCompactTokens(cache.cachedTotal)} / {formatCompactTokens(cache.promptTotal)})
+                      </span>
+                    </span>
+                  </div>
+                )}
+                {triggerTokens > 0 && (
+                  <div className="telemetry-pop-row">
+                    <span className="telemetry-pop-key">
+                      <span className="telemetry-dot-line" />
+                      <span>自动压缩线</span>
+                    </span>
+                    <span className={"telemetry-pop-val num" + (warn ? " is-warn" : "")}>
+                      {formatNumber(triggerTokens)}
+                      {used < triggerTokens ? (
+                        <span className="muted">（余 {formatCompactTokens(triggerTokens - used)}）</span>
+                      ) : (
+                        <span>（已达阈值）</span>
+                      )}
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
+
+            <dl className="telemetry-pop-grid">
+              {mode === "session" ? (
+                <>
+                  <div>
+                    <dt>已接入轮次</dt>
+                    <dd className="num">{turns ?? 0} 轮</dd>
+                  </div>
+                  <div>
+                    <dt>本轮模型请求</dt>
+                    <dd className="num">
+                      {modelRequests} 次
+                      {compactionRequests > 0 ? ` · 压缩 ${compactionRequests}` : ""}
+                      {retryTotal > 0 ? ` · 重试 ${retryTotal}` : ""}
+                    </dd>
+                  </div>
+                </>
+              ) : (
+                subagent && (
+                  <>
+                    <div>
+                      <dt>步数进度</dt>
+                      <dd className="num">
+                        {subagent.max_steps > 0
+                          ? `${subagent.step} / ${subagent.max_steps} 步`
+                          : `${subagent.step} 步（无步数上限）`}
+                        {subagent.total_steps > subagent.step && (
+                          <span className="muted"> · 累计 {subagent.total_steps}</span>
+                        )}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>运行时长</dt>
+                      <dd className="num">
+                        {formatDuration(subagent.elapsed_seconds)}
+                        {executing && subagent.idle_seconds >= 5
+                          ? ` · 静默 ${formatDuration(subagent.idle_seconds, { compact: true })}`
+                          : ""}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>{executing ? "当前执行" : "最近工具"}</dt>
+                      <dd title={activeToolName || undefined}>
+                        {executing ? activeToolLabel || "模型推理中" : activeToolLabel || "—"}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>模型请求</dt>
+                      <dd className="num">
+                        {modelRequests} 次
+                        {compactionRequests > 0 ? ` · 压缩 ${compactionRequests}` : ""}
+                        {retryTotal > 0
+                          ? ` · 重试 ${retryTotal}${consecRetries > 0 ? `（连 ${consecRetries}）` : ""}`
+                          : ""}
+                      </dd>
+                    </div>
+                  </>
+                )
+              )}
+              <div>
+                <dt>摘要压缩</dt>
+                <dd className="num">{compactions} 次</dd>
+              </div>
+              <div>
+                <dt>旧输出裁剪</dt>
+                <dd className="num">{prunes} 次</dd>
+              </div>
+              <div>
+                <dt>大输出转存</dt>
+                <dd className="num">{spills} 次</dd>
+              </div>
+              {mode === "session" && retainedBytes !== undefined && (
+                <div>
+                  <dt>内存占用</dt>
+                  <dd className="num">{formatBytes(retainedBytes, "binary")}</dd>
+                </div>
+              )}
+              {mode === "session" && (
+                <div>
+                  <dt>最近结束</dt>
+                  <dd className="num">
+                    {updatedAt && updatedAt > 0
+                      ? `${formatRelative(updatedAt, Date.now(), { compact: true })} · ${resultStatus(lastOutcome).text}`
+                      : "—"}
+                  </dd>
+                </div>
+              )}
+              {mode === "subagent" && subagent && subagent.depth > 0 && (
+                <div>
+                  <dt>嵌套层级</dt>
+                  <dd className="num">第 {subagent.depth} 层</dd>
+                </div>
+              )}
+            </dl>
+          </div>
+        </Popover>
+
+        {cache.ratio !== null && (
+          <Tooltip
+            content={
+              cache.cumulative
+                ? `累计缓存命中率 ${cache.cumulativeRatio}%（本次命中 ${formatCompactTokens(cache.cachedTokens)}）`
+                : `本次请求缓存命中 ${formatCompactTokens(cache.cachedTokens)}`
+            }
+            side="bottom"
+          >
+            <span>
+              <MetricChip
+                label="缓存"
+                value={`${cache.ratio}%`}
+                tone={cache.ratio >= 70 ? "success" : "neutral"}
+              />
+            </span>
+          </Tooltip>
+        )}
+
+        {shortModel && (
+          <Tooltip content={`当前模型：${model}`} side="bottom">
+            <span className="telemetry-model mono truncate">{shortModel}</span>
+          </Tooltip>
+        )}
+
+        {mode === "subagent" && subagent && (
+          <>
+            <MetricChip
+              value={formatSubagentSteps(subagent.step, subagent.max_steps)}
+              title={subagent.max_steps > 0 ? undefined : "无步数上限"}
+            />
+            <MetricChip value={formatDuration(subagent.elapsed_seconds, { compact: true })} />
+            {executing && (
+              <MetricChip
+                dot="busy"
+                tone="accent"
+                value={activeToolLabel || "推理中"}
+                title={subagent.current_tool || "模型推理中"}
+              />
+            )}
+          </>
+        )}
+
+        {compactions > 0 && (
+          <MetricChip
+            label="压缩"
+            value={compactions}
+            tone="neutral"
+            onClick={() => setPopOpen(true)}
+            title="已触发上下文摘要压缩"
+          />
+        )}
+        {prunes > 0 && (
+          <MetricChip
+            label="裁剪"
+            value={prunes}
+            tone="neutral"
+            onClick={() => setPopOpen(true)}
+            title="旧输出裁剪次数"
+          />
+        )}
+        {spills > 0 && (
+          <MetricChip
+            label="转存"
+            value={spills}
+            tone="neutral"
+            onClick={() => setPopOpen(true)}
+            title="大输出转存次数"
+          />
+        )}
+        {retryTotal > 0 && (
+          <MetricChip
+            label="重试"
+            value={consecRetries > 0 ? `${retryTotal}·连${consecRetries}` : retryTotal}
+            tone="warning"
+            onClick={() => setPopOpen(true)}
+            title="模型请求重试次数"
+          />
+        )}
+      </div>
+
+      <div className="telemetry-right">
+        {mode === "session" && availableToolsCount > 0 && onOpenTools && (
+          <MetricChip
+            icon={<Wrench size={12} />}
+            label="工具"
+            value={availableToolsCount}
+            onClick={onOpenTools}
+            title="查看当前会话已开放的可用工具"
+          />
+        )}
+        <Segmented
+          size="sm"
+          label="时间线视图模式"
+          value={viewMode}
+          onChange={onViewModeChange}
+          options={[
+            { value: "full", label: "完整轨迹" },
+            { value: "chat", label: "仅对话" },
+          ]}
+        />
+      </div>
+    </div>
   );
 }
+
+/* ---------- 分组可搜索工具检查器抽屉 ---------- */
+
+const PARAM_TYPE_NAMES: Record<string, string> = {
+  string: "文本",
+  integer: "整数",
+  number: "数字",
+  boolean: "布尔",
+  object: "对象",
+  array: "列表",
+  null: "空",
+};
+
+interface SimpleParamRow {
+  name: string;
+  type: string;
+  required: boolean;
+  description: string;
+  enumValues: string[];
+}
+
+function resolveSchemaRef(schema: ObjectValue, root: ObjectValue): ObjectValue {
+  const ref = schema.$ref;
+  return typeof ref === "string" && ref.startsWith("#/$defs/")
+    ? { ...object(object(root.$defs)[ref.slice(8)]), ...schema }
+    : schema;
+}
+
+function describeParamType(raw: ObjectValue, root: ObjectValue, depth = 0): string {
+  if (depth > 8) return "复杂类型";
+  const schema = resolveSchemaRef(raw, root);
+  if (Array.isArray(schema.enum)) return "可选值";
+  const variants = Array.isArray(schema.anyOf)
+    ? schema.anyOf
+    : Array.isArray(schema.oneOf)
+      ? schema.oneOf
+      : null;
+  if (variants) {
+    const names = [
+      ...new Set(
+        variants
+          .map((item) => describeParamType(object(item), root, depth + 1))
+          .filter((item) => item !== "空"),
+      ),
+    ];
+    return names.join(" / ") || "任意";
+  }
+  const type = schema.type;
+  if (Array.isArray(type)) {
+    return (
+      type
+        .filter((item) => item !== "null")
+        .map((item) => PARAM_TYPE_NAMES[String(item)] ?? String(item))
+        .join(" / ") || "任意"
+    );
+  }
+  if (type === "array") {
+    const itemSchema = object(schema.items);
+    return Object.keys(itemSchema).length
+      ? describeParamType(itemSchema, root, depth + 1) + "[]"
+      : "列表";
+  }
+  return typeof type === "string" ? (PARAM_TYPE_NAMES[type] ?? type) : "任意";
+}
+
+function extractToolParams(parameters: ObjectValue | undefined): SimpleParamRow[] {
+  if (!parameters) return [];
+  const props = object(parameters.properties);
+  const required = new Set(
+    Array.isArray(parameters.required) ? parameters.required.map(String) : [],
+  );
+  const rows: SimpleParamRow[] = [];
+  for (const [name, raw] of Object.entries(props)) {
+    const prop = resolveSchemaRef(object(raw), parameters);
+    const enumValues = Array.isArray(prop.enum)
+      ? prop.enum.map((v) => (typeof v === "string" ? v : JSON.stringify(v)))
+      : [];
+    rows.push({
+      name,
+      type: describeParamType(prop, parameters),
+      required: required.has(name),
+      description: typeof prop.description === "string" ? prop.description : "",
+      enumValues,
+    });
+  }
+  return rows;
+}
+
+interface ToolGroupBucket {
+  id: string;
+  label: string;
+  isMcp: boolean;
+  items: Array<{
+    name: string;
+    title: string;
+    tool?: Tool;
+    categoryLabel: string;
+  }>;
+}
+
+function AvailableToolsDrawer({
+  open,
+  onClose,
+  names,
+  catalog,
+  settingsRoute,
+}: {
+  open: boolean;
+  onClose: () => void;
+  names: string[];
+  catalog: ToolCatalog;
+  settingsRoute: string;
+}) {
+  const [query, setQuery] = useState("");
+  const [openGroups, setOpenGroups] = useState<Set<string> | null>(null);
+
+  useEffect(() => {
+    if (!open) setQuery("");
+  }, [open]);
+
+  const groups = useMemo<ToolGroupBucket[]>(() => {
+    const order = new Map(catalog.categories.map((cat, idx) => [cat.id, idx]));
+    const buckets = new Map<string, ToolGroupBucket>();
+
+    const ensureBucket = (id: string, label: string, isMcp: boolean) => {
+      let bucket = buckets.get(id);
+      if (!bucket) {
+        bucket = { id, label, isMcp, items: [] };
+        buckets.set(id, bucket);
+      }
+      return bucket;
+    };
+
+    for (const name of names) {
+      const tool = catalog.byName.get(name);
+      const rawCat = tool?.category ?? "";
+      let groupId = rawCat;
+      let isMcp = false;
+      let label = "";
+
+      if (rawCat.startsWith("mcp.")) {
+        isMcp = true;
+        groupId = rawCat;
+        label = catalog.categoryLabels.get(rawCat) ?? `MCP · ${rawCat.slice(4)}`;
+      } else if (name.startsWith("mcp__")) {
+        isMcp = true;
+        const server = name.split("__")[1] || "server";
+        groupId = `mcp.${server}`;
+        label = catalog.categoryLabels.get(groupId) ?? `MCP · ${server}`;
+      } else if (rawCat) {
+        groupId = rawCat;
+        label = catalog.categoryLabels.get(rawCat) ?? rawCat;
+      } else {
+        groupId = "__system__";
+        label = "内置扩展";
+      }
+
+      const bucket = ensureBucket(groupId, label, isMcp);
+      bucket.items.push({
+        name,
+        title: tool?.title ?? catalog.titles.get(name) ?? name,
+        tool,
+        categoryLabel: label,
+      });
+    }
+
+    return [...buckets.values()].sort((a, b) => {
+      if (a.isMcp !== b.isMcp) return a.isMcp ? 1 : -1;
+      const oa = order.get(a.id) ?? Number.MAX_SAFE_INTEGER;
+      const ob = order.get(b.id) ?? Number.MAX_SAFE_INTEGER;
+      if (oa !== ob) return oa - ob;
+      return a.label.localeCompare(b.label, "zh-CN");
+    });
+  }, [names, catalog]);
+
+  const keyword = query.trim().toLowerCase();
+  const filteredGroups = useMemo(() => {
+    if (!keyword) return groups;
+    return groups
+      .map((group) => ({
+        ...group,
+        items: group.items.filter((item) => {
+          const hay = [
+            item.title,
+            item.name,
+            group.label,
+            group.id,
+            item.tool?.description ?? "",
+          ]
+            .join(" ")
+            .toLowerCase();
+          return hay.includes(keyword);
+        }),
+      }))
+      .filter((group) => group.items.length > 0);
+  }, [groups, keyword]);
+
+  const matchedCount = filteredGroups.reduce((sum, group) => sum + group.items.length, 0);
+
+  // 默认态：内置分类默认展开（若内置总数过多则展开前 3 个内置分类），MCP 分组默认折叠并展示计数。
+  const defaultOpenSet = useMemo(() => {
+    const builtin = groups.filter((g) => !g.isMcp);
+    const totalBuiltin = builtin.reduce((sum, g) => sum + g.items.length, 0);
+    const picked = totalBuiltin <= 36 ? builtin : builtin.slice(0, 3);
+    return new Set(picked.map((g) => g.id));
+  }, [groups]);
+
+  const effectiveOpen = openGroups ?? defaultOpenSet;
+
+  const toggleGroup = (id: string, nextOpen: boolean) => {
+    setOpenGroups((prev) => {
+      const base = new Set(prev ?? defaultOpenSet);
+      if (nextOpen) base.add(id);
+      else base.delete(id);
+      return base;
+    });
+  };
+
+  const builtinGroups = filteredGroups.filter((g) => !g.isMcp);
+  const mcpGroups = filteredGroups.filter((g) => g.isMcp);
+
+  const renderGroup = (group: ToolGroupBucket) => {
+    const isExpanded = Boolean(keyword) || effectiveOpen.has(group.id);
+    return (
+      <Disclosure
+        key={group.id}
+        variant="card"
+        open={isExpanded}
+        onOpenChange={(next) => {
+          if (!keyword) toggleGroup(group.id, next);
+        }}
+        className="tools-drawer-group"
+        summary={
+          <span className="tools-group-head">
+            <span className="tools-group-title">{group.label}</span>
+            {group.isMcp && <span className="tools-group-id mono tiny muted">{group.id}</span>}
+            <span className="tools-group-count count">{group.items.length}</span>
+          </span>
+        }
+      >
+        <ul className="tools-drawer-list">
+          {group.items.map(({ name, title, tool }) => {
+            const params = tool ? extractToolParams(tool.parameters) : [];
+            return (
+              <li key={name} className="tools-drawer-item">
+                <Disclosure
+                  variant="subtle"
+                  summary={
+                    <span className="tools-item-head">
+                      <span className="tools-item-title">{title}</span>
+                      <code className="tools-item-id muted">{name}</code>
+                    </span>
+                  }
+                  actions={<CopyButton text={name} label={`复制 ${name}`} />}
+                >
+                  <div className="tools-item-detail">
+                    {tool ? (
+                      <>
+                        <div className="row wrap">
+                          <Badge>{group.label}</Badge>
+                          <Badge>{toolScopes[tool.scope]}</Badge>
+                        </div>
+                        {tool.description && (
+                          <p className="tools-item-desc">{tool.description}</p>
+                        )}
+                        {params.length > 0 ? (
+                          <div className="tools-param-list">
+                            {params.map((param) => (
+                              <div key={param.name} className="tools-param-row">
+                                <div className="tools-param-top">
+                                  <code>{param.name}</code>
+                                  <span className="tiny muted">{param.type}</span>
+                                  {param.required && <span className="required">必填</span>}
+                                </div>
+                                {param.description && (
+                                  <p className="tiny secondary">{param.description}</p>
+                                )}
+                                {param.enumValues.length > 0 && (
+                                  <div className="param-values">
+                                    <span className="muted">可选</span>
+                                    {param.enumValues.map((val) => (
+                                      <code key={val}>{val}</code>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        ) : (
+                          <p className="tiny muted">此工具无需参数。</p>
+                        )}
+                      </>
+                    ) : (
+                      <p className="tiny muted">暂无详细元数据（运行时内置/扩展工具）。</p>
+                    )}
+                  </div>
+                </Disclosure>
+              </li>
+            );
+          })}
+        </ul>
+      </Disclosure>
+    );
+  };
+
+  const allExpanded =
+    !keyword &&
+    filteredGroups.length > 0 &&
+    filteredGroups.every((g) => effectiveOpen.has(g.id));
+
+  return (
+    <Dialog
+      open={open}
+      onClose={onClose}
+      variant="drawer"
+      size="lg"
+      title={
+        <span className="row">
+          <span>当前可用工具</span>
+          <Badge tone="accent">{names.length}</Badge>
+        </span>
+      }
+      description="按内置分类与 MCP 服务分组展示本会话当前已开放给模型的工具定义。"
+    >
+      <div className="tools-drawer-toolbar">
+        <SearchInput
+          value={query}
+          onChange={setQuery}
+          placeholder="搜索中文名、英文 ID、分类或说明…"
+          label="搜索可用工具"
+          pageSearch={false}
+        />
+        <Button
+          size="sm"
+          icon={SlidersHorizontal}
+          onClick={() => {
+            onClose();
+            void navigate(settingsRoute);
+          }}
+        >
+          调整权限
+        </Button>
+      </div>
+
+      <div className="tools-drawer-meta tiny muted">
+        <span className="num">
+          {keyword ? `匹配 ${matchedCount} / ${names.length} 个工具` : `共 ${names.length} 个工具 · ${groups.length} 个分组`}
+        </span>
+        {!keyword && filteredGroups.length > 1 && (
+          <button
+            type="button"
+            className="link-button tiny"
+            onClick={() =>
+              setOpenGroups(allExpanded ? new Set() : new Set(filteredGroups.map((g) => g.id)))
+            }
+          >
+            {allExpanded ? "全部收起" : "全部展开"}
+          </button>
+        )}
+      </div>
+
+      {filteredGroups.length === 0 ? (
+        <EmptyState icon={Wrench} title="没有匹配的工具" compact>
+          尝试更换关键词，或点击右上角「调整权限」为本会话开放更多能力。
+        </EmptyState>
+      ) : (
+        <div className="tools-drawer-groups">
+          {builtinGroups.length > 0 && (
+            <div className="tools-drawer-section">
+              <div className="tools-section-label">内置能力</div>
+              {builtinGroups.map(renderGroup)}
+            </div>
+          )}
+          {mcpGroups.length > 0 && (
+            <div className="tools-drawer-section">
+              <div className="tools-section-label">
+                <span>MCP 扩展服务</span>
+                <span className="num">
+                  {mcpGroups.reduce((sum, g) => sum + g.items.length, 0)} 个工具
+                </span>
+              </div>
+              {mcpGroups.map(renderGroup)}
+            </div>
+          )}
+        </div>
+      )}
+    </Dialog>
+  );
+}
+
+/* ---------- 时间线条目渲染（聊天气泡 / 轨迹行 / 旁白 / 边界） ---------- */
 
 function MessageLine({ message, botId, tag }: { message: QQMessage; botId: string; tag?: string }) {
   const sender = senderLabel(message, botId);
@@ -273,7 +1335,7 @@ function MessageLine({ message, botId, tag }: { message: QQMessage; botId: strin
   );
 }
 
-function Entry({
+function EntryCard({
   label,
   note,
   tone = "neutral",
@@ -298,35 +1360,36 @@ function Entry({
   );
 }
 
-function Outcome({ result }: { result: ToolOutcome }) {
+function OutcomeView({ result }: { result: ToolOutcome }) {
   return (
     <div className="entry-outcome">
       {result.message && <p className="small secondary">{result.message}</p>}
-      {result.error_type && <p className="tiny muted mono">{result.error_type}</p>}
-      {result.data !== undefined && result.data !== null && <JsonBlock label="返回数据" value={result.data} />}
-      {result.preview && <JsonBlock label={result.truncated ? "截断预览" : "原始结果"} value={result.preview} />}
+      {result.error_type && <p className="tiny danger-text mono">{result.error_type}</p>}
+      {result.data !== undefined && result.data !== null && (
+        <PayloadViewer label="返回数据" value={result.data} variant="subtle" />
+      )}
+      {result.preview && (
+        <PayloadViewer
+          label={result.truncated ? "截断预览" : "原始结果"}
+          value={result.preview}
+          variant="subtle"
+        />
+      )}
     </div>
   );
 }
 
-function CallEntry({
+/** Bot 发送 QQ 消息气泡：去重标题，原始参数/回执收入角落极小 `</>` 图标按需展开。 */
+function SendMessageBubble({
   entry,
   botId,
-  tools,
-  scopeKey,
-  subagentsById,
-  onSubagentChanged,
 }: {
   entry: EntryOf<"call">;
   botId: string;
-  tools: Map<string, string>;
-  scopeKey?: string;
-  subagentsById?: Map<string, SubagentSummary>;
-  onSubagentChanged?: () => void;
 }) {
+  const [inspectOpen, setInspectOpen] = useState(false);
   const preview = sendPreview(entry.name, entry.arguments);
   const args = object(entry.arguments);
-  const resultData = object(entry.result?.data);
   const target =
     typeof args.target_group_id === "string"
       ? "群 " + args.target_group_id
@@ -334,7 +1397,83 @@ function CallEntry({
         ? "私聊 " + args.target_user_id
         : "";
   const elapsed = entry.result_at !== null && entry.at !== null ? entry.result_at - entry.at : null;
+  const failed = entry.result !== null && entry.result.status !== "ok" && entry.result.status !== "completed";
+  const pending = entry.result === null;
+
+  return (
+    <li className="qq-chat-item is-bot">
+      <QQAvatar kind="user" id={botId} name="Bot" size="md" />
+      <div className="qq-chat-main">
+        <div className="qq-chat-meta">
+          {target && <span className="qq-role-tag">→ {target}</span>}
+          {pending && <Badge tone="accent">发送中</Badge>}
+          {failed && <Badge tone="danger">{resultStatus(entry.result?.status).text}</Badge>}
+          {entry.at !== null && <time className="tiny muted num">{formatClock(entry.at)}</time>}
+        </div>
+        <div className={"qq-bubble bubble-self" + (failed ? " is-failed" : "")}>
+          <div className="bubble-self-row">
+            <p className="entry-text grow">{preview || "（空消息）"}</p>
+            <Tooltip content={inspectOpen ? "收起原始参数与回执" : "查看原始参数与回执"} side="top">
+              <button
+                type="button"
+                className={"bubble-inspect-btn" + (inspectOpen ? " is-active" : "")}
+                aria-expanded={inspectOpen}
+                aria-label="查看发送参数与回执"
+                onClick={() => setInspectOpen((open) => !open)}
+              >
+                <Code2 size={13} aria-hidden="true" />
+              </button>
+            </Tooltip>
+          </div>
+          {failed && entry.result?.message && (
+            <p className="tiny danger-text">{entry.result.message}</p>
+          )}
+          <div
+            className={"bubble-inspect-panel" + (inspectOpen ? " is-open" : "")}
+            aria-hidden={!inspectOpen || undefined}
+            inert={!inspectOpen ? true : undefined}
+          >
+            <div className="bubble-inspect-inner">
+              <div className="bubble-inspect-body">
+                <div className="tiny muted row wrap">
+                  <span className="mono">{entry.name}</span>
+                  {elapsed !== null && <span className="num">耗时 {formatCompactElapsed(elapsed)}</span>}
+                </div>
+                <PayloadViewer label="发送参数" value={entry.arguments} variant="subtle" />
+                {entry.result && <OutcomeView result={entry.result} />}
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </li>
+  );
+}
+
+/** 内部工具调用紧凑轨迹行（用于 Trace Group 内）：单行高信噪比，点击平滑展开详情。 */
+function TraceRow({
+  entry,
+  tools,
+  scopeKey,
+  subagentsById,
+  onSubagentChanged,
+}: {
+  entry: EntryOf<"call">;
+  tools: Map<string, string>;
+  scopeKey?: string;
+  subagentsById?: Map<string, SubagentSummary>;
+  onSubagentChanged?: () => void;
+}) {
+  const args = object(entry.arguments);
+  const resultData = object(entry.result?.data);
+  const elapsed = entry.result_at !== null && entry.at !== null ? entry.result_at - entry.at : null;
   const status = entry.result ? resultStatus(entry.result.status) : null;
+  const dotTone: Tone = status ? status.tone : "accent";
+  const isRunning = !entry.result;
+  const isError = status?.tone === "danger";
+  const toolTitle = tools.get(entry.name) ?? entry.name;
+  const argSummary = useMemo(() => summarizeToolCallArgs(entry.name, entry.arguments), [entry.name, entry.arguments]);
+
   const linkedSubId = entry.name.startsWith("subagent__")
     ? typeof resultData.subagent_id === "string"
       ? resultData.subagent_id
@@ -347,80 +1486,104 @@ function CallEntry({
   const linkedActive = linkedSub ? isSubagentActive(linkedSub.state) : false;
   const linkedExecuting = linkedSub ? isSubagentExecuting(linkedSub.state) : false;
   const linkedHref = linkedSubId && scopeKey ? subagentRoute(scopeKey, linkedSubId) : "";
+  const linkedCurrentTool =
+    linkedSub?.current_tool ? tools.get(linkedSub.current_tool) ?? linkedSub.current_tool : "";
+
   return (
-    <li className="qq-chat-item is-bot">
-      <QQAvatar kind="user" id={botId} name="Bot" size="md" />
-      <div className="qq-chat-main">
-        <div className="qq-chat-meta">
-          <span className="entry-label">{preview !== null ? "发送 QQ 消息" : "工具调用"}</span>
-          {entry.at !== null && <time className="tiny muted num">{formatClock(entry.at)}</time>}
-        </div>
-        <div className={"qq-bubble " + (preview !== null ? "bubble-self" : "bubble-tool")}>
-          <div className="entry-call-head">
-            <span className="session-tool" title={entry.name}>
-              {tools.get(entry.name) ?? entry.name}
+    <li className={"trace-item" + (isError ? " is-error" : "") + (isRunning ? " is-running" : "")}>
+      <span className={"trace-node tone-" + dotTone + (isRunning ? " is-pulsing" : "")} aria-hidden="true" />
+      <div className="trace-content">
+        <Disclosure
+          variant="subtle"
+          className="trace-disclosure"
+          summary={
+            <span className="trace-row-head">
+              <span className="trace-tool-name" title={entry.name}>
+                {toolTitle}
+              </span>
+              {argSummary && (
+                <span className="trace-arg-summary mono truncate" title={argSummary}>
+                  {argSummary}
+                </span>
+              )}
+              {isError && entry.result?.message && (
+                <span className="trace-err-snippet truncate">{entry.result.message}</span>
+              )}
+              <span className="trace-row-tail num">
+                {isRunning ? (
+                  <span className="trace-status-running">执行中</span>
+                ) : elapsed !== null ? (
+                  <span className="muted">{formatCompactElapsed(elapsed)}</span>
+                ) : null}
+                {isError && <Badge tone="danger">{status?.text ?? "失败"}</Badge>}
+              </span>
             </span>
-            <span className="tiny muted mono">{entry.name}</span>
-            {status ? <Badge tone={status.tone}>{status.text}</Badge> : <Badge tone="accent">执行中</Badge>}
-            {elapsed !== null && <span className="tiny muted num">耗时 {formatElapsed(elapsed)}</span>}
-          </div>
-          {preview !== null && <p className="entry-text entry-quote">{preview || "（空消息）"}</p>}
-          {target && <p className="tiny muted">目标：{target}</p>}
-          {linkedSubId && linkedHref && (
-            <div className="subagent-inline-card">
-              <div className="subagent-inline-main">
-                <span className="subagent-inline-title">
-                  <Bot size={14} aria-hidden="true" />
-                  <span>{linkedSub?.title || linkedSubId}</span>
-                  {linkedState && <Badge tone={linkedState.tone}>{linkedState.text}</Badge>}
-                  {linkedExecuting && linkedSub?.timeout_notice_sent && (
-                    <Badge tone="warning">超时已提醒</Badge>
-                  )}
-                  {linkedExecuting && linkedSub?.step_notice_sent && (
-                    <Badge tone="warning">步数已提醒</Badge>
-                  )}
-                  {linkedSub && linkedSub.depth > 0 && <Badge>{`L${linkedSub.depth}`}</Badge>}
-                </span>
-                <span className="tiny muted num">
-                  {linkedSub ? (
-                    <>
-                      {formatSubagentSteps(linkedSub.step, linkedSub.max_steps)} · 耗时{" "}
-                      {formatDuration(linkedSub.elapsed_seconds)}
-                      {linkedExecuting && linkedSub.current_tool ? ` · 执行 ${linkedSub.current_tool}` : ""}
-                    </>
-                  ) : (
-                    `${linkedSubId}（可能已被回收）`
-                  )}
-                </span>
-              </div>
-              <div className="subagent-inline-actions">
-                <a className="btn btn-sm btn-default" href={linkedHref} onClick={linkHandler(linkedHref)}>
-                  查看详情
-                </a>
-                {linkedSub && linkedActive && (
-                  <Button
-                    size="sm"
-                    variant="danger-ghost"
-                    icon={CircleStop}
-                    onClick={async () => {
-                      await stopSubagent(linkedSub.subagent_id, linkedSub.title);
-                      onSubagentChanged?.();
-                    }}
-                  >
-                    停止
-                  </Button>
-                )}
-              </div>
+          }
+        >
+          <div className="trace-detail-body">
+            <div className="trace-detail-meta tiny muted">
+              <code className="mono">{entry.name}</code>
+              <CopyButton text={entry.name} label="复制工具名" />
+              {entry.at !== null && <time className="num">{formatClock(entry.at)}</time>}
+              {status && <Badge tone={status.tone}>{status.text}</Badge>}
             </div>
-          )}
-          <JsonBlock label="参数" value={entry.arguments} />
-          {entry.result && <Outcome result={entry.result} />}
-        </div>
+            <PayloadViewer label="参数" value={entry.arguments} variant="subtle" />
+            {entry.result && <OutcomeView result={entry.result} />}
+          </div>
+        </Disclosure>
+
+        {linkedSubId && linkedHref && (
+          <div className="subagent-inline-card">
+            <div className="subagent-inline-main">
+              <span className="subagent-inline-title">
+                <Bot size={13} aria-hidden="true" />
+                <a href={linkedHref} onClick={linkHandler(linkedHref)} className="plain-link truncate">
+                  {linkedSub?.title || linkedSubId}
+                </a>
+                {linkedState && <Badge tone={linkedState.tone}>{linkedState.text}</Badge>}
+                {linkedExecuting && linkedSub?.timeout_notice_sent && (
+                  <Badge tone="warning">超时提醒</Badge>
+                )}
+                {linkedExecuting && linkedSub?.step_notice_sent && (
+                  <Badge tone="warning">步数提醒</Badge>
+                )}
+                {linkedSub && linkedSub.depth > 0 && <Badge>{`L${linkedSub.depth}`}</Badge>}
+              </span>
+              <span className="tiny muted num">
+                {linkedSub ? (
+                  <>
+                    {formatSubagentSteps(linkedSub.step, linkedSub.max_steps)} ·{" "}
+                    {formatDuration(linkedSub.elapsed_seconds, { compact: true })}
+                    {linkedExecuting && linkedCurrentTool ? ` · ${linkedCurrentTool}` : ""}
+                  </>
+                ) : (
+                  `${linkedSubId}（可能已被回收）`
+                )}
+              </span>
+            </div>
+            <div className="subagent-inline-actions">
+              <a className="btn btn-sm btn-secondary" href={linkedHref} onClick={linkHandler(linkedHref)}>
+                详情
+              </a>
+              {linkedSub && linkedActive && (
+                <InlineStopButton
+                  label="停止"
+                  confirmLabel="确认停止"
+                  onConfirm={async () => {
+                    await stopSubagent(linkedSub.subagent_id, linkedSub.title, { skipConfirm: true });
+                    onSubagentChanged?.();
+                  }}
+                />
+              )}
+            </div>
+          </div>
+        )}
       </div>
     </li>
   );
 }
 
+/** 极简轮次结束分隔胶囊：常态省去尝试次数与 10 位消息 ID，放入 Tooltip。 */
 function BoundaryEntry({ entry }: { entry: EntryOf<"boundary"> }) {
   const receipts = entry.sent_receipts ?? [];
   const status = resultStatus(entry.outcome);
@@ -428,15 +1591,35 @@ function BoundaryEntry({ entry }: { entry: EntryOf<"boundary"> }) {
     .map((receipt) => receipt.message_id ?? receipt.res_id ?? receipt.file_id)
     .filter((value) => value !== undefined && value !== null)
     .map(String);
+
+  const summaryText =
+    receipts.length > 0
+      ? `本轮结束 · 已发 ${receipts.length} 条`
+      : entry.outcome === "silent"
+        ? "本轮结束 · 未发言"
+        : `本轮结束 · ${status.text}`;
+
+  const tooltipLines: string[] = [`状态：${status.text}`];
+  if (entry.send_attempts && entry.send_attempts > 0) {
+    tooltipLines.push(`发送尝试：${entry.send_attempts} 次`);
+  }
+  if (ids.length > 0) {
+    tooltipLines.push(`消息 ID：${ids.join("、")}`);
+  }
+  const tooltipText = tooltipLines.join(" · ");
+
   return (
-    <li className="session-entry session-boundary">
-      <Badge tone={status.tone}>{status.text}</Badge>
-      <span className="small secondary">
-        本轮结束 · 发送 {receipts.length} 条
-        {entry.send_attempts ? "（尝试 " + entry.send_attempts + " 次）" : ""}
-        {ids.length > 0 && " · 消息 " + ids.join("、")}
-      </span>
-      {entry.at !== null && <time className="tiny muted num entry-time">{formatClock(entry.at)}</time>}
+    <li className="session-boundary-line">
+      <Tooltip content={tooltipText} side="top" delayMs={120}>
+        <span className="session-boundary-pill" tabIndex={0}>
+          <StatusDot tone={status.tone} />
+          <span>{summaryText}</span>
+          {entry.send_attempts && entry.send_attempts > 1 && (
+            <span className="muted num">（重试 {entry.send_attempts - 1} 次）</span>
+          )}
+          {entry.at !== null && <time className="muted num">{formatClock(entry.at)}</time>}
+        </span>
+      </Tooltip>
     </li>
   );
 }
@@ -451,26 +1634,22 @@ const mediaKindLabels: Record<string, string> = {
 function EntryView({
   entry,
   botId,
-  tools,
-  scopeKey,
-  subagentsById,
-  onSubagentChanged,
 }: {
   entry: SessionEntry;
   botId: string;
-  tools: Map<string, string>;
-  scopeKey?: string;
-  subagentsById?: Map<string, SubagentSummary>;
-  onSubagentChanged?: () => void;
 }) {
   switch (entry.kind) {
-    case "wake":
+    case "wake": {
+      const keyed = assignStableKeys(
+        entry.messages,
+        (msg) => msg.message_id || `${msg.sender_id}:${msg.time}`,
+      );
       return (
         <li className="session-wake-group">
           <ul className="session-messages">
-            {entry.messages.map((message, idx) => (
+            {keyed.map(({ key, item: message }, idx) => (
               <MessageLine
-                key={message.message_id}
+                key={key}
                 message={message}
                 botId={botId}
                 tag={idx === 0 ? "唤醒" : undefined}
@@ -480,57 +1659,74 @@ function EntryView({
           {entry.notice && <p className="small session-warning-text">{entry.notice}</p>}
         </li>
       );
+    }
     case "task":
       return (
-        <Entry label="委派任务" note={entry.title || undefined} tone="accent" at={entry.at}>
+        <EntryCard label="委派任务" note={entry.title || undefined} tone="accent" at={entry.at}>
           <p className="entry-text">{entry.task}</p>
           {entry.context_hint && (
-            <details className="entry-details">
-              <summary>补充背景</summary>
-              <pre className="entry-pre">{entry.context_hint}</pre>
-            </details>
+            <PayloadViewer label="补充背景" value={entry.context_hint} variant="subtle" />
           )}
-        </Entry>
+        </EntryCard>
       );
-    case "steer":
+    case "steer": {
+      const keyed = assignStableKeys(entry.messages, (m) => `${m.source}:${m.text.slice(0, 40)}`);
       return (
-        <Entry label={entry.resume ? "续跑指令" : "运行中纠偏"} tone="accent" at={entry.at}>
+        <EntryCard label={entry.resume ? "续跑指令" : "运行中纠偏"} tone="accent" at={entry.at}>
           <div className="subagent-steer-list">
-            {entry.messages.map((item, index) => (
-              <div key={index} className="subagent-steer-item">
+            {keyed.map(({ key, item }) => (
+              <div key={key} className="subagent-steer-item">
                 <span className="qq-role-tag">{item.source || "主会话"}</span>
                 <p className="entry-text">{item.text}</p>
               </div>
             ))}
           </div>
-        </Entry>
+        </EntryCard>
       );
+    }
     case "history":
-      return (
-        <MessageLine message={entry.message} botId={botId} tag="历史" />
-      );
+      return <MessageLine message={entry.message} botId={botId} tag="历史" />;
     case "knowledge":
       return (
-        <Entry label="知识库" at={entry.at}>
-          <details className="entry-details">
-            <summary>
-              {entry.files.length ? entry.files.map((file) => file.path).join("、") : "当前没有知识库文件"}
-            </summary>
+        <li className="session-fold-row">
+          <Disclosure
+            variant="row"
+            summary={
+              <span className="fold-summary">
+                <span className="entry-label">知识库</span>
+                <span className="tiny muted truncate">
+                  {entry.files.length
+                    ? entry.files.map((file) => file.path).join("、")
+                    : "当前没有知识库文件"}
+                </span>
+                {entry.at !== null && (
+                  <time className="tiny muted num fold-time">{formatClock(entry.at)}</time>
+                )}
+              </span>
+            }
+          >
             {entry.files.map((file) => (
               <div key={file.path} className="entry-file">
-                <p className="tiny muted mono">{file.path}</p>
+                <div className="row">
+                  <p className="tiny muted mono grow">{file.path}</p>
+                  <CopyButton text={file.text} label={`复制 ${file.path}`} />
+                </div>
                 <pre className="entry-pre">{file.text}</pre>
               </div>
             ))}
-          </details>
-        </Entry>
+          </Disclosure>
+        </li>
       );
-    case "media":
+    case "media": {
+      const keyed = assignStableKeys(
+        entry.items,
+        (item) => `${item.type}:${item.name ?? ""}:${item.bytes}`,
+      );
       return (
-        <Entry label="媒体" at={entry.at} note="原始数据不在控制台显示">
+        <EntryCard label="媒体" at={entry.at} note="原始二进制数据不在控制台展示">
           <span className="chips">
-            {entry.items.map((item, index) => (
-              <span key={index} className="chip">
+            {keyed.map(({ key, item }) => (
+              <span key={key} className="chip">
                 {(mediaKindLabels[item.type] ?? item.type) +
                   (item.name ? " · " + item.name : "") +
                   (item.mime ? " · " + item.mime : "") +
@@ -539,72 +1735,106 @@ function EntryView({
               </span>
             ))}
           </span>
-        </Entry>
+        </EntryCard>
       );
-    case "notice":
+    }
+    case "notice": {
+      const keyed = assignStableKeys(entry.messages, (text) => text.slice(0, 60));
       return (
-        <Entry label="运行说明" tone="warning" at={entry.at}>
+        <EntryCard label="运行说明" tone="warning" at={entry.at}>
           <ul className="small session-warning-text">
-            {entry.messages.map((text, index) => (
-              <li key={index}>{text}</li>
+            {keyed.map(({ key, item: text }) => (
+              <li key={key}>{text}</li>
             ))}
           </ul>
-        </Entry>
+        </EntryCard>
       );
+    }
     case "assistant":
       return (
-        <li className="qq-chat-item is-bot">
-          <QQAvatar kind="user" id={botId} name="Bot" size="md" />
-          <div className="qq-chat-main">
-            <div className="qq-chat-meta">
-              <span className="entry-label">模型正文</span>
-              <span className="tiny muted">未发送到 QQ</span>
-              {entry.at !== null && <time className="tiny muted num">{formatClock(entry.at)}</time>}
-            </div>
-            <div className="qq-bubble bubble-thought">
-              <p className="entry-text">{entry.text}</p>
-            </div>
+        <li className="assistant-aside">
+          <Tooltip content="模型内部回复正文（未发送到 QQ）" side="top" delayMs={150}>
+            <span className="assistant-aside-icon" aria-hidden="true">
+              <Sparkles size={13} />
+            </span>
+          </Tooltip>
+          <div className="assistant-aside-body">
+            <p className="entry-text">{entry.text}</p>
           </div>
+          {entry.at !== null && (
+            <time className="assistant-aside-time tiny muted num">{formatClock(entry.at)}</time>
+          )}
         </li>
       );
     case "call":
-      return (
-        <CallEntry
-          entry={entry}
-          botId={botId}
-          tools={tools}
-          scopeKey={scopeKey}
-          subagentsById={subagentsById}
-          onSubagentChanged={onSubagentChanged}
-        />
-      );
+      return <SendMessageBubble entry={entry} botId={botId} />;
     case "result":
       return (
-        <Entry label="工具结果" at={entry.at}>
-          <Outcome result={entry.result} />
-        </Entry>
+        <EntryCard label="工具结果" at={entry.at}>
+          <OutcomeView result={entry.result} />
+        </EntryCard>
       );
     case "boundary":
       return <BoundaryEntry entry={entry} />;
     case "other":
       return (
-        <Entry label={entry.label || "其他资料"} at={entry.at}>
-          <details className="entry-details">
-            <summary>展开内容</summary>
-            <pre className="entry-pre">{entry.text}</pre>
-          </details>
-        </Entry>
+        <li className="session-fold-row">
+          <PayloadViewer label={entry.label || "其他资料"} value={entry.text} variant="row" />
+        </li>
       );
     default:
       return (
-        <Entry label="资料" at={entry.at}>
+        <EntryCard label="资料" at={entry.at}>
           <pre className="entry-pre">{entry.text}</pre>
-        </Entry>
+        </EntryCard>
       );
   }
 }
 
-type TurnItem = { type: "history"; messages: QQMessage[] } | { type: "entry"; entry: SessionEntry };
+/** 汇总历史消息折叠头行：时间区间 + 前 2-3 名发言者摘要。 */
+function summarizeHistoryMessages(messages: QQMessage[], botId: string): {
+  timeRange: string;
+  speakers: string;
+} {
+  const times = messages.map((m) => m.time).filter((t) => t > 0);
+  let timeRange = "";
+  if (times.length === 1) {
+    timeRange = formatClock(times[0]);
+  } else if (times.length > 1) {
+    const first = formatClock(Math.min(...times));
+    const last = formatClock(Math.max(...times));
+    timeRange = first === last ? first : `${first} – ${last}`;
+  }
+  const names: string[] = [];
+  const seen = new Set<string>();
+  for (const msg of messages) {
+    const name = (msg.sender_name || msg.sender_id).trim();
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    names.push(msg.sender_id === botId ? `${name}(机)` : name);
+  }
+  const speakers =
+    names.length === 0
+      ? ""
+      : names.length <= 3
+        ? names.join("、")
+        : `${names.slice(0, 3).join("、")} 等 ${names.length} 人`;
+  return { timeRange, speakers };
+}
+
+type TurnItem =
+  | { type: "history"; key: string; messages: QQMessage[] }
+  | { type: "traces"; key: string; calls: EntryOf<"call">[] }
+  | { type: "entry"; key: string; entry: SessionEntry };
+
+function isEntryVisibleInChatMode(entry: SessionEntry, isSubagent: boolean): boolean {
+  if (entry.kind === "wake" || entry.kind === "summary" || entry.kind === "boundary") return true;
+  if (entry.kind === "call" && entry.name === "qq__send_message") return true;
+  if (isSubagent && (entry.kind === "task" || entry.kind === "steer" || entry.kind === "assistant")) {
+    return true;
+  }
+  return false;
+}
 
 function TurnSection({
   block,
@@ -614,6 +1844,8 @@ function TurnSection({
   scopeKey,
   subagentsById,
   onSubagentChanged,
+  viewMode,
+  isSubagent,
 }: {
   block: Extract<TimelineBlock, { type: "turn" }>;
   current: boolean;
@@ -622,6 +1854,8 @@ function TurnSection({
   scopeKey?: string;
   subagentsById?: Map<string, SubagentSummary>;
   onSubagentChanged?: () => void;
+  viewMode: TimelineViewMode;
+  isSubagent: boolean;
 }) {
   const boundary = block.entries.find((entry): entry is EntryOf<"boundary"> => entry.kind === "boundary");
   const wake = block.entries.find(
@@ -629,13 +1863,46 @@ function TurnSection({
   );
   const started = wake?.at ?? block.entries[0]?.at ?? null;
   const status = boundary ? resultStatus(boundary.outcome) : null;
-  const items: TurnItem[] = [];
-  for (const entry of block.entries) {
-    const last = items.at(-1);
-    if (entry.kind !== "history") items.push({ type: "entry", entry });
-    else if (last?.type === "history") last.messages.push(entry.message);
-    else items.push({ type: "history", messages: [entry.message] });
-  }
+
+  const visibleEntries =
+    viewMode === "chat"
+      ? block.entries.filter((entry) => isEntryVisibleInChatMode(entry, isSubagent))
+      : block.entries;
+
+  const hiddenTraceCount = block.entries.length - visibleEntries.length;
+
+  const items = useMemo<TurnItem[]>(() => {
+    const raw: Array<
+      | { type: "history"; messages: QQMessage[] }
+      | { type: "traces"; calls: EntryOf<"call">[] }
+      | { type: "entry"; entry: SessionEntry }
+    > = [];
+    for (const entry of visibleEntries) {
+      const last = raw.at(-1);
+      if (entry.kind === "history") {
+        if (last?.type === "history") last.messages.push(entry.message);
+        else raw.push({ type: "history", messages: [entry.message] });
+      } else if (entry.kind === "call" && entry.name !== "qq__send_message") {
+        if (last?.type === "traces") last.calls.push(entry);
+        else raw.push({ type: "traces", calls: [entry] });
+      } else {
+        raw.push({ type: "entry", entry });
+      }
+    }
+    return assignStableKeys(raw, (item) => {
+      if (item.type === "history") {
+        const first = item.messages[0];
+        return `hist:${first?.message_id || first?.time || "0"}:${item.messages.length}`;
+      }
+      if (item.type === "traces") {
+        return `traces:${item.calls[0]?.id ?? "0"}`;
+      }
+      return entryFingerprint(item.entry);
+    }).map(({ key, item }) => ({ ...item, key }));
+  }, [visibleEntries]);
+
+  if (viewMode === "chat" && visibleEntries.length === 0) return null;
+
   return (
     <section className="session-turn">
       <header className="session-turn-head">
@@ -651,33 +1918,64 @@ function TurnSection({
         ) : (
           status && <Badge tone={status.tone}>{status.text}</Badge>
         )}
-        {!wake && <span className="tiny muted">部分内容已压缩</span>}
-      </header>
-      <ol className="session-entries">
-        {items.map((item, index) =>
-          item.type === "history" ? (
-            <li key={index} className="session-entry session-history-fold">
-              <details className="entry-details">
-                <summary>补入历史消息 {item.messages.length} 条</summary>
-                <ul className="session-messages">
-                  {item.messages.map((message) => (
-                    <MessageLine key={message.message_id} message={message} botId={botId} />
-                  ))}
-                </ul>
-              </details>
-            </li>
-          ) : (
-            <EntryView
-              key={index}
-              entry={item.entry}
-              botId={botId}
-              tools={tools}
-              scopeKey={scopeKey}
-              subagentsById={subagentsById}
-              onSubagentChanged={onSubagentChanged}
-            />
-          ),
+        {!wake && <span className="tiny muted">前段已压缩</span>}
+        {viewMode === "chat" && hiddenTraceCount > 0 && (
+          <span className="tiny muted num">已折叠 {hiddenTraceCount} 项内部轨迹</span>
         )}
+      </header>
+
+      <ol className="session-entries">
+        {items.map((item) => {
+          if (item.type === "history") {
+            const { timeRange, speakers } = summarizeHistoryMessages(item.messages, botId);
+            const keyedMsgs = assignStableKeys(
+              item.messages,
+              (msg) => msg.message_id || `${msg.sender_id}:${msg.time}`,
+            );
+            return (
+              <li key={item.key} className="session-fold-row">
+                <Disclosure
+                  variant="row"
+                  className="session-history-disclosure"
+                  summary={
+                    <span className="fold-summary">
+                      <span className="entry-label">补入历史消息 {item.messages.length} 条</span>
+                      {timeRange && <span className="tiny muted num nowrap">{timeRange}</span>}
+                      {speakers && <span className="tiny muted truncate">{speakers}</span>}
+                    </span>
+                  }
+                >
+                  <ul className="session-messages">
+                    {keyedMsgs.map(({ key, item: message }) => (
+                      <MessageLine key={key} message={message} botId={botId} />
+                    ))}
+                  </ul>
+                </Disclosure>
+              </li>
+            );
+          }
+
+          if (item.type === "traces") {
+            return (
+              <li key={item.key} className="trace-group-wrap">
+                <ol className="trace-group" aria-label="工具调用轨迹">
+                  {item.calls.map((call) => (
+                    <TraceRow
+                      key={call.id}
+                      entry={call}
+                      tools={tools}
+                      scopeKey={scopeKey}
+                      subagentsById={subagentsById}
+                      onSubagentChanged={onSubagentChanged}
+                    />
+                  ))}
+                </ol>
+              </li>
+            );
+          }
+
+          return <EntryView key={item.key} entry={item.entry} botId={botId} />;
+        })}
       </ol>
     </section>
   );
@@ -686,29 +1984,40 @@ function TurnSection({
 function StandaloneEntry({
   entry,
   botId,
-  tools,
-  scopeKey,
-  subagentsById,
-  onSubagentChanged,
+  viewMode,
+  isSubagent,
 }: {
   entry: SessionEntry;
   botId: string;
-  tools: Map<string, string>;
-  scopeKey?: string;
-  subagentsById?: Map<string, SubagentSummary>;
-  onSubagentChanged?: () => void;
+  viewMode: TimelineViewMode;
+  isSubagent: boolean;
 }) {
-  if (entry.kind === "system")
+  if (viewMode === "chat" && !isEntryVisibleInChatMode(entry, isSubagent)) {
+    return null;
+  }
+
+  if (entry.kind === "system") {
+    const stats = estimateTextStats(entry.text);
     return (
-      <details className="session-standalone">
-        <summary>
-          <span className="entry-label">系统提示</span>
-          <span className="tiny muted">运行规则、人格与静态目录，按当前配置更新</span>
-        </summary>
+      <Disclosure
+        variant="row"
+        className="session-system-disclosure"
+        summary={
+          <span className="fold-summary">
+            <span className="entry-label">系统提示</span>
+            <span className="tiny muted num">
+              {formatNumber(stats.chars)} 字 · 约 {formatCompactTokens(stats.estTokens)} token
+            </span>
+          </span>
+        }
+        actions={<CopyButton text={entry.text} label="复制系统提示" />}
+      >
         <pre className="entry-pre">{entry.text}</pre>
-      </details>
+      </Disclosure>
     );
-  if (entry.kind === "summary")
+  }
+
+  if (entry.kind === "summary") {
     return (
       <section className="session-standalone session-digest">
         <div className="entry-head">
@@ -721,46 +2030,77 @@ function StandaloneEntry({
           </span>
           <span className="tiny muted">
             {(entry.turn !== null ? "第 " + entry.turn + " 轮" : "") + "生成，替代了更早的原文"}
-            {entry.model ? " · " + entry.model : ""}
+            {entry.model ? " · " + shortModelName(entry.model) : ""}
           </span>
-          {entry.at !== null && <time className="tiny muted num entry-time">{formatClock(entry.at)}</time>}
+          {entry.at !== null && (
+            <time className="tiny muted num entry-time">{formatClock(entry.at)}</time>
+          )}
         </div>
         <p className="entry-text">{entry.text}</p>
       </section>
     );
-  if (entry.kind === "transfer")
+  }
+
+  if (entry.kind === "transfer") {
+    const stats = estimateTextStats(entry.text);
     return (
-      <details className="session-standalone">
-        <summary>
-          <span className="entry-label">切换模型前的资料</span>
-          <span className="tiny muted">切换服务商或模型时转入的可见历史</span>
-        </summary>
+      <Disclosure
+        variant="row"
+        className="session-system-disclosure"
+        summary={
+          <span className="fold-summary">
+            <span className="entry-label">切换模型前的资料</span>
+            <span className="tiny muted num">{formatNumber(stats.chars)} 字</span>
+          </span>
+        }
+        actions={<CopyButton text={entry.text} label="复制转入资料" />}
+      >
         <pre className="entry-pre">{entry.text}</pre>
-      </details>
+      </Disclosure>
     );
+  }
+
   return (
     <ol className="session-entries">
-      <EntryView
-        entry={entry}
-        botId={botId}
-        tools={tools}
-        scopeKey={scopeKey}
-        subagentsById={subagentsById}
-        onSubagentChanged={onSubagentChanged}
-      />
+      <EntryView entry={entry} botId={botId} />
     </ol>
   );
 }
 
-function blockKey(block: TimelineBlock, index: number) {
-  const first = block.type === "turn" ? block.entries[0] : block.entry;
-  return (block.type === "turn" ? "turn:" + block.turn : first.kind) + ":" + (first.at ?? index);
+/* ---------- 实时命令尾块（归位到子代理时间线最底端） ---------- */
+
+function LiveExecutionBlock({ live }: { live: LiveExecution }) {
+  const queued = live.state === "queued";
+  return (
+    <section className="live-exec-card" aria-label="实时工作区命令">
+      <header className="live-exec-head">
+        <Terminal size={14} className="live-exec-icon" aria-hidden="true" />
+        <strong>实时工作区命令</strong>
+        <Badge tone={queued ? "warning" : "accent"}>{queued ? "等待槽位" : "运行中"}</Badge>
+        <span className="tiny muted num grow">
+          {formatDuration(live.elapsed_seconds, { compact: true })}
+          {!queued && ` · ${formatBytes(live.output_bytes)}`}
+          {live.cwd ? ` · ${live.cwd}` : ""}
+        </span>
+        <CopyButton text={live.command_preview} label="复制命令" />
+      </header>
+      <div className="live-exec-box">
+        <code className="live-exec-cmd">{live.command_preview}</code>
+        {!queued && (
+          <pre className="entry-pre live-exec-tail">{live.output_tail || "（尚无输出）"}</pre>
+        )}
+      </div>
+    </section>
+  );
 }
+
+/* ---------- 时间线主组件（独立滚动 + 修复 autoFollow + 零 ResizeObserver 拽底） ---------- */
 
 function Timeline({
   entries,
   sessionKey,
   marker,
+  liveBytes = 0,
   active,
   cleared = false,
   botId,
@@ -768,6 +2108,12 @@ function Timeline({
   subagentsById,
   onSubagentChanged,
   onRefresh,
+  viewMode,
+  onResetViewMode,
+  isSubagent = false,
+  pendingMessages = [],
+  liveExecution = null,
+  queuedSteers = [],
   title = "保留的上下文",
   emptyTitle,
   emptyDetail,
@@ -775,6 +2121,7 @@ function Timeline({
   entries: SessionEntry[];
   sessionKey: string;
   marker: string;
+  liveBytes?: number;
   active: boolean;
   cleared?: boolean;
   botId: string;
@@ -782,38 +2129,45 @@ function Timeline({
   subagentsById?: Map<string, SubagentSummary>;
   onSubagentChanged?: () => void;
   onRefresh?: () => void;
+  viewMode: TimelineViewMode;
+  onResetViewMode?: () => void;
+  isSubagent?: boolean;
+  pendingMessages?: QQMessage[];
+  liveExecution?: LiveExecution | null;
+  queuedSteers?: QueuedSteer[];
   title?: string;
   emptyTitle?: string;
   emptyDetail?: string;
 }) {
-  const tools = useToolTitles();
-  const hasEntries = entries.length > 0;
+  const { titles: tools } = useToolCatalog();
+  const hasAnyContent =
+    entries.length > 0 ||
+    pendingMessages.length > 0 ||
+    Boolean(liveExecution) ||
+    queuedSteers.length > 0;
   const blocks = useMemo(() => groupEntries(entries), [entries]);
+  const keyedBlocks = useMemo(() => assignStableKeys(blocks, blockFingerprint), [blocks]);
+
   const sectionRef = useRef<HTMLElement>(null);
-  const end = useRef<HTMLDivElement>(null);
+  const endRef = useRef<HTMLDivElement>(null);
   const autoFollow = useRef(true);
   const initializedFor = useRef("");
-  const seen = useRef("");
+  const seenMarker = useRef("");
+  const seenLiveBytes = useRef(liveBytes);
   const lastScrollTop = useRef<number | null>(null);
   const programmaticUntil = useRef(0);
   const lastPullRefresh = useRef(0);
   const [fresh, setFresh] = useState(false);
   const [showJump, setShowJump] = useState(false);
 
-  const getScroller = useCallback(() => {
-    const pane = end.current?.closest(".md-detail") as HTMLElement | null;
-    if (pane && pane.scrollHeight > pane.clientHeight + 4) return pane;
-    return null;
-  }, []);
-
   const readScroll = useCallback(() => {
-    const pane = getScroller();
-    if (pane) {
+    const scroller = getDetailScroller(sectionRef.current);
+    if (scroller) {
       return {
-        top: pane.scrollTop,
-        client: pane.clientHeight,
-        height: pane.scrollHeight,
-        distance: pane.scrollHeight - (pane.scrollTop + pane.clientHeight),
+        top: scroller.scrollTop,
+        client: scroller.clientHeight,
+        height: scroller.scrollHeight,
+        distance: scroller.scrollHeight - (scroller.scrollTop + scroller.clientHeight),
       };
     }
     const doc = document.documentElement;
@@ -821,27 +2175,25 @@ function Timeline({
     const client = window.innerHeight;
     const height = doc.scrollHeight;
     return { top, client, height, distance: height - (top + client) };
-  }, [getScroller]);
+  }, []);
 
-  const scrollToBottom = useCallback(
-    (smooth = false) => {
-      const behavior: ScrollBehavior = smooth && !prefersReducedMotion() ? "smooth" : "instant";
-      programmaticUntil.current = performance.now() + (behavior === "smooth" ? 480 : 140);
-      const pane = getScroller();
-      if (pane) {
-        pane.scrollTo({ top: pane.scrollHeight, behavior });
-      } else {
-        window.scrollTo({ top: document.documentElement.scrollHeight, behavior });
-      }
-    },
-    [getScroller],
-  );
+  const scrollToBottom = useCallback((smooth = false) => {
+    const behavior: ScrollBehavior = smooth && !prefersReducedMotion() ? "smooth" : "instant";
+    programmaticUntil.current = performance.now() + (behavior === "smooth" ? 480 : 120);
+    const scroller = getDetailScroller(sectionRef.current);
+    if (scroller) {
+      scroller.scrollTo({ top: scroller.scrollHeight, behavior });
+    } else {
+      window.scrollTo({ top: document.documentElement.scrollHeight, behavior });
+    }
+  }, []);
 
-  // 打开或切换会话后，直接定位到最底部显示最新内容，并启用底部自动跟随。
+  // 打开或切换会话后，直接定位到最底部并启用自动跟随。
   useLayoutEffect(() => {
-    if (!hasEntries || initializedFor.current === sessionKey) return;
+    if (!hasAnyContent || initializedFor.current === sessionKey) return;
     initializedFor.current = sessionKey;
-    seen.current = marker;
+    seenMarker.current = marker;
+    seenLiveBytes.current = liveBytes;
     autoFollow.current = true;
     setFresh(false);
     setShowJump(false);
@@ -856,12 +2208,13 @@ function Timeline({
       cancelAnimationFrame(raf1);
       cancelAnimationFrame(raf2);
     };
-  }, [hasEntries, sessionKey, marker, scrollToBottom, readScroll]);
+  }, [hasAnyContent, sessionKey, marker, liveBytes, scrollToBottom, readScroll]);
 
-  // 监听用户滚动：向上翻看历史时立刻暂停跟随，绝不强行跳回下面；滚回底部自动恢复跟随并触发刷新。
+  // 严格滚动状态机：任何向上滚动立即关闭 autoFollow；仅主动向下滚至 distance <= 20 或点按钮才恢复。
   useEffect(() => {
-    if (!hasEntries) return;
-    const pane = end.current?.closest(".md-detail") as HTMLElement | null;
+    if (!hasAnyContent) return;
+    const bodyPane = sectionRef.current?.closest<HTMLElement>(".detail-body") ?? null;
+
     const triggerPullRefresh = () => {
       if (!onRefresh) return;
       const now = performance.now();
@@ -869,10 +2222,12 @@ function Timeline({
       lastPullRefresh.current = now;
       onRefresh();
     };
+
     const pauseFollow = () => {
       programmaticUntil.current = 0;
       autoFollow.current = false;
     };
+
     const onWheel = (event: WheelEvent) => {
       if (event.deltaY < 0) {
         pauseFollow();
@@ -880,7 +2235,7 @@ function Timeline({
       }
       if (event.deltaY > 0) {
         const metrics = readScroll();
-        if (metrics.distance <= 16) {
+        if (metrics.distance <= 20) {
           autoFollow.current = true;
           setFresh(false);
           setShowJump(false);
@@ -888,6 +2243,7 @@ function Timeline({
         }
       }
     };
+
     let touchStartY: number | null = null;
     const onTouchStart = (event: TouchEvent) => {
       touchStartY = event.touches[0]?.clientY ?? null;
@@ -895,50 +2251,61 @@ function Timeline({
     const onTouchMove = (event: TouchEvent) => {
       const currentY = event.touches[0]?.clientY;
       if (touchStartY === null || currentY === undefined) return;
-      if (currentY > touchStartY + 8) {
+      if (currentY > touchStartY + 4) {
         pauseFollow();
-      } else if (currentY < touchStartY - 12 && readScroll().distance <= 16) {
+      } else if (currentY < touchStartY - 12 && readScroll().distance <= 20) {
+        autoFollow.current = true;
+        setFresh(false);
+        setShowJump(false);
         triggerPullRefresh();
       }
     };
+
     const onScroll = () => {
       const metrics = readScroll();
       const prevTop = lastScrollTop.current;
       lastScrollTop.current = metrics.top;
       if (performance.now() < programmaticUntil.current) return;
-      const movedUp = prevTop !== null && metrics.top < prevTop - 2;
-      const movedDown = prevTop !== null && metrics.top > prevTop + 2;
-      if (movedUp && metrics.distance > 36) {
+
+      const movedUp = prevTop !== null && metrics.top < prevTop - 1;
+      const movedDown = prevTop !== null && metrics.top > prevTop + 1;
+
+      if (movedUp) {
         autoFollow.current = false;
         setShowJump(metrics.distance > 120);
         return;
       }
-      if (metrics.distance <= 64) {
+
+      if (movedDown && metrics.distance <= 20) {
         autoFollow.current = true;
         setFresh(false);
         setShowJump(false);
-        if (movedDown && metrics.distance <= 12) triggerPullRefresh();
-      } else {
-        autoFollow.current = false;
-        setShowJump(metrics.distance > 120);
+        if (metrics.distance <= 8) triggerPullRefresh();
+        return;
       }
+
+      if (metrics.distance > 20) {
+        autoFollow.current = false;
+      }
+      setShowJump(metrics.distance > 120);
     };
-    const gestureTarget: EventTarget = pane ?? window;
+
+    const gestureTarget: EventTarget = bodyPane ?? window;
     window.addEventListener("scroll", onScroll, { passive: true });
     window.addEventListener("resize", onScroll);
-    pane?.addEventListener("scroll", onScroll, { passive: true });
+    bodyPane?.addEventListener("scroll", onScroll, { passive: true });
     gestureTarget.addEventListener("wheel", onWheel as EventListener, { passive: true });
     gestureTarget.addEventListener("touchstart", onTouchStart as EventListener, { passive: true });
     gestureTarget.addEventListener("touchmove", onTouchMove as EventListener, { passive: true });
     return () => {
       window.removeEventListener("scroll", onScroll);
       window.removeEventListener("resize", onScroll);
-      pane?.removeEventListener("scroll", onScroll);
+      bodyPane?.removeEventListener("scroll", onScroll);
       gestureTarget.removeEventListener("wheel", onWheel as EventListener);
       gestureTarget.removeEventListener("touchstart", onTouchStart as EventListener);
       gestureTarget.removeEventListener("touchmove", onTouchMove as EventListener);
     };
-  }, [hasEntries, onRefresh, readScroll]);
+  }, [hasAnyContent, onRefresh, readScroll]);
 
   const jump = useCallback(() => {
     autoFollow.current = true;
@@ -948,11 +2315,17 @@ function Timeline({
     onRefresh?.();
   }, [onRefresh, scrollToBottom]);
 
-  // 有新条目到达时：处于底部跟随则自动贴底，正在向上浏览则仅提示不拉回。
+  // 仅当新条目到达（marker 变化）或流式命令 output_bytes 增长且 autoFollow === true 时贴底。
   useEffect(() => {
-    const previous = seen.current;
-    seen.current = marker;
-    if (!previous || previous === marker) return;
+    const prevMarker = seenMarker.current;
+    const prevBytes = seenLiveBytes.current;
+    seenMarker.current = marker;
+    seenLiveBytes.current = liveBytes;
+
+    const markerChanged = Boolean(prevMarker) && prevMarker !== marker;
+    const bytesGrew = liveBytes > prevBytes;
+    if (!markerChanged && !bytesGrew) return;
+
     if (autoFollow.current) {
       scrollToBottom(false);
       requestAnimationFrame(() => {
@@ -961,20 +2334,9 @@ function Timeline({
     } else {
       setFresh(true);
     }
-  }, [marker, scrollToBottom]);
+  }, [marker, liveBytes, scrollToBottom]);
 
-  // 内容高度动态增长（实时日志、媒体加载等）时仅在跟随模式下贴底，绝不干扰向上浏览。
-  useEffect(() => {
-    const node = sectionRef.current;
-    if (!node || !hasEntries || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(() => {
-      if (autoFollow.current) scrollToBottom(false);
-    });
-    observer.observe(node);
-    return () => observer.disconnect();
-  }, [hasEntries, scrollToBottom]);
-
-  if (!hasEntries)
+  if (!hasAnyContent) {
     return (
       <EmptyState
         icon={ScrollText}
@@ -985,219 +2347,183 @@ function Timeline({
           (cleared ? "下次唤醒时会从近期 QQ 历史重新建立上下文。" : "会话建立后，这里会按轮次显示保留的内容。")}
       </EmptyState>
     );
+  }
+
   const lastTurn = blocks.findLast((block) => block.type === "turn");
+  const hasVisibleInChat =
+    viewMode === "full" ||
+    entries.some((entry) => isEntryVisibleInChatMode(entry, isSubagent)) ||
+    pendingMessages.length > 0 ||
+    Boolean(liveExecution);
+
+  const keyedPending = assignStableKeys(
+    pendingMessages,
+    (msg) => msg.message_id || `${msg.sender_id}:${msg.time}`,
+  );
+  const keyedSteers = assignStableKeys(
+    queuedSteers,
+    (steer) => `${steer.source}:${steer.text.slice(0, 48)}`,
+  );
+  const floatVisible = fresh || showJump;
+
   return (
     <section ref={sectionRef} className="session-timeline" aria-label={title}>
-      <div className="session-timeline-head">
-        <h3 className="grow">{title}</h3>
-        <Button size="sm" variant="ghost" icon={ArrowDown} onClick={jump}>
-          跳到最新
-        </Button>
-      </div>
-      {blocks.map((block, index) =>
-        block.type === "turn" ? (
-          <TurnSection
-            key={blockKey(block, index)}
-            block={block}
-            botId={botId}
-            tools={tools}
-            scopeKey={scopeKey}
-            subagentsById={subagentsById}
-            onSubagentChanged={onSubagentChanged}
-            current={
-              active &&
-              block === lastTurn &&
-              !block.entries.some((entry) => entry.kind === "boundary")
-            }
-          />
-        ) : (
-          <StandaloneEntry
-            key={blockKey(block, index)}
-            entry={block.entry}
-            botId={botId}
-            tools={tools}
-            scopeKey={scopeKey}
-            subagentsById={subagentsById}
-            onSubagentChanged={onSubagentChanged}
-          />
-        ),
+      {!hasVisibleInChat ? (
+        <EmptyState
+          icon={ScrollText}
+          title="当前没有对话消息"
+          compact
+          action={
+            onResetViewMode && (
+              <Button size="sm" onClick={onResetViewMode}>
+                切换回完整轨迹
+              </Button>
+            )
+          }
+        >
+          当前视图仅展示聊天与发送记录；已隐藏 {entries.length} 条系统与工具轨迹。
+        </EmptyState>
+      ) : (
+        keyedBlocks.map(({ key, item: block }) =>
+          block.type === "turn" ? (
+            <TurnSection
+              key={key}
+              block={block}
+              botId={botId}
+              tools={tools}
+              scopeKey={scopeKey}
+              subagentsById={subagentsById}
+              onSubagentChanged={onSubagentChanged}
+              viewMode={viewMode}
+              isSubagent={isSubagent}
+              current={
+                active &&
+                block === lastTurn &&
+                !block.entries.some((entry) => entry.kind === "boundary")
+              }
+            />
+          ) : (
+            <StandaloneEntry
+              key={key}
+              entry={block.entry}
+              botId={botId}
+              viewMode={viewMode}
+              isSubagent={isSubagent}
+            />
+          ),
+        )
       )}
-      <div ref={end} className="session-end" />
-      {(fresh || showJump) && (
+
+      {/* 主会话排队消息归位到时间线最底端 */}
+      {keyedPending.length > 0 && (
+        <section className="session-pending-group" aria-label="即将进入下一轮的排队消息">
+          <header className="session-pending-head">
+            <Badge tone="accent">即将进入下一轮</Badge>
+            <span className="tiny muted num">排队 {keyedPending.length} 条 · 本轮结束后合并处理</span>
+          </header>
+          <ul className="session-messages">
+            {keyedPending.map(({ key, item: message }) => (
+              <MessageLine key={key} message={message} botId={botId} tag="排队" />
+            ))}
+          </ul>
+        </section>
+      )}
+
+      {/* 子代理实时命令归位到时间线最底端 */}
+      {liveExecution && <LiveExecutionBlock live={liveExecution} />}
+
+      {/* 子代理待注入纠偏指令归位到时间线最底端 */}
+      {keyedSteers.length > 0 && (
+        <section className="session-pending-group" aria-label="待注入的纠偏指令">
+          <header className="session-pending-head">
+            <Badge tone="accent">待注入纠偏</Badge>
+            <span className="tiny muted num">共 {keyedSteers.length} 条 · 当前工具批结束后生效</span>
+          </header>
+          <div className="subagent-steer-list">
+            {keyedSteers.map(({ key, item }) => (
+              <div key={key} className="subagent-steer-item">
+                <span className="qq-role-tag">{item.source}</span>
+                <p className="entry-text">{item.text}</p>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      <div ref={endRef} className="session-end" />
+
+      {/* 移出文档流，绝对定位在 .session-detail-pane 视口底部居中 */}
+      <div
+        className={"session-fresh-anchor" + (floatVisible ? " is-visible" : "")}
+        aria-hidden={!floatVisible || undefined}
+      >
         <button
           type="button"
+          tabIndex={floatVisible ? 0 : -1}
           className={"session-fresh" + (fresh ? "" : " is-subtle")}
           onClick={jump}
         >
           <ArrowDown size={14} aria-hidden="true" />
-          {fresh ? "有新内容" : "回到底部"}
+          <span>{fresh ? "有新内容" : "回到底部"}</span>
         </button>
-      )}
+      </div>
     </section>
   );
 }
 
-function SessionSummary({
-  detail,
-  botId,
-}: {
-  detail: SessionDetail;
-  botId: string;
-}) {
-  const tools = useToolTitles();
-  const context = detail.context;
-  const max = context.max_tokens ?? 0;
-  const used = context.input_tokens ?? 0;
-  const available = detail.available_tools;
-  const hasCumulativeHit =
-    typeof context.prompt_tokens_total === "number" && context.prompt_tokens_total > 0;
-  const hitRatio = hasCumulativeHit
-    ? Math.min(
-        100,
-        Math.max(
-          0,
-          Math.round(
-            (typeof context.cache_hit_rate === "number"
-              ? context.cache_hit_rate
-              : (context.cached_tokens_total ?? 0) / context.prompt_tokens_total!) * 100,
-          ),
-        ),
-      )
-    : context.input_tokens && context.input_tokens > 0 && typeof context.cached_tokens === "number"
-      ? Math.min(100, Math.max(0, Math.round((context.cached_tokens / context.input_tokens) * 100)))
-      : null;
-  const warn =
-    typeof context.trigger_tokens === "number" && context.trigger_tokens > 0
-      ? used >= context.trigger_tokens
-      : max > 0 && used / max >= 0.8;
-  return (
-    <section className="card session-overview">
-      {max > 0 && (
-        <div className="session-meter">
-          <Meter
-            label="上下文用量"
-            value={used}
-            max={max}
-            marker={context.trigger_tokens}
-            tone={warn ? "warning" : "accent"}
-          />
-          <span className="tiny muted num">
-            上下文 {formatNumber(used)} / {formatNumber(max)} token
-            {context.conversation_tokens !== undefined && context.tools_tokens !== undefined
-              ? `（对话 ${formatNumber(context.conversation_tokens)} + 工具 ${formatNumber(context.tools_tokens)}）`
-              : ""}
-            {context.cached_tokens ? ` · 本次命中缓存 ${formatNumber(context.cached_tokens)}` : ""}
-            {context.reasoning_tokens ? ` · 推理 ${formatNumber(context.reasoning_tokens)}` : ""}
-            {context.epoch && context.epoch > 1 ? ` · Epoch ${context.epoch}` : ""}
-            {context.usage_source ? " · " + (usageSources[context.usage_source] ?? context.usage_source) : ""}
-          </span>
-        </div>
-      )}
-      <dl className="session-stats">
-        <div>
-          <dt>已接入</dt>
-          <dd className="num">{detail.turns} 轮</dd>
-        </div>
-        <div>
-          <dt>本轮模型请求</dt>
-          <dd className="num">
-            {context.model_request_count ?? 0} 次
-            {(context.compaction_request_count ?? 0) + (context.retry_count ?? 0) > 0 && (
-              <span className="stat-note">
-                压缩 {context.compaction_request_count ?? 0} · 重试 {context.retry_count ?? 0}
-              </span>
-            )}
-          </dd>
-        </div>
-        <div>
-          <dt>上下文瘦身 / 压缩</dt>
-          <dd className="num">
-            {context.compactions ?? 0} 次摘要
-            {((context.prunes ?? 0) > 0 || (context.spill_count ?? 0) > 0) && (
-              <span className="stat-note">
-                冷瘦身 {context.prunes ?? 0} · 溢写 {context.spill_count ?? 0}
-              </span>
-            )}
-          </dd>
-        </div>
-        {hitRatio !== null && (
-          <div>
-            <dt>{hasCumulativeHit ? "累计缓存命中率" : "本次缓存命中率"}</dt>
-            <dd className="num">{hitRatio}%</dd>
-          </div>
-        )}
-        <div>
-          <dt>内存占用</dt>
-          <dd className="num">{formatBytes(detail.retained_bytes, "binary")}</dd>
-        </div>
-        <div>
-          <dt>最近结束</dt>
-          <dd>
-            {detail.updated_at > 0
-              ? formatRelative(detail.updated_at) + " · " + resultStatus(detail.last_outcome).text
-              : "—"}
-          </dd>
-        </div>
-      </dl>
-      {detail.pending_messages.length > 0 && (
-        <div className="session-block">
-          <h3>排队中的唤醒消息 · {detail.pending_messages.length}</h3>
-          <ul className="session-messages">
-            {detail.pending_messages.map((message) => (
-              <MessageLine key={message.message_id} message={message} botId={botId} />
-            ))}
-          </ul>
-        </div>
-      )}
-      {available.length > 0 && <AvailableTools names={available} titles={tools} />}
-    </section>
-  );
-}
+/* ---------- 轻量切换骨架占位（替代整屏 Spinner 跳闪） ---------- */
 
-/** 可用工具常有上百个，默认只露出前几行，避免摘要卡片被一整面标签撑满。 */
-const TOOL_PREVIEW = 18;
-function AvailableTools({ names, titles }: { names: string[]; titles: Map<string, string> }) {
-  const [expanded, setExpanded] = useState(false);
-  const shown = expanded ? names : names.slice(0, TOOL_PREVIEW);
-  const rest = names.length - shown.length;
+function SessionLoadingSkeleton() {
   return (
-    <div className="session-block">
-      <h3>
-        当前可用工具 <span className="count">{names.length}</span>
-      </h3>
-      <span className="chips">
-        {shown.map((name) => (
-          <span key={name} className="chip" title={name}>
-            {titles.get(name) ?? name}
-          </span>
-        ))}
-        {rest > 0 && (
-          <button type="button" className="chip chip-more" onClick={() => setExpanded(true)}>
-            <ChevronDown size={13} aria-hidden="true" />
-            其余 {rest} 个
-          </button>
-        )}
-        {expanded && names.length > TOOL_PREVIEW && (
-          <button type="button" className="chip chip-more" onClick={() => setExpanded(false)}>
-            <ChevronUp size={13} aria-hidden="true" />
-            收起
-          </button>
-        )}
-      </span>
+    <div className="session-skeleton" role="status" aria-label="正在加载会话内容">
+      <div className="skeleton-pill" />
+      <div className="skeleton-row">
+        <span className="skeleton-avatar" />
+        <div className="skeleton-bubble w-60" />
+      </div>
+      <div className="skeleton-row is-right">
+        <span className="skeleton-avatar" />
+        <div className="skeleton-bubble w-48" />
+      </div>
+      <div className="skeleton-trace" />
+      <div className="skeleton-row">
+        <span className="skeleton-avatar" />
+        <div className="skeleton-bubble w-72" />
+      </div>
     </div>
   );
 }
 
+function TelemetryBarSkeleton() {
+  return (
+    <div className="telemetry-bar telemetry-bar-skeleton" aria-hidden="true">
+      <span className="skeleton-bar-track" />
+      <span className="skeleton-chip" />
+      <span className="skeleton-chip w-short" />
+    </div>
+  );
+}
+
+/* ---------- 主会话详情页 ---------- */
+
 function SessionView({
   scopeKey,
   runtime,
+  multiBot,
   asideToggle,
+  refreshNonce,
 }: {
   scopeKey: string;
   runtime: RuntimeEnvelope | null;
+  multiBot: boolean;
   asideToggle?: ReactNode;
+  refreshNonce: number;
 }) {
   const groups = useGroupNames();
+  const catalog = useToolCatalog();
+  const [viewMode, setViewMode] = useState<TimelineViewMode>("full");
+  const [toolsDrawerOpen, setToolsDrawerOpen] = useState(false);
+
   const summary = runtime?.sessions.find((item) => item.scope_key === scopeKey);
   const preparing = runtime?.turns.some((turn) => turn.scope_key === scopeKey) ?? false;
   const runtimeSubs = useMemo(
@@ -1210,6 +2536,7 @@ function SessionView({
         `${item.subagent_id}:${item.state}:${item.step}:${item.updated_at}:${item.retry_count ?? 0}:${item.live_execution?.output_bytes ?? 0}`,
     )
     .join(",");
+
   const { detail, missing, error, refresh } = useSessionDetail(
     scopeKey,
     [
@@ -1220,14 +2547,17 @@ function SessionView({
       summary?.active_subagents,
       preparing,
       subSignal,
+      refreshNonce,
     ].join("|"),
   );
+
   const subagentsById = useMemo(() => {
     const map = new Map<string, SubagentSummary>();
     for (const item of runtimeSubs) map.set(item.subagent_id, item);
     for (const item of detail?.subagents ?? []) map.set(item.subagent_id, item);
     return map;
   }, [runtimeSubs, detail?.subagents]);
+
   const scope = parseScopeKey(scopeKey);
   const back = { to: "/sessions", label: "会话列表" };
   const title = scopeLabel(scopeKey, groups);
@@ -1241,97 +2571,134 @@ function SessionView({
       size="md"
     />
   );
-  if (!detail)
+
+  const headerSubtitle = scope && (
+    <span className="session-header-sub">
+      <span className="mono">{(scope.kind === "group" ? "群 " : "私聊 ") + scope.peer}</span>
+      <CopyButton text={scope.peer} label={scope.kind === "group" ? "复制群号" : "复制 QQ 号"} />
+      {multiBot && <span className="muted">· 机器人 {scope.bot}</span>}
+    </span>
+  );
+
+  if (!detail) {
+    const fallbackState = summary?.state ?? (preparing ? "running" : undefined);
     return (
-      <div className="detail">
-        <div className="detail-sticky">
-          <DetailHeader back={back} avatar={avatar} title={title} actions={asideToggle} />
-        </div>
-        <div className="detail-body">
-          {missing && preparing ? (
-            <EmptyState title="正在建立会话" compact>
-              首次唤醒正在读取历史，会话建立后会自动显示。
-            </EmptyState>
-          ) : missing ? (
-            <EmptyState
-              icon={CircleAlert}
-              title="这个会话没有保留的上下文"
-              action={<Button onClick={() => void navigate(settings)}>打开会话设置</Button>}
-            >
-              它可能还没有被唤醒、已被容量回收，或者 MyBot 重启过。
-            </EmptyState>
-          ) : error ? (
-            <EmptyState icon={CircleAlert} title="无法读取会话" action={<Button onClick={refresh}>重试</Button>}>
-              {error}
-            </EmptyState>
-          ) : (
-            <div className="page-center">
-              <Spinner label="正在读取会话…" />
-            </div>
-          )}
-        </div>
-      </div>
+      <DetailPane
+        className="session-detail-pane"
+        header={
+          <DetailHeader
+            back={back}
+            avatar={avatar}
+            title={title}
+            subtitle={headerSubtitle}
+            badges={
+              fallbackState && (
+                <Badge tone={stateTone(fallbackState)}>{turnState(fallbackState).text}</Badge>
+              )
+            }
+            actions={asideToggle}
+          />
+        }
+        pinned={!missing && !error ? <TelemetryBarSkeleton /> : undefined}
+      >
+        {missing && preparing ? (
+          <EmptyState title="正在建立会话" compact>
+            首次唤醒正在读取历史，会话建立后会自动显示。
+          </EmptyState>
+        ) : missing ? (
+          <EmptyState
+            icon={CircleAlert}
+            title="这个会话没有保留的上下文"
+            action={<Button onClick={() => void navigate(settings)}>打开会话设置</Button>}
+          >
+            它可能还没有被唤醒、已被容量回收，或者 MyBot 重启过。
+          </EmptyState>
+        ) : error ? (
+          <EmptyState icon={CircleAlert} title="无法读取会话" action={<Button onClick={refresh}>重试</Button>}>
+            {error}
+          </EmptyState>
+        ) : (
+          <SessionLoadingSkeleton />
+        )}
+      </DetailPane>
     );
+  }
+
   const busy = isBusy(detail.state);
   const activeSubs = detail.active_subagents ?? 0;
   const needStop = busy || activeSubs > 0;
+  const lastPendingId = detail.pending_messages.at(-1)?.message_id ?? "";
+  const timelineMarker = `${detail.session_id}:${detail.version}:${detail.pending_messages.length}:${lastPendingId}`;
+
+  const menuItems: MenuItem[] = [
+    {
+      label: "会话设置",
+      icon: SlidersHorizontal,
+      onSelect: () => void navigate(settings),
+    },
+    {
+      label: needStop ? "停止并重置上下文" : "重置上下文",
+      icon: RotateCcw,
+      danger: true,
+      disabled: detail.cleared && !needStop,
+      onSelect: () => {
+        void resetSession(scopeKey, busy, activeSubs).then(() => refresh());
+      },
+    },
+  ];
+
   return (
-    <div className="detail">
-      <div className="detail-sticky">
-        <DetailHeader
-          back={back}
-          avatar={avatar}
-          title={title}
-          badges={
-            <>
-              <Badge tone={stateTone(detail.state)}>{turnState(detail.state).text}</Badge>
-              {activeSubs > 0 && <Badge tone="accent">{activeSubs} 个子代理运行中</Badge>}
-              {detail.cleared && <Badge>已重置</Badge>}
-            </>
-          }
-          subtitle={
-            scope && (
-              <span className="row wrap">
-                <span className="mono">{(scope.kind === "group" ? "群 " : "私聊 ") + scope.peer}</span>
-                <CopyButton text={scope.peer} label={scope.kind === "group" ? "复制群号" : "复制 QQ 号"} />
-                <span className="muted">机器人 {scope.bot}</span>
-                {detail.model && <span className="muted">模型 {detail.model}</span>}
-              </span>
-            )
-          }
-          actions={
-            <>
-              {busy && (
-                <Button
-                  icon={CircleStop}
-                  onClick={async () => {
-                    await stopTurn(scopeKey);
-                    refresh();
-                  }}
-                >
-                  停止本轮
-                </Button>
-              )}
-              <Button
-                variant="danger-ghost"
-                icon={RotateCcw}
-                disabled={detail.cleared && !needStop}
-                onClick={async () => {
-                  await resetSession(scopeKey, busy, activeSubs);
-                  refresh();
-                }}
-              >
-                {needStop ? "停止并重置" : "重置上下文"}
-              </Button>
-              <Button icon={SlidersHorizontal} onClick={() => void navigate(settings)}>
-                会话设置
-              </Button>
-              {asideToggle}
-            </>
-          }
-        />
-      </div>
-      <div className="detail-body">
+    <>
+      <DetailPane
+        className="session-detail-pane"
+        header={
+          <DetailHeader
+            back={back}
+            avatar={avatar}
+            title={title}
+            subtitle={headerSubtitle}
+            badges={
+              <>
+                <Badge tone={stateTone(detail.state)}>{turnState(detail.state).text}</Badge>
+                {activeSubs > 0 && <Badge tone="accent">{activeSubs} 子代理</Badge>}
+                {detail.cleared && <Badge>已重置</Badge>}
+              </>
+            }
+            actions={
+              <>
+                {busy && (
+                  <InlineStopButton
+                    label="停止本轮"
+                    confirmLabel="确认停止"
+                    onConfirm={async () => {
+                      await stopTurn(scopeKey, { skipConfirm: true });
+                      refresh();
+                    }}
+                  />
+                )}
+                {asideToggle}
+                <Menu items={menuItems} label="会话更多操作" />
+              </>
+            }
+          />
+        }
+        pinned={
+          <ContextTelemetryBar
+            mode="session"
+            context={detail.context}
+            model={detail.model}
+            viewMode={viewMode}
+            onViewModeChange={setViewMode}
+            turns={detail.turns}
+            retainedBytes={detail.retained_bytes}
+            updatedAt={detail.updated_at}
+            lastOutcome={detail.last_outcome}
+            availableToolsCount={detail.available_tools.length}
+            onOpenTools={() => setToolsDrawerOpen(true)}
+            toolTitles={catalog.titles}
+          />
+        }
+      >
         {detail.cleared && (
           <Banner tone="accent" icon={RotateCcw}>
             上下文已重置，下次唤醒时将重新建立。
@@ -1342,11 +2709,10 @@ function SessionView({
             刷新失败：{error}。下面是上次读取的内容。
           </p>
         )}
-        <SessionSummary detail={detail} botId={botId} />
         <Timeline
           entries={detail.entries ?? []}
           sessionKey={scopeKey + ":" + detail.session_id}
-          marker={detail.session_id + ":" + detail.version}
+          marker={timelineMarker}
           active={busy}
           cleared={detail.cleared}
           botId={botId}
@@ -1354,220 +2720,26 @@ function SessionView({
           subagentsById={subagentsById}
           onSubagentChanged={refresh}
           onRefresh={refresh}
+          viewMode={viewMode}
+          onResetViewMode={() => setViewMode("full")}
+          pendingMessages={detail.pending_messages}
         />
-      </div>
-    </div>
+      </DetailPane>
+
+      <AvailableToolsDrawer
+        open={toolsDrawerOpen}
+        onClose={() => setToolsDrawerOpen(false)}
+        names={detail.available_tools}
+        catalog={catalog}
+        settingsRoute={settings}
+      />
+    </>
   );
 }
 
-function LiveExecutionBlock({ live }: { live: LiveExecution }) {
-  const queued = live.state === "queued";
-  return (
-    <div className="session-block">
-      <h3>
-        <Terminal size={14} aria-hidden="true" />
-        <span>实时工作区命令</span>
-        <Badge tone={queued ? "warning" : "accent"}>{queued ? "等待执行槽位" : "运行中"}</Badge>
-        <span className="tiny muted num">
-          已耗时 {formatDuration(live.elapsed_seconds)}
-          {!queued && ` · 已输出 ${formatBytes(live.output_bytes)}`}
-          {live.cwd ? ` · 目录 ${live.cwd}` : ""}
-        </span>
-      </h3>
-      <div className="live-exec-box">
-        <code className="live-exec-cmd">{live.command_preview}</code>
-        {!queued && (
-          <pre className="entry-pre live-exec-tail">{live.output_tail || "（尚无输出）"}</pre>
-        )}
-      </div>
-    </div>
-  );
-}
+/* ---------- 子代理底部固定输入栏（独立于滚动区） ---------- */
 
-function SubagentSummaryCard({
-  detail,
-  scopeKey,
-  childrenSubagents,
-}: {
-  detail: SubagentDetail;
-  scopeKey: string;
-  childrenSubagents: SubagentSummary[];
-}) {
-  const context = detail.context;
-  const max = context.max_tokens ?? 0;
-  const used = context.input_tokens ?? 0;
-  const executing = isSubagentExecuting(detail.state);
-  const retryTotal = detail.retry_count ?? context.retry_count ?? 0;
-  const consecRetries = detail.consecutive_retries ?? 0;
-  const hasCumulativeHit =
-    typeof context.prompt_tokens_total === "number" && context.prompt_tokens_total > 0;
-  const hitRatio = hasCumulativeHit
-    ? Math.min(
-        100,
-        Math.max(
-          0,
-          Math.round(
-            (typeof context.cache_hit_rate === "number"
-              ? context.cache_hit_rate
-              : (context.cached_tokens_total ?? 0) / context.prompt_tokens_total!) * 100,
-          ),
-        ),
-      )
-    : context.input_tokens && context.input_tokens > 0 && typeof context.cached_tokens === "number"
-      ? Math.min(100, Math.max(0, Math.round((context.cached_tokens / context.input_tokens) * 100)))
-      : null;
-  const warn =
-    typeof context.trigger_tokens === "number" && context.trigger_tokens > 0
-      ? used >= context.trigger_tokens
-      : max > 0 && used / max >= 0.8;
-  return (
-    <section className="card session-overview">
-      {max > 0 && (
-        <div className="session-meter">
-          <Meter
-            label="子代理上下文用量"
-            value={used}
-            max={max}
-            marker={context.trigger_tokens}
-            tone={warn ? "warning" : "accent"}
-          />
-          <span className="tiny muted num">
-            上下文 {formatNumber(used)} / {formatNumber(max)} token
-            {context.conversation_tokens !== undefined && context.tools_tokens !== undefined
-              ? `（对话 ${formatNumber(context.conversation_tokens)} + 工具 ${formatNumber(context.tools_tokens)}）`
-              : ""}
-            {context.cached_tokens ? ` · 本次命中缓存 ${formatNumber(context.cached_tokens)}` : ""}
-            {context.reasoning_tokens ? ` · 推理 ${formatNumber(context.reasoning_tokens)}` : ""}
-            {context.epoch && context.epoch > 1 ? ` · Epoch ${context.epoch}` : ""}
-            {context.usage_source ? " · " + (usageSources[context.usage_source] ?? context.usage_source) : ""}
-          </span>
-        </div>
-      )}
-      <dl className="session-stats">
-        <div>
-          <dt>步数进度</dt>
-          <dd className="num">
-            {detail.max_steps > 0 ? `${detail.step} / ${detail.max_steps} 步` : `${detail.step} 步（不提醒）`}
-            {detail.total_steps > detail.step && (
-              <span className="stat-note">累计 {detail.total_steps} 步</span>
-            )}
-            {executing && detail.step_notice_sent && (
-              <span className="stat-note">已达提醒阈值</span>
-            )}
-          </dd>
-        </div>
-        <div>
-          <dt>运行时长</dt>
-          <dd className="num">
-            {formatDuration(detail.elapsed_seconds)}
-            {executing && detail.idle_seconds >= 5 && (
-              <span className="stat-note">静默 {formatDuration(detail.idle_seconds)}</span>
-            )}
-            {executing && detail.timeout_notice_sent && (
-              <span className="stat-note">已超提醒阈值</span>
-            )}
-          </dd>
-        </div>
-        <div>
-          <dt>{executing ? "当前执行" : "最近工具"}</dt>
-          <dd className="mono">{executing ? detail.current_tool || "模型推理中" : detail.last_tool || "—"}</dd>
-        </div>
-        <div>
-          <dt>模型请求</dt>
-          <dd className="num">
-            {context.model_request_count ?? 0} 次
-            {(context.compaction_request_count ?? 0) + retryTotal > 0 && (
-              <span className="stat-note">
-                压缩 {context.compaction_request_count ?? 0} · 重试 {retryTotal}
-                {consecRetries > 0 ? `（连续 ${consecRetries}）` : ""}
-              </span>
-            )}
-          </dd>
-        </div>
-        <div>
-          <dt>上下文瘦身 / 压缩</dt>
-          <dd className="num">
-            {context.compactions ?? 0} 次摘要
-            {((context.prunes ?? 0) > 0 || (context.spill_count ?? 0) > 0) && (
-              <span className="stat-note">
-                冷瘦身 {context.prunes ?? 0} · 溢写 {context.spill_count ?? 0}
-              </span>
-            )}
-          </dd>
-        </div>
-        {hitRatio !== null && (
-          <div>
-            <dt>{hasCumulativeHit ? "累计缓存命中率" : "本次缓存命中率"}</dt>
-            <dd className="num">{hitRatio}%</dd>
-          </div>
-        )}
-        {detail.depth > 0 && (
-          <div>
-            <dt>嵌套层级</dt>
-            <dd className="num">第 {detail.depth} 层</dd>
-          </div>
-        )}
-      </dl>
-      {detail.live_execution && <LiveExecutionBlock live={detail.live_execution} />}
-      {childrenSubagents.length > 0 && (
-        <div className="session-block">
-          <h3>
-            下级子代理 <span className="count">{childrenSubagents.length}</span>
-          </h3>
-          <div className="subagent-children-list">
-            {childrenSubagents.map((child) => {
-              const cst = subagentState(child.state);
-              const href = subagentRoute(scopeKey, child.subagent_id);
-              return (
-                <a
-                  key={child.subagent_id}
-                  href={href}
-                  onClick={linkHandler(href)}
-                  className="subagent-child-chip"
-                >
-                  <StatusDot tone={cst.tone} />
-                  <span className="truncate">{child.title}</span>
-                  <span className="tiny muted num">
-                    {formatSubagentSteps(child.step, child.max_steps)}
-                  </span>
-                </a>
-              );
-            })}
-          </div>
-        </div>
-      )}
-      {detail.generated_ids.length > 0 && (
-        <div className="session-block">
-          <h3>
-            已回传生成媒体 <span className="count">{detail.generated_ids.length}</span>
-          </h3>
-          <span className="chips">
-            {detail.generated_ids.map((gid) => (
-              <span key={gid} className="chip mono">
-                {gid}
-              </span>
-            ))}
-          </span>
-        </div>
-      )}
-      {detail.queued_steers.length > 0 && (
-        <div className="session-block">
-          <h3>待注入的纠偏指令 · {detail.queued_steers.length}</h3>
-          <div className="subagent-steer-list">
-            {detail.queued_steers.map((item, idx) => (
-              <div key={idx} className="subagent-steer-item">
-                <span className="qq-role-tag">{item.source}</span>
-                <p className="entry-text">{item.text}</p>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-    </section>
-  );
-}
-
-function SubagentControlCard({
+function SubagentComposerBar({
   detail,
   onSubmitted,
 }: {
@@ -1578,6 +2750,14 @@ function SubagentControlCard({
   const [message, setMessage] = useState("");
   const [extraStepsText, setExtraStepsText] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  useLayoutEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = Math.min(132, Math.max(34, el.scrollHeight)) + "px";
+  }, [message]);
 
   if (!active && !detail.can_resume) return null;
 
@@ -1607,77 +2787,86 @@ function SubagentControlCard({
     }
   };
 
+  const modKey = modKeyLabel();
+
   return (
-    <section className="card subagent-control">
-      <div className="subagent-control-head">
-        <h3>{active ? "发送纠偏 / 补充指令" : "在原上下文中续跑子代理"}</h3>
-        <span className="tiny muted">
-          {active
-            ? "将在当前工具批结束后自然注入，用于纠正方向或补充约束（Ctrl+Enter 发送）"
-            : "保留子代理已有历史与缓存，按新指令继续执行并自动汇报（Ctrl+Enter 发送）"}
-        </span>
-      </div>
-      <textarea
-        className="subagent-control-input"
-        rows={3}
-        value={message}
-        disabled={submitting}
-        placeholder={
-          active
-            ? "输入补充要求或纠偏说明，当前工具执行完成后立即注入…"
-            : "输入续跑任务说明，将在原上下文中继续处理…"
-        }
-        onChange={(event) => setMessage(event.target.value)}
-        onKeyDown={(event) => {
-          if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
-            event.preventDefault();
-            void submit();
+    <div className="subagent-composer" role="region" aria-label={active ? "发送纠偏指令" : "续跑子代理"}>
+      <div className="subagent-composer-inner">
+        <textarea
+          ref={textareaRef}
+          className="subagent-composer-input"
+          rows={1}
+          value={message}
+          disabled={submitting}
+          placeholder={
+            active
+              ? "输入纠偏或补充要求，当前工具批结束后注入…"
+              : "输入续跑指令，保留原上下文继续执行…"
           }
-        }}
-      />
-      <div className="subagent-control-foot">
-        {!active && (
-          <label className="subagent-steps-field tiny muted">
-            <span>续跑步数提醒</span>
-            <input
-              type="number"
-              min={0}
-              max={10000}
-              placeholder="沿用默认"
-              value={extraStepsText}
-              disabled={submitting}
-              onChange={(event) => setExtraStepsText(event.target.value)}
-            />
-          </label>
-        )}
-        <span className="grow" />
-        <Button
-          variant="primary"
-          size="sm"
-          icon={active ? Send : Play}
-          loading={submitting}
-          disabled={!message.trim()}
-          onClick={() => void submit()}
-        >
-          {active ? "发送纠偏" : "续跑子代理"}
-        </Button>
+          aria-label={active ? "纠偏指令" : "续跑指令"}
+          onChange={(event) => setMessage(event.target.value)}
+          onKeyDown={(event) => {
+            if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+              event.preventDefault();
+              void submit();
+            }
+          }}
+        />
+        <div className="subagent-composer-controls">
+          {!active && (
+            <Tooltip content="续跑步数提醒：留空沿用默认，填 0 表示无步数上限" side="top">
+              <label className="subagent-composer-steps tiny muted">
+                <span>步数</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={10000}
+                  placeholder="默认"
+                  value={extraStepsText}
+                  disabled={submitting}
+                  onChange={(event) => setExtraStepsText(event.target.value)}
+                />
+              </label>
+            </Tooltip>
+          )}
+          <span className="subagent-composer-hint tiny muted">
+            <Kbd>{modKey}+Enter</Kbd>
+          </span>
+          <Button
+            variant="primary"
+            size="sm"
+            icon={active ? Send : Play}
+            loading={submitting}
+            disabled={!message.trim()}
+            onClick={() => void submit()}
+          >
+            {active ? "发送纠偏" : "续跑"}
+          </Button>
+        </div>
       </div>
-    </section>
+    </div>
   );
 }
+
+/* ---------- 子代理详情页 ---------- */
 
 function SubagentView({
   scopeKey,
   subagentId,
   runtime,
   asideToggle,
+  refreshNonce,
 }: {
   scopeKey: string;
   subagentId: string;
   runtime: RuntimeEnvelope | null;
   asideToggle?: ReactNode;
+  refreshNonce: number;
 }) {
   const groups = useGroupNames();
+  const { titles: toolTitles } = useToolCatalog();
+  const [viewMode, setViewMode] = useState<TimelineViewMode>("full");
+
   const summary = runtime?.subagents?.find((item) => item.subagent_id === subagentId);
   const { detail, missing, error, refresh } = useSubagentDetail(
     subagentId,
@@ -1690,10 +2879,12 @@ function SubagentView({
       summary?.consecutive_retries,
       summary?.current_tool,
       summary?.live_execution?.output_bytes,
+      refreshNonce,
     ].join("|"),
   );
-  const scope = parseScopeKey(detail?.scope_key ?? scopeKey);
+
   const effectiveScopeKey = detail?.scope_key ?? scopeKey;
+  const scope = parseScopeKey(effectiveScopeKey);
   const scopeSubagents = useMemo(
     () => (runtime?.subagents ?? []).filter((item) => item.scope_key === effectiveScopeKey),
     [runtime?.subagents, effectiveScopeKey],
@@ -1706,125 +2897,149 @@ function SubagentView({
     () => scopeSubagents.filter((item) => item.parent_subagent_id === subagentId),
     [scopeSubagents, subagentId],
   );
+
   const parentTitle = scopeLabel(effectiveScopeKey, groups);
-  const back = { to: sessionRoute(effectiveScopeKey), label: parentTitle };
+  const mainHref = sessionRoute(effectiveScopeKey);
+  const back = { to: mainHref, label: parentTitle };
   const botId = scope?.bot ?? "";
   const st = subagentState(detail?.state ?? summary?.state);
   const active = isSubagentActive(detail?.state ?? summary?.state);
-  const avatar = <QQAvatar kind="icon" icon={Bot} name={detail?.title ?? subagentId} size="md" tone={st.tone} />;
+  const avatar = (
+    <QQAvatar
+      kind="icon"
+      icon={Bot}
+      name={detail?.title ?? summary?.title ?? subagentId}
+      size="md"
+      tone={st.tone}
+    />
+  );
 
-  if (!detail)
+  const parentSubId = detail?.parent_subagent_id ?? summary?.parent_subagent_id ?? "";
+  const parentSub = parentSubId ? subagentsById.get(parentSubId) : undefined;
+  const parentSubHref = parentSubId ? subagentRoute(effectiveScopeKey, parentSubId) : "";
+
+  const breadcrumbSubtitle = (
+    <nav className="subagent-breadcrumb" aria-label="子代理所属路径">
+      <a href={mainHref} onClick={linkHandler(mainHref)} className="subagent-crumb-link truncate">
+        {parentTitle}
+      </a>
+      {parentSubId && (
+        <>
+          <ChevronRight size={12} className="muted" aria-hidden="true" />
+          {parentSub ? (
+            <a
+              href={parentSubHref}
+              onClick={linkHandler(parentSubHref)}
+              className="subagent-crumb-link truncate"
+            >
+              {parentSub.title}
+            </a>
+          ) : (
+            <span className="mono muted">{parentSubId}</span>
+          )}
+        </>
+      )}
+      <span className="muted">·</span>
+      <span className="mono muted">{detail?.subagent_id ?? subagentId}</span>
+      <CopyButton text={detail?.subagent_id ?? subagentId} label="复制子代理 ID" />
+    </nav>
+  );
+
+  if (!detail) {
     return (
-      <div className="detail">
-        <div className="detail-sticky">
+      <DetailPane
+        className="session-detail-pane"
+        header={
           <DetailHeader
             back={back}
             avatar={avatar}
             title={summary?.title ?? subagentId}
+            subtitle={breadcrumbSubtitle}
+            badges={summary && <Badge tone={st.tone}>{st.text}</Badge>}
             actions={asideToggle}
           />
-        </div>
-        <div className="detail-body">
-          {missing ? (
-            <EmptyState
-              icon={CircleAlert}
-              title="这个子代理记录不存在或已被回收"
-              action={<Button onClick={() => void navigate(sessionRoute(effectiveScopeKey))}>返回主会话</Button>}
-            >
-              子代理仅保留在有界运行内存中；主会话重置、记录淘汰或 MyBot 重启后会清空。
-            </EmptyState>
-          ) : error ? (
-            <EmptyState icon={CircleAlert} title="无法读取子代理详情" action={<Button onClick={refresh}>重试</Button>}>
-              {error}
-            </EmptyState>
-          ) : (
-            <div className="page-center">
-              <Spinner label="正在读取子代理会话…" />
-            </div>
-          )}
-        </div>
-      </div>
+        }
+        pinned={!missing && !error ? <TelemetryBarSkeleton /> : undefined}
+      >
+        {missing ? (
+          <EmptyState
+            icon={CircleAlert}
+            title="这个子代理记录不存在或已被回收"
+            action={<Button onClick={() => void navigate(mainHref)}>返回主会话</Button>}
+          >
+            子代理仅保留在有界运行内存中；主会话重置、记录淘汰或 MyBot 重启后会清空。
+          </EmptyState>
+        ) : error ? (
+          <EmptyState icon={CircleAlert} title="无法读取子代理详情" action={<Button onClick={refresh}>重试</Button>}>
+            {error}
+          </EmptyState>
+        ) : (
+          <SessionLoadingSkeleton />
+        )}
+      </DetailPane>
     );
+  }
 
   const retryCount = detail.retry_count ?? 0;
   const consecRetries = detail.consecutive_retries ?? 0;
   const showRequestErrorBanner =
     Boolean(detail.last_request_error) &&
     (!detail.error || !detail.error.includes(detail.last_request_error ?? ""));
-  const parentSub = detail.parent_subagent_id
-    ? subagentsById.get(detail.parent_subagent_id)
-    : undefined;
-  const parentSubHref = detail.parent_subagent_id
-    ? subagentRoute(effectiveScopeKey, detail.parent_subagent_id)
-    : "";
+  const hasReport = Boolean(detail.report?.trim());
+  const hasAuxiliary = childrenSubagents.length > 0 || detail.generated_ids.length > 0;
+  const timelineMarker = `${detail.subagent_id}:${detail.version}:${detail.queued_steers.length}:${detail.live_execution?.execution_id ?? ""}:${detail.live_execution?.state ?? ""}`;
 
   return (
-    <div className="detail">
-      <div className="detail-sticky">
-        <DetailHeader
-          back={back}
-          avatar={avatar}
-          title={detail.title}
-          badges={
-            <>
-              <Badge tone={st.tone}>{st.text}</Badge>
-              {isSubagentExecuting(detail.state) && detail.timeout_notice_sent && (
-                <Badge tone="warning">超时已提醒</Badge>
-              )}
-              {isSubagentExecuting(detail.state) && detail.step_notice_sent && (
-                <Badge tone="warning">步数已提醒</Badge>
-              )}
-              {detail.depth > 0 && <Badge>{`L${detail.depth}`}</Badge>}
-              {(consecRetries > 0 || retryCount > 0) && (
-                <Badge tone="warning">
-                  {consecRetries > 0 ? `连续重试 ${consecRetries}` : `模型重试 ${retryCount} 次`}
-                </Badge>
-              )}
-              <Badge>{formatSubagentSteps(detail.step, detail.max_steps)}</Badge>
-            </>
-          }
-          subtitle={
-            <span className="row wrap">
-              <span className="mono">{detail.subagent_id}</span>
-              <CopyButton text={detail.subagent_id} label="复制子代理 ID" />
-              {detail.parent_subagent_id && (
-                <span className="muted row">
-                  <CornerDownRight size={12} aria-hidden="true" />
-                  上级{" "}
-                  {parentSub ? (
-                    <a href={parentSubHref} onClick={linkHandler(parentSubHref)}>
-                      {parentSub.title}
-                    </a>
-                  ) : (
-                    <span className="mono">{detail.parent_subagent_id}</span>
-                  )}
-                </span>
-              )}
-              <span className="muted">所属 {parentTitle}</span>
-              {detail.model && <span className="muted">模型 {detail.model}</span>}
-            </span>
-          }
-          actions={
-            <>
-              {active && (
-                <Button
-                  variant="danger-ghost"
-                  icon={CircleStop}
-                  onClick={async () => {
-                    await stopSubagent(detail.subagent_id, detail.title);
-                    refresh();
-                  }}
-                >
-                  停止子代理
-                </Button>
-              )}
-              <Button onClick={() => void navigate(sessionRoute(effectiveScopeKey))}>返回主会话</Button>
-              {asideToggle}
-            </>
-          }
-        />
-      </div>
-      <div className="detail-body">
+    <div className="subagent-detail-shell">
+      <DetailPane
+        className="session-detail-pane"
+        header={
+          <DetailHeader
+            back={back}
+            avatar={avatar}
+            title={detail.title}
+            subtitle={breadcrumbSubtitle}
+            badges={
+              <>
+                <Badge tone={st.tone}>{st.text}</Badge>
+                {isSubagentExecuting(detail.state) && detail.timeout_notice_sent && (
+                  <Badge tone="warning">超时提醒</Badge>
+                )}
+                {isSubagentExecuting(detail.state) && detail.step_notice_sent && (
+                  <Badge tone="warning">步数提醒</Badge>
+                )}
+                {detail.depth > 0 && <Badge>{`L${detail.depth}`}</Badge>}
+              </>
+            }
+            actions={
+              <>
+                {active && (
+                  <InlineStopButton
+                    label="停止子代理"
+                    confirmLabel="确认停止"
+                    onConfirm={async () => {
+                      await stopSubagent(detail.subagent_id, detail.title, { skipConfirm: true });
+                      refresh();
+                    }}
+                  />
+                )}
+                {asideToggle}
+              </>
+            }
+          />
+        }
+        pinned={
+          <ContextTelemetryBar
+            mode="subagent"
+            context={detail.context}
+            model={detail.model}
+            viewMode={viewMode}
+            onViewModeChange={setViewMode}
+            subagent={detail}
+            toolTitles={toolTitles}
+          />
+        }
+      >
         {detail.error && (
           <Banner tone={detail.state === "failed" ? "danger" : "warning"} icon={CircleAlert}>
             {detail.error}
@@ -1841,75 +3056,137 @@ function SubagentView({
             刷新失败：{error}。下面是上次读取的内容。
           </p>
         )}
-        <SubagentSummaryCard
-          detail={detail}
-          scopeKey={effectiveScopeKey}
-          childrenSubagents={childrenSubagents}
-        />
-        <SubagentControlCard detail={detail} onSubmitted={refresh} />
+
+        {hasReport && (
+          <Disclosure
+            variant="card"
+            defaultOpen={!active}
+            className="subagent-report-card"
+            summary={
+              <span className="fold-summary">
+                <FileText size={14} className="subagent-report-icon" aria-hidden="true" />
+                <span className="subagent-report-title">最终汇报</span>
+                <span className="tiny muted num">
+                  {formatNumber(detail.report.length)} 字
+                </span>
+              </span>
+            }
+            actions={<CopyButton text={detail.report} label="复制汇报正文" />}
+          >
+            <p className="entry-text">{detail.report}</p>
+          </Disclosure>
+        )}
+
+        {hasAuxiliary && (
+          <div className="subagent-aux-strip">
+            {childrenSubagents.length > 0 && (
+              <div className="subagent-aux-group">
+                <span className="tiny muted nowrap">下级子代理</span>
+                <div className="subagent-children-list">
+                  {childrenSubagents.map((child) => {
+                    const cst = subagentState(child.state);
+                    const href = subagentRoute(effectiveScopeKey, child.subagent_id);
+                    return (
+                      <a
+                        key={child.subagent_id}
+                        href={href}
+                        onClick={linkHandler(href)}
+                        className="subagent-child-chip"
+                      >
+                        <StatusDot tone={cst.tone} />
+                        <span className="truncate">{child.title}</span>
+                        <span className="tiny muted num">
+                          {formatSubagentSteps(child.step, child.max_steps)}
+                        </span>
+                      </a>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+            {detail.generated_ids.length > 0 && (
+              <div className="subagent-aux-group">
+                <span className="tiny muted nowrap">生成媒体</span>
+                <span className="chips">
+                  {detail.generated_ids.map((gid) => (
+                    <span key={gid} className="chip mono">
+                      {gid}
+                    </span>
+                  ))}
+                </span>
+              </div>
+            )}
+          </div>
+        )}
+
         <Timeline
           entries={detail.entries ?? []}
           sessionKey={"subagent:" + detail.subagent_id}
-          marker={detail.subagent_id + ":" + detail.version}
+          marker={timelineMarker}
+          liveBytes={detail.live_execution?.output_bytes ?? 0}
           active={active}
           botId={botId}
           scopeKey={effectiveScopeKey}
           subagentsById={subagentsById}
           onSubagentChanged={refresh}
           onRefresh={refresh}
+          viewMode={viewMode}
+          onResetViewMode={() => setViewMode("full")}
+          isSubagent
+          liveExecution={detail.live_execution ?? null}
+          queuedSteers={detail.queued_steers}
           title="子代理会话轨迹"
           emptyTitle="还没有执行记录"
           emptyDetail="子代理启动后，任务输入、每步工具调用、纠偏指令与汇报会实时显示在这里。"
         />
-      </div>
+      </DetailPane>
+
+      <SubagentComposerBar detail={detail} onSubmitted={refresh} />
     </div>
   );
 }
 
-const ASIDE_PREF_KEY = "mybot:sessions-aside-open";
-
-function readAsidePref(): boolean {
-  try {
-    return window.localStorage.getItem(ASIDE_PREF_KEY) !== "0";
-  } catch {
-    return true;
-  }
-}
+/* ---------- 实时会话主页面 ---------- */
 
 export function SessionsPage({ route }: { route: SessionsRoute }) {
   const runtime = useResource(runtimeResource, 3000);
   const rows = useMemo(() => rowsOf(runtime.data), [runtime.data]);
   const isMobile = useMediaQuery("(max-width: 767px)");
   const isWideDesktop = useMediaQuery("(min-width: 1180px)");
-  const [desktopAsideOpen, setDesktopAsideOpen] = useState(readAsidePref);
-  const [drawerAsideOpen, setDrawerAsideOpen] = useState(false);
 
+  const scopeSubagents = useMemo(
+    () =>
+      route.key
+        ? (runtime.data?.subagents ?? []).filter((item) => item.scope_key === route.key)
+        : [],
+    [runtime.data?.subagents, route.key],
+  );
+  const asideActiveCount = scopeSubagents.filter((item) => isSubagentActive(item.state)).length;
+
+  // 智能默认态：未手动钉住时，有子代理或正在看子代理详情则自动展开；无子代理默认收起释放 344px。
+  const autoAsideOpen = Boolean(route.subagent) || scopeSubagents.length > 0;
+  const [desktopOverride, setDesktopOverride] = useState<boolean | null>(null);
+  const [drawerAsideOpen, setDrawerAsideOpen] = useState(false);
+  const [subagentChangeNonce, setSubagentChangeNonce] = useState(0);
+
+  useEffect(() => {
+    setDesktopOverride(null);
+  }, [route.key]);
+
+  const desktopAsideOpen = desktopOverride ?? autoAsideOpen;
   const asideOpen = isWideDesktop ? desktopAsideOpen : drawerAsideOpen;
 
   const toggleAside = useCallback(() => {
     if (isWideDesktop) {
-      setDesktopAsideOpen((current) => {
-        const next = !current;
-        try {
-          window.localStorage.setItem(ASIDE_PREF_KEY, next ? "1" : "0");
-        } catch {
-          /* 忽略本地存储不可用 */
-        }
-        return next;
-      });
+      setDesktopOverride((current) => !(current ?? autoAsideOpen));
     } else {
       setDrawerAsideOpen((current) => !current);
     }
-  }, [isWideDesktop]);
+  }, [isWideDesktop, autoAsideOpen]);
 
   const closeAside = useCallback(() => {
     if (isWideDesktop) {
-      setDesktopAsideOpen(false);
-      try {
-        window.localStorage.setItem(ASIDE_PREF_KEY, "0");
-      } catch {
-        /* 忽略本地存储不可用 */
-      }
+      setDesktopOverride(false);
     } else {
       setDrawerAsideOpen(false);
     }
@@ -1918,6 +3195,10 @@ export function SessionsPage({ route }: { route: SessionsRoute }) {
   const closeOverlayOnNavigate = useCallback(() => {
     if (!isWideDesktop) setDrawerAsideOpen(false);
   }, [isWideDesktop]);
+
+  const notifySubagentChanged = useCallback(() => {
+    setSubagentChangeNonce((n) => n + 1);
+  }, []);
 
   useEffect(() => {
     if (isWideDesktop) setDrawerAsideOpen(false);
@@ -1936,17 +3217,16 @@ export function SessionsPage({ route }: { route: SessionsRoute }) {
   }, [isWideDesktop, drawerAsideOpen]);
 
   useEffect(() => {
-    // 桌面分栏打开会话页时，自动选中并展示最新会话。
     if (!isMobile && !route.key && rows.length > 0) {
       void navigate(sessionRoute(rows[0].key), { replace: true });
     }
   }, [isMobile, route.key, rows]);
 
-  const scopeSubagents = useMemo(
-    () => (route.key ? (runtime.data?.subagents ?? []).filter((item) => item.scope_key === route.key) : []),
-    [runtime.data?.subagents, route.key],
-  );
-  const asideActiveCount = scopeSubagents.filter((item) => isSubagentActive(item.state)).length;
+  const multiBot = useMemo(() => {
+    const bots = new Set(rows.map((row) => parseScopeKey(row.key)?.bot).filter(Boolean));
+    return bots.size > 1;
+  }, [rows]);
+
   const asideToggle = route.key ? (
     <SubagentRailToggle
       open={asideOpen}
@@ -1975,6 +3255,7 @@ export function SessionsPage({ route }: { route: SessionsRoute }) {
             docked={isWideDesktop}
             onClose={closeAside}
             onNavigate={closeOverlayOnNavigate}
+            onSubagentChanged={notifySubagentChanged}
           />
         ) : undefined
       }
@@ -1986,33 +3267,35 @@ export function SessionsPage({ route }: { route: SessionsRoute }) {
           subagentId={route.subagent}
           runtime={runtime.data}
           asideToggle={asideToggle}
+          refreshNonce={subagentChangeNonce}
         />
       ) : route.key ? (
         <SessionView
           key={route.key}
           scopeKey={route.key}
           runtime={runtime.data}
+          multiBot={multiBot}
           asideToggle={asideToggle}
+          refreshNonce={subagentChangeNonce}
         />
       ) : (
-        <div className="detail">
-          <div className="detail-sticky">
+        <DetailPane
+          header={
             <DetailHeader
-              title="会话上下文"
+              title="实时会话"
               subtitle="查看各会话当前保留在内存中的对话上下文、工具调用与后台子代理记录"
             />
-          </div>
-          <div className="detail-body">
-            {runtime.error && !runtime.data && (
-              <p className="danger-text small" role="alert">
-                无法读取运行状态：{runtime.error}
-              </p>
-            )}
-            <EmptyState icon={ScrollText} title="选择一个会话">
-              查看它保留的上下文：唤醒消息、模型正文、工具调用与结果、后台子代理与压缩摘要。
-            </EmptyState>
-          </div>
-        </div>
+          }
+        >
+          {runtime.error && !runtime.data && (
+            <p className="danger-text small" role="alert">
+              无法读取运行状态：{runtime.error}
+            </p>
+          )}
+          <EmptyState icon={ScrollText} title="选择一个会话">
+            查看它保留的上下文：唤醒消息、模型正文、工具调用与结果、后台子代理与压缩摘要。
+          </EmptyState>
+        </DetailPane>
       )}
     </MasterDetail>
   );

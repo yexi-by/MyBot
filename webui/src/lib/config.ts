@@ -13,8 +13,8 @@ import type {
 import { fieldLabel, validateClient } from "../schema/fields";
 
 /**
- * 配置草稿与自动保存。编辑停止约 0.9 秒后写回；外部修改时保留本地编辑，
- * 由用户在“覆盖 / 丢弃 / 继续编辑”中选择，继续编辑期间暂停自动保存。
+ * 配置草稿与自动保存。编辑停止约 0.9 秒后写回；维护最近一次落盘前快照支持撤销；
+ * 外部修改时保留本地编辑，由用户在“覆盖 / 丢弃 / 继续编辑”中选择，继续编辑期间暂停自动保存。
  */
 export interface ConfigState {
   loaded: boolean;
@@ -31,6 +31,15 @@ export interface ConfigState {
   history: SaveRecord[];
   repairPath: string;
   offline: boolean;
+  /** 是否存在可撤销的最近一次落盘前快照。 */
+  canUndo: boolean;
+  /** 最近一次落盘涉及的字段摘要。 */
+  undoFields: string[];
+}
+interface UndoSnapshot {
+  config: ObjectValue;
+  fields: string[];
+  at: number;
 }
 let state: ConfigState = {
   loaded: false,
@@ -53,9 +62,25 @@ let state: ConfigState = {
   history: [],
   repairPath: "",
   offline: false,
+  canUndo: false,
+  undoFields: [],
 };
 const listeners = new Set<() => void>();
 let timer: ReturnType<typeof setTimeout> | undefined;
+let lastSavedSnapshot: UndoSnapshot | null = null;
+let inFlightSave: Promise<boolean> | null = null;
+
+function clearUndoSnapshot() {
+  lastSavedSnapshot = null;
+}
+
+function undoPatch(): Pick<ConfigState, "canUndo" | "undoFields"> {
+  const available = lastSavedSnapshot !== null && !state.conflict;
+  return {
+    canUndo: available,
+    undoFields: available ? (lastSavedSnapshot?.fields ?? []) : [],
+  };
+}
 
 function emit(update: Partial<ConfigState>) {
   state = { ...state, ...update };
@@ -95,10 +120,17 @@ export function getConfig(): ConfigState {
   return state;
 }
 
+/** 是否可以执行撤销（包含刚落盘的快照或尚未落盘的草稿更改）。 */
+export function canUndo(): boolean {
+  if (!state.loaded || state.conflict) return false;
+  return lastSavedSnapshot !== null || state.changed.length > 0;
+}
+
 export async function loadConfig() {
   emit({ loading: true });
   try {
     const data = await get<ConfigEnvelope>("/api/config");
+    clearUndoSnapshot();
     emit({
       loaded: true,
       loading: false,
@@ -107,11 +139,13 @@ export async function loadConfig() {
       sha: data.sha,
       meta: data.meta,
       changed: [],
-      issues: [],
+      issues: validateClient(data.config),
       conflict: null,
       repairPath: "",
       error: "",
       offline: false,
+      canUndo: false,
+      undoFields: [],
     });
   } catch (error) {
     const repair = error instanceof ApiError && typeof error.payload.repair_path === "string";
@@ -166,7 +200,10 @@ function serverIssues(payload: Record<string, unknown>): Issue[] {
     }));
 }
 
-export async function save(): Promise<boolean> {
+async function saveInternal(options?: {
+  isUndo?: boolean;
+  undoFields?: string[];
+}): Promise<boolean> {
   clearTimeout(timer);
   if (!state.loaded || state.saving || state.conflict) return false;
   const issues = validateClient(state.draft);
@@ -175,51 +212,148 @@ export async function save(): Promise<boolean> {
     return false;
   }
   if (!state.changed.length) return true;
+  const previousBase = structuredClone(state.base);
   const submitted = structuredClone(state.draft);
-  const fields = [...new Set(state.changed.map((path) => fieldLabel(submitted, path)))];
+  const fields =
+    options?.undoFields ??
+    [...new Set(state.changed.map((path) => fieldLabel(submitted, path)))];
   emit({ saving: true, error: "", issues: [] });
-  try {
-    const data = await put<ConfigEnvelope>("/api/config", {
-      config: submitted,
-      sha: state.sha,
-    });
-    // 请求期间若又有新编辑，保留草稿并在下一次自动保存中提交。
-    const draft = equal(submitted, state.draft) ? data.config : state.draft;
-    emit({
-      saving: false,
-      offline: false,
-      base: structuredClone(data.config),
-      draft,
-      sha: data.sha,
-      meta: data.meta,
-      changed: diff(data.config, draft),
-      history: [{ at: Date.now(), title: "配置", fields }, ...state.history].slice(0, 20),
-    });
-    schedule();
-    return true;
-  } catch (error) {
-    if (error instanceof ApiError && error.status === 409) {
-      try {
-        const latest = await get<ConfigEnvelope>("/api/config");
-        emit({ saving: false, conflict: latest, error: "配置文件已被外部修改，你的编辑仍保留" });
-      } catch (refresh) {
-        emit({ saving: false, error: "读取最新配置失败：" + errorMessage(refresh) });
+  const request = (async () => {
+    try {
+      const data = await put<ConfigEnvelope>("/api/config", {
+        config: submitted,
+        sha: state.sha,
+      });
+      if (options?.isUndo) {
+        clearUndoSnapshot();
+      } else {
+        lastSavedSnapshot = { config: previousBase, fields, at: Date.now() };
       }
-    } else {
-      const issues = error instanceof ApiError ? serverIssues(error.payload) : [];
+      // 请求期间若又有新编辑，保留草稿并在下一次自动保存中提交，同时保留跨页校验可见性。
+      const draft = equal(submitted, state.draft) ? data.config : state.draft;
       emit({
         saving: false,
-        offline: isOffline(error),
-        error: isOffline(error)
-          ? "无法连接控制台服务，恢复后会自动保存"
-          : issues.length
-            ? "服务端拒绝了这次保存，请修正标出的字段"
-            : "保存失败：" + errorMessage(error),
-        issues,
+        offline: false,
+        base: structuredClone(data.config),
+        draft,
+        sha: data.sha,
+        meta: data.meta,
+        changed: diff(data.config, draft),
+        issues: validateClient(draft),
+        ...undoPatch(),
+        history: [
+          { at: Date.now(), title: options?.isUndo ? "撤销配置" : "配置", fields },
+          ...state.history,
+        ].slice(0, 20),
       });
+      schedule();
+      return true;
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 409) {
+        clearUndoSnapshot();
+        try {
+          const latest = await get<ConfigEnvelope>("/api/config");
+          emit({
+            saving: false,
+            conflict: latest,
+            canUndo: false,
+            undoFields: [],
+            error: "配置文件已被外部修改，你的编辑仍保留",
+          });
+        } catch (refresh) {
+          emit({
+            saving: false,
+            canUndo: false,
+            undoFields: [],
+            error: "读取最新配置失败：" + errorMessage(refresh),
+          });
+        }
+      } else {
+        const nextIssues = error instanceof ApiError ? serverIssues(error.payload) : [];
+        emit({
+          saving: false,
+          offline: isOffline(error),
+          error: isOffline(error)
+            ? "无法连接控制台服务，恢复后会自动保存"
+            : nextIssues.length
+              ? "服务端拒绝了这次保存，请修正标出的字段"
+              : "保存失败：" + errorMessage(error),
+          issues: nextIssues.length ? nextIssues : validateClient(state.draft),
+        });
+      }
+      return false;
     }
+  })();
+  inFlightSave = request;
+  try {
+    return await request;
+  } finally {
+    if (inFlightSave === request) inFlightSave = null;
+  }
+}
+
+export async function save(): Promise<boolean> {
+  return saveInternal();
+}
+
+/**
+ * 放弃尚未保存的本地修改，恢复到上次成功保存（或外部最新）的基线。
+ * 与 shell.tsx 的 SaveStatus / GlobalBanners 协同工作。
+ */
+export function discard(): boolean {
+  clearTimeout(timer);
+  if (state.conflict) {
+    discardConflict();
+    return true;
+  }
+  if (!state.loaded || state.saving) return false;
+  if (!state.changed.length && !state.issues.length && !state.error) return false;
+  const restored = structuredClone(state.base);
+  emit({
+    draft: restored,
+    changed: [],
+    issues: validateClient(restored),
+    error: "",
+  });
+  return true;
+}
+
+/**
+ * 撤销最近一次变更：
+ * - 若当前有尚未落盘的自动保存草稿（例如批量应用/删除群后 900ms 内点击撤销），直接取消定时保存并回退到当前基线；
+ * - 若保存正在进行中，等待落盘完成后无缝回滚到落盘前快照；
+ * - 若已落盘，则恢复到最近一次落盘前快照并立即保存。
+ */
+export async function undoLastSave(): Promise<boolean> {
+  clearTimeout(timer);
+  if (inFlightSave) await inFlightSave;
+  if (!state.loaded || state.saving || state.conflict) return false;
+  if (state.changed.length > 0) {
+    const restored = structuredClone(state.base);
+    emit({
+      draft: restored,
+      changed: [],
+      issues: validateClient(restored),
+      error: "",
+    });
+    return true;
+  }
+  const snap = lastSavedSnapshot;
+  if (!snap) return false;
+  const restored = structuredClone(snap.config);
+  const changed = diff(state.base, restored);
+  const issues = validateClient(restored);
+  if (issues.length) {
+    emit({ draft: restored, changed, issues, error: "" });
     return false;
   }
+  if (!changed.length) {
+    clearUndoSnapshot();
+    emit({ canUndo: false, undoFields: [] });
+    return true;
+  }
+  emit({ draft: restored, changed, issues: [], error: "" });
+  return saveInternal({ isUndo: true, undoFields: snap.fields });
 }
 
 /**
@@ -250,17 +384,21 @@ export function changedPaths(a: ObjectValue, b: ObjectValue): Path[] {
 }
 
 export function discardConflict() {
+  clearTimeout(timer);
   const latest = state.conflict;
   if (!latest) return;
+  clearUndoSnapshot();
   emit({
     draft: latest.config,
     base: structuredClone(latest.config),
     sha: latest.sha,
     meta: latest.meta,
     changed: [],
-    issues: [],
+    issues: validateClient(latest.config),
     conflict: null,
     error: "",
+    canUndo: false,
+    undoFields: [],
   });
 }
 
@@ -280,15 +418,24 @@ export async function pollConfig() {
       return;
     }
     if (latest.sha !== state.sha) {
+      clearUndoSnapshot();
       if (state.changed.length) {
         clearTimeout(timer);
-        emit({ conflict: latest, error: "配置文件已被外部修改，你的编辑仍保留" });
+        emit({
+          conflict: latest,
+          canUndo: false,
+          undoFields: [],
+          error: "配置文件已被外部修改，你的编辑仍保留",
+        });
       } else
         emit({
           draft: latest.config,
           base: structuredClone(latest.config),
           sha: latest.sha,
           meta: latest.meta,
+          issues: validateClient(latest.config),
+          canUndo: false,
+          undoFields: [],
         });
     } else emit({ meta: latest.meta });
     if (recovered) schedule();

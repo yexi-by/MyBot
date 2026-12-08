@@ -6,6 +6,8 @@ export type FieldType =
   | "text"
   | "secret"
   | "number"
+  | "duration"
+  | "tokens"
   | "bytes"
   | "toggle"
   | "select"
@@ -15,15 +17,46 @@ export type FieldType =
   | "map"
   | "provider"
   | "model";
+
 export interface Option {
   value: string;
   label: string;
+  description?: string;
+  tooltip?: string;
 }
+
+export interface PresetOption {
+  label: string;
+  value: number;
+}
+
+export interface OptionalZeroConfig {
+  offLabel?: string;
+  defaultOn: number;
+  /** 开启（非 0）时的最小合法值，例如子代理超时提醒非 0 须 ≥ 30 秒。 */
+  minWhenOn?: number;
+}
+
 export interface FieldDef {
   key: string;
   label: string;
   type: FieldType;
+  /** ≤12 字的高风险平铺短提示，仅用于“不说会踩坑”的字段。 */
+  summary?: string;
+  /** 完整机制说明与默认值，挂在标签旁 ? 图标按需展开。 */
+  tooltip?: string;
+  /** 兼容旧调用的说明文案；字段未设置 summary 时回退展示。 */
   help?: string;
+  /** 低频调优参数：在 ConfigSection 中自动收纳进默认折叠的“高级设置”区。 */
+  advanced?: boolean;
+  /** “填 0 关闭/不限”数字字段的显式开关配置。 */
+  optionalZero?: OptionalZeroConfig;
+  /** duration / tokens 等控件的快捷预设胶囊。 */
+  presets?: PresetOption[];
+  /** tags：是否按逗号切分（默认 true；如命令参数 args 设为 false）。 */
+  splitComma?: boolean;
+  /** 字段默认值（用于高级设置折叠头计算非默认摘要胶囊）。 */
+  defaultValue?: Json;
   placeholder?: string;
   /** 与后端 ge / le / gt 约束保持一致。 */
   min?: number;
@@ -42,14 +75,18 @@ export interface FieldDef {
   typed?: boolean;
   /** secret：提供随机生成。 */
   generate?: boolean;
-  /** provider：空值也是有效选择时的说明，例如“使用会话模型”。 */
+  /** provider：空值也是有效选择时的说明，例如“沿用会话模型”。 */
   emptyLabel?: string;
   hidden?: (config: ObjectValue, base: Path) => boolean;
 }
+
 export interface SectionDef {
   id: string;
   title: string;
   description?: string;
+  tooltip?: string;
+  /** 整组设置均在重启后生效时标记，避免每行重复堆叠橙色标签。 */
+  restart?: boolean;
   fields: FieldDef[];
 }
 
@@ -57,38 +94,75 @@ const seconds = { unit: "秒", gt: 0 } as const;
 const transport = (config: ObjectValue, base: Path) =>
   getAt(config, [...base, "transport"]);
 
+const contextTokenPresets: PresetOption[] = [
+  { label: "128K", value: 128_000 },
+  { label: "200K", value: 200_000 },
+  { label: "400K", value: 400_000 },
+  { label: "1M", value: 1_000_000 },
+];
+
+export const reasoningEffortOptions: Option[] = [
+  { value: "", label: "默认", tooltip: "不发送 reasoning_effort（使用接口默认）" },
+  { value: "none", label: "关", tooltip: "none — 关闭推理" },
+  { value: "minimal", label: "极低", tooltip: "minimal — 极低思考等级" },
+  { value: "low", label: "低", tooltip: "low — 低思考等级" },
+  { value: "medium", label: "中", tooltip: "medium — 中等思考等级" },
+  { value: "high", label: "高", tooltip: "high — 高思考等级" },
+  { value: "xhigh", label: "极高", tooltip: "xhigh — 极高思考等级" },
+  { value: "max", label: "最大", tooltip: "max — 最大思考等级" },
+];
+
 export const napcatSection: SectionDef = {
   id: "napcat",
   title: "NapCat 接入",
-  description: "NapCat 通过反向 WebSocket 连接到本服务。修改后需重启生效。",
+  restart: true,
+  tooltip: "NapCat 通过反向 WebSocket 连接到本服务；本组所有参数修改后需重启 MyBot 生效。",
   fields: [
     {
       key: "token",
       label: "连接密钥",
       type: "secret",
       generate: true,
-      help: "须与 NapCat 反向 WebSocket 中填写的 Token 一致。留空时拒绝所有接入。",
+      restart: true,
+      summary: "留空将拒绝所有接入",
+      tooltip: "须与 NapCat 反向 WebSocket 中填写的 Token 一致。",
     },
     {
       key: "expected_bot_id",
       label: "机器人 QQ 号",
       type: "text",
+      restart: true,
       placeholder: "例如 10001",
-      help: "填写后只接受该账号接入；留空则接受任何持有正确密钥的机器人。",
+      tooltip: "填写后只接受该账号接入；留空则接受任何持有正确密钥的机器人。",
     },
     {
       key: "action_timeout",
       label: "动作超时",
-      type: "number",
+      type: "duration",
       ...seconds,
-      help: "单次 NapCat 接口调用的最长等待时间。",
+      restart: true,
+      defaultValue: 180,
+      presets: [
+        { label: "30s", value: 30 },
+        { label: "1m", value: 60 },
+        { label: "3m", value: 180 },
+        { label: "5m", value: 300 },
+      ],
     },
     {
       key: "media_timeout",
       label: "媒体读取超时",
-      type: "number",
+      type: "duration",
       ...seconds,
-      help: "单个媒体下载或刷新的最长等待时间。",
+      restart: true,
+      advanced: true,
+      defaultValue: 180,
+      presets: [
+        { label: "30s", value: 30 },
+        { label: "1m", value: 60 },
+        { label: "3m", value: 180 },
+        { label: "5m", value: 300 },
+      ],
     },
     {
       key: "media_max_bytes",
@@ -97,7 +171,10 @@ export const napcatSection: SectionDef = {
       bytes: "decimal",
       gt: 0,
       integer: true,
-      help: "单个媒体的读取上限，也限制一次发送的媒体总量。",
+      restart: true,
+      advanced: true,
+      defaultValue: 100_000_000,
+      tooltip: "单个媒体的读取上限，同时限制单次发送的媒体总量（默认 100 MB）。",
     },
     {
       key: "media_concurrency",
@@ -105,37 +182,55 @@ export const napcatSection: SectionDef = {
       type: "number",
       min: 1,
       integer: true,
-      help: "同一批消息中同时读取的媒体数量。",
+      restart: true,
+      advanced: true,
+      defaultValue: 8,
     },
     {
       key: "proxy",
       label: "媒体读取代理",
       type: "text",
+      restart: true,
+      advanced: true,
+      defaultValue: "",
       placeholder: "http://127.0.0.1:7890",
-      help: "下载 QQ 媒体或外部链接时使用的 HTTP 代理；留空表示直连。",
     },
     {
       key: "allow_private_media_urls",
       label: "允许内网媒体地址",
       type: "toggle",
-      help: "允许从局域网或本机私有 IP 下载媒体；公网部署建议保持关闭。",
+      restart: true,
+      advanced: true,
+      defaultValue: false,
+      summary: "公网部署建议关闭",
+      tooltip: "允许从局域网或本机私有 IP 下载媒体（默认关闭）。",
     },
-    { key: "event_queue_size", label: "接入事件队列", type: "number", min: 1, integer: true,
-      help: "接入队列容量；溢出计数显示在概览页。" },
+    {
+      key: "event_queue_size",
+      label: "接入事件队列",
+      type: "number",
+      min: 1,
+      integer: true,
+      restart: true,
+      advanced: true,
+      defaultValue: 256,
+      tooltip: "接入缓冲队列容量（默认 256）；溢出计数显示在概览页。",
+    },
   ],
 };
 
 export const serverSection: SectionDef = {
   id: "server",
   title: "控制台服务",
-  description: "控制台、API 和 NapCat 接入共用这个地址。监听地址与端口修改后需重启生效。",
+  tooltip: "控制台、API 与 NapCat 接入共用此监听地址与端口；地址和端口修改后需重启生效。",
   fields: [
     {
       key: "host",
       label: "监听地址",
       type: "text",
       restart: true,
-      help: "0.0.0.0 接受所有网卡的连接；只在本机使用时可填 127.0.0.1。",
+      defaultValue: "0.0.0.0",
+      tooltip: "0.0.0.0 接受所有网卡连接；仅本机访问可填 127.0.0.1。",
     },
     {
       key: "port",
@@ -145,13 +240,15 @@ export const serverSection: SectionDef = {
       max: 65535,
       integer: true,
       restart: true,
+      defaultValue: 6055,
     },
     {
       key: "auth_token",
       label: "控制台访问口令",
       type: "secret",
       generate: true,
-      help: "填写后打开控制台需输入该口令解锁（保存后立即生效）；留空表示免密访问。不影响 NapCat 连接密钥。",
+      summary: "保存立即生效，留空免密",
+      tooltip: "打开控制台时所需的解锁口令，不影响 NapCat 连接密钥。",
     },
   ],
 };
@@ -159,7 +256,7 @@ export const serverSection: SectionDef = {
 export const runtimeSection: SectionDef = {
   id: "runtime",
   title: "运行限制",
-  description: "控制 Agent 每轮对话可使用的资源，不影响模型的生成参数。",
+  tooltip: "控制 Agent 并发、队列与内存预算，不影响模型的生成参数。",
   fields: [
     {
       key: "concurrent_conversations",
@@ -168,7 +265,8 @@ export const runtimeSection: SectionDef = {
       min: 1,
       integer: true,
       restart: true,
-      help: "不同会话可以并行；同一会话的消息始终按顺序处理。",
+      defaultValue: 8,
+      tooltip: "不同会话可并行处理；同一会话内的消息始终按顺序执行（默认 8）。",
     },
     {
       key: "max_active_subagents",
@@ -177,7 +275,8 @@ export const runtimeSection: SectionDef = {
       min: 1,
       max: 128,
       integer: true,
-      help: "所有会话同时在后台执行的子代理总上限；超出后自动排队调度，不拒收任务。",
+      defaultValue: 24,
+      tooltip: "所有会话在后台同时运行的子代理总上限（默认 24）；超出后自动排队调度，不拒收任务。",
     },
     {
       key: "history_count",
@@ -185,7 +284,10 @@ export const runtimeSection: SectionDef = {
       type: "number",
       min: 0,
       integer: true,
-      help: "每轮从 NapCat 读取的近期消息条数，0 表示不读取。",
+      unit: "条",
+      defaultValue: 60,
+      optionalZero: { offLabel: "不读取", defaultOn: 60 },
+      tooltip: "每轮唤醒从 NapCat 拉取的近期群消息条数（默认 60）。",
     },
     {
       key: "max_pending_conversations",
@@ -193,7 +295,9 @@ export const runtimeSection: SectionDef = {
       type: "number",
       min: 1,
       integer: true,
-      help: "等待处理的会话超过上限后，新的唤醒会被丢弃并记录。",
+      advanced: true,
+      defaultValue: 100,
+      tooltip: "等待调度的会话超过上限后，新唤醒会被丢弃并记录（默认 100）。",
     },
     {
       key: "max_pending_messages",
@@ -201,7 +305,9 @@ export const runtimeSection: SectionDef = {
       type: "number",
       min: 1,
       integer: true,
-      help: "处理期间收到的新唤醒会合并到下一轮，超过上限的被丢弃。",
+      advanced: true,
+      defaultValue: 200,
+      tooltip: "处理期间收到的新唤醒会合并到下一轮，超过上限的被丢弃（默认 200）。",
     },
     {
       key: "activity_limit",
@@ -210,14 +316,40 @@ export const runtimeSection: SectionDef = {
       min: 1,
       integer: true,
       restart: true,
-      help: "概览页保留的最近活动数量，只保存在内存中。",
+      advanced: true,
+      defaultValue: 500,
     },
-    { key: "max_retained_sessions", label: "保留会话数", type: "number", min: 1, integer: true,
-      help: "超过上限时自动回收最久未活动的空闲会话。" },
-    { key: "max_retained_bytes", label: "会话内存预算", type: "bytes", bytes: "binary", min: 1, integer: true,
-      help: "所有保留会话在内存中占用的总大小上限。" },
-    { key: "config_text_max_bytes", label: "配置文本编辑预算", type: "bytes", bytes: "decimal", min: 1, integer: true,
-      help: "人格、知识库和 TOML 编辑器的单文件大小上限。" },
+    {
+      key: "max_retained_sessions",
+      label: "保留会话数",
+      type: "number",
+      min: 1,
+      integer: true,
+      advanced: true,
+      defaultValue: 100,
+      tooltip: "超过上限时自动回收最久未活动的空闲会话（默认 100）。",
+    },
+    {
+      key: "max_retained_bytes",
+      label: "会话内存预算",
+      type: "bytes",
+      bytes: "binary",
+      min: 1,
+      integer: true,
+      advanced: true,
+      defaultValue: 1_073_741_824,
+    },
+    {
+      key: "config_text_max_bytes",
+      label: "配置文本编辑预算",
+      type: "bytes",
+      bytes: "decimal",
+      min: 1,
+      integer: true,
+      advanced: true,
+      defaultValue: 2_000_000,
+      tooltip: "人格、知识库与 TOML 编辑器的单文件大小上限（默认 2 MB）。",
+    },
   ],
 };
 
@@ -229,24 +361,23 @@ export const providerApiSection: SectionDef = {
       key: "protocol",
       label: "接口协议",
       type: "segmented",
+      defaultValue: "responses",
       options: [
         { value: "responses", label: "Responses" },
         { value: "chat_completions", label: "Chat Completions" },
       ],
-      help: "按服务商实际支持的 OpenAI 兼容协议选择。",
     },
     {
       key: "base_url",
       label: "接口地址",
       type: "text",
       placeholder: "https://api.openai.com/v1",
-      help: "OpenAI 兼容接口的根地址，通常以 /v1 结尾。",
+      tooltip: "OpenAI 兼容接口根地址；仅填域名时自动补齐 /v1。",
     },
     {
       key: "api_key",
       label: "API Key",
       type: "secret",
-      help: "服务商接口密钥。",
     },
     {
       key: "proxy",
@@ -254,7 +385,6 @@ export const providerApiSection: SectionDef = {
       type: "text",
       nullable: true,
       placeholder: "http://127.0.0.1:7890",
-      help: "留空表示直连。",
     },
   ],
 };
@@ -266,16 +396,16 @@ export const providerRequestSection: SectionDef = {
     {
       key: "timeout",
       label: "请求超时",
-      type: "number",
+      type: "duration",
       ...seconds,
-      help: "每次模型请求的最长等待时间，包含响应正文接收；超时后按重试次数设置重新请求。",
-    },
-    {
-      key: "idle_timeout",
-      label: "流式空闲超时",
-      type: "number",
-      ...seconds,
-      help: "流式接收期间相邻数据分片的最长间隔；超时即判定连接挂起并自动重试。",
+      defaultValue: 900,
+      presets: [
+        { label: "1m", value: 60 },
+        { label: "5m", value: 300 },
+        { label: "15m", value: 900 },
+        { label: "30m", value: 1800 },
+      ],
+      tooltip: "单次模型请求（含响应正文接收）的最长等待时间（默认 15 分钟）；超时后按重试设置重新请求。",
     },
     {
       key: "max_retries",
@@ -283,7 +413,25 @@ export const providerRequestSection: SectionDef = {
       type: "number",
       min: 0,
       integer: true,
-      help: "首次请求失败后最多重试的次数，默认 6 次（合计最多 7 次请求）；0 表示不重试。用于临时服务错误、限流、连接异常和超时。",
+      unit: "次",
+      defaultValue: 6,
+      optionalZero: { offLabel: "不重试", defaultOn: 6 },
+      tooltip: "首次失败后的最大重试次数（默认 6 次），用于临时错误、限流、断连与超时。",
+    },
+    {
+      key: "idle_timeout",
+      label: "流式空闲超时",
+      type: "duration",
+      ...seconds,
+      advanced: true,
+      defaultValue: 300,
+      presets: [
+        { label: "1m", value: 60 },
+        { label: "3m", value: 180 },
+        { label: "5m", value: 300 },
+        { label: "10m", value: 600 },
+      ],
+      tooltip: "流式接收期间相邻数据分片的最长静默间隔（默认 5 分钟）；超时判定连接挂起并自动重试。",
     },
     {
       key: "max_concurrent_requests",
@@ -292,26 +440,36 @@ export const providerRequestSection: SectionDef = {
       min: 0,
       max: 256,
       integer: true,
-      help: "限制同时发往该服务商的在途请求数（0 表示不限）；各会话共享 429 冷却窗口。",
+      advanced: true,
+      defaultValue: 0,
+      optionalZero: { offLabel: "不限", defaultOn: 8 },
+      tooltip: "限制同时发往该服务商的在途请求数；各会话共享 429 冷却窗口。",
     },
     {
       key: "stream",
       label: "启用 SSE 流式接收",
       type: "toggle",
-      help: "流式逐片接收正文与工具参数，防止长推理期间连接因静默被中间网关断开。",
+      advanced: true,
+      defaultValue: true,
+      tooltip: "流式逐片接收正文与工具参数，防止长推理期间连接因静默被中间网关断开（默认开启）。",
     },
     {
       key: "store_supported",
-      label: "请求附带 store: false",
+      label: "禁止服务端留存",
       type: "toggle",
-      help: "要求服务端不保存对话记录。接口不认识该参数时请关闭。",
+      advanced: true,
+      defaultValue: true,
+      summary: "接口不识别该参数时关闭",
+      tooltip: "开启后在请求中附带 store: false，要求服务端不留存对话记录（默认开启）。",
     },
     {
       key: "headers",
       label: "自定义请求头",
       type: "map",
+      advanced: true,
+      defaultValue: {},
       placeholder: "请求头名称",
-      help: "请求模型和拉取模型列表时附带的额外 HTTP 请求头。",
+      tooltip: "请求模型与拉取模型列表时附带的额外 HTTP 请求头。",
     },
   ],
 };
@@ -319,37 +477,31 @@ export const providerRequestSection: SectionDef = {
 const reasoningField: FieldDef = {
   key: "reasoning_effort",
   label: "思考等级",
-  type: "select",
+  type: "segmented",
   nullable: true,
-  placeholder: "不发送（使用接口默认）",
-  options: ["none", "minimal", "low", "medium", "high", "xhigh", "max"].map((value) => ({
-    value,
-    label: value,
-  })),
-  help: "只在模型支持时选择。不支持的取值会让请求直接失败，不会自动降级。",
+  options: reasoningEffortOptions,
+  summary: "不支持的取值会直接报错",
+  tooltip: "仅在模型支持时选择；不支持的取值会直接失败且不会降级。选「默认」则不发送该参数。",
 };
 
 export const sessionModelSection: SectionDef = {
   id: "session-model",
   title: "会话模型",
-  description: "这个会话回复时首选使用的模型；下方可额外配置配额耗尽或熔断时自动切换的回落模型链。",
+  tooltip: "该会话回复时首选的模型；下方可配置配额耗尽或熔断时自动切换的回落模型链。",
   fields: [
     { key: "provider", label: "服务商", type: "provider", placeholder: "选择服务商" },
-    {
-      key: "name",
-      label: "模型名称",
-      type: "model",
-      help: "列表来自服务商接口；读取失败时可以直接输入。",
-    },
+    { key: "name", label: "模型名称", type: "model" },
     reasoningField,
     {
       key: "max_context_tokens",
       label: "上下文预算",
-      type: "number",
+      type: "tokens",
       min: 4096,
       integer: true,
       unit: "token",
-      help: "不要超过模型的总上下文长度；达到上下文压缩触发比例时自动触发轮内压缩。",
+      defaultValue: 400_000,
+      presets: contextTokenPresets,
+      tooltip: "请勿超过模型的实际总上下文长度；达到压缩触发比例时自动触发轮内摘要压缩（默认 400K）。",
     },
     {
       key: "modalities",
@@ -362,7 +514,8 @@ export const sessionModelSection: SectionDef = {
         { value: "video", label: "视频" },
         { value: "file", label: "文件" },
       ],
-      help: "只勾选模型实际支持的类型；收到不支持的媒体时会明确报错。",
+      summary: "仅勾选模型真实支持的类型",
+      tooltip: "收到未勾选类型的媒体时会明确报错，避免上游接口拒收。",
     },
   ],
 };
@@ -370,8 +523,7 @@ export const sessionModelSection: SectionDef = {
 export const contextSection: SectionDef = {
   id: "context",
   title: "上下文与缓存策略",
-  description:
-    "配置热前缀压缩、缓存临期预压缩、大工具输出溢写上限与冷缓存无损瘦身门槛。",
+  tooltip: "配置热前缀压缩、缓存临期预压缩、大工具输出溢写上限与冷缓存无损瘦身门槛。",
   fields: [
     {
       key: "trigger_percent",
@@ -381,7 +533,8 @@ export const contextSection: SectionDef = {
       max: 95,
       integer: true,
       unit: "%",
-      help: "上下文用量达到预算的该百分比时自动触发轮内摘要压缩（默认 80%）。",
+      defaultValue: 80,
+      tooltip: "上下文用量达到预算的该百分比时自动触发轮内摘要压缩（默认 80%）。",
     },
     {
       key: "target_percent",
@@ -391,7 +544,8 @@ export const contextSection: SectionDef = {
       max: 79,
       integer: true,
       unit: "%",
-      help: "轮内摘要压缩后尽量保留到预算的该百分比以下，须小于触发比例（默认 35%）。",
+      defaultValue: 35,
+      tooltip: "轮内摘要压缩后尽量保留到预算的该百分比以下，须小于触发比例（默认 35%）。",
     },
     {
       key: "prune_relief_percent",
@@ -401,23 +555,26 @@ export const contextSection: SectionDef = {
       max: 94,
       integer: true,
       unit: "%",
-      help: "触发压缩前仅当无损瘦身能将上下文压回该比例以下时才免去摘要；否则保留热前缀直接压缩（默认 45%）。",
-    },
-    {
-      key: "in_prefix_compaction",
-      label: "启用热前缀压缩",
-      type: "toggle",
-      help: "压缩时优先复用当前热前缀、工具表与 Session-Id 生成摘要以命中上游缓存，失败或溢出时自动回落分块摘要。",
+      defaultValue: 45,
+      tooltip: "触及压缩前仅当无损瘦身能压回该比例以下时才免去摘要；否则保留热前缀直接压缩（默认 45%）。",
     },
     {
       key: "pre_expiry_compact_seconds",
       label: "缓存临期预压缩等待",
-      type: "number",
+      type: "duration",
       min: 0,
       max: 86400,
       integer: true,
       unit: "秒",
-      help: "会话空闲达到该秒数且上下文占比偏高时，趁热缓存尚未过期自动预压缩；期间新消息到达会立即取消并重置计时；填 0 关闭（默认 2700 秒）。",
+      defaultValue: 2700,
+      optionalZero: { offLabel: "关闭", defaultOn: 2700 },
+      presets: [
+        { label: "15m", value: 900 },
+        { label: "30m", value: 1800 },
+        { label: "45m", value: 2700 },
+        { label: "2h", value: 7200 },
+      ],
+      tooltip: "会话空闲达该时长且上下文占比超临期触发比例时，趁热缓存未过期自动预压缩；新消息到达立即取消并重置计时（默认 45 分钟）。",
     },
     {
       key: "pre_expiry_compact_percent",
@@ -427,7 +584,16 @@ export const contextSection: SectionDef = {
       max: 94,
       integer: true,
       unit: "%",
-      help: "仅当空闲会话上下文达到预算的该百分比时才调度临期预压缩（默认 60%）。",
+      defaultValue: 60,
+      tooltip: "仅当空闲会话上下文达到预算的该比例时才调度临期预压缩（默认 60%）。",
+    },
+    {
+      key: "in_prefix_compaction",
+      label: "启用热前缀压缩",
+      type: "toggle",
+      advanced: true,
+      defaultValue: true,
+      tooltip: "压缩时优先复用当前热前缀、工具表与 Session-Id 生成摘要以命中上游缓存，失败或溢出时自动回落分块摘要（默认开启）。",
     },
     {
       key: "pre_expiry_keep_recent_turns",
@@ -437,27 +603,46 @@ export const contextSection: SectionDef = {
       max: 10,
       integer: true,
       unit: "轮",
-      help: "临期预压缩时原样保留最近已完成轮次的数量，确保后续追问衔接自然（默认 1 轮）。",
+      advanced: true,
+      defaultValue: 1,
+      tooltip: "临期预压缩时原样保留最近已完成轮次的数量，确保后续追问衔接自然（默认 1 轮）。",
     },
     {
       key: "tool_output_max_chars",
       label: "工具输出入库上限",
-      type: "number",
+      type: "tokens",
       min: 1000,
-      max: 1000000,
+      max: 1_000_000,
       integer: true,
       unit: "字符",
-      help: "单次工具结果超过该字符数时在写入上下文前保留首尾预览并转存溢写区（默认 100000，模型可按需分段回读），避免事后改写破坏前缀缓存。",
+      advanced: true,
+      defaultValue: 100_000,
+      presets: [
+        { label: "20K", value: 20_000 },
+        { label: "50K", value: 50_000 },
+        { label: "100K", value: 100_000 },
+        { label: "200K", value: 200_000 },
+      ],
+      tooltip: "单次工具结果超过该字符数时在入库前保留首尾预览并转存溢写区（默认 100K，模型可按需分段回读），避免事后改写破坏前缀缓存。",
     },
     {
       key: "cache_cold_seconds",
       label: "冷缓存瘦身阈值",
-      type: "number",
+      type: "duration",
       min: 0,
       max: 86400,
       integer: true,
       unit: "秒",
-      help: "距上次请求超过该秒数且上下文占比超过 40% 时，允许执行零模型开销冷缓存瘦身；填 0 关闭（默认 7200 秒）。",
+      advanced: true,
+      defaultValue: 7200,
+      optionalZero: { offLabel: "关闭", defaultOn: 7200 },
+      presets: [
+        { label: "30m", value: 1800 },
+        { label: "1h", value: 3600 },
+        { label: "2h", value: 7200 },
+        { label: "6h", value: 21600 },
+      ],
+      tooltip: "距上次请求超过该时长且上下文占比超 40% 时，允许执行零模型开销冷缓存瘦身（默认 2 小时）。",
     },
     {
       key: "cold_trim_min_savings_percent",
@@ -467,17 +652,29 @@ export const contextSection: SectionDef = {
       max: 90,
       integer: true,
       unit: "%",
-      help: "单次冷瘦身预计节省比例低于该值时跳过改写，避免为少量收益打碎前缀缓存；填 0 关闭比例门槛（默认 20%）。",
+      advanced: true,
+      defaultValue: 20,
+      optionalZero: { offLabel: "不限", defaultOn: 20 },
+      tooltip: "单次冷瘦身预计节省比例低于该值时跳过改写，避免为少量收益打碎前缀缓存（默认 20%）。",
     },
     {
       key: "cold_trim_min_savings_tokens",
       label: "冷瘦身最小节省量",
-      type: "number",
+      type: "tokens",
       min: 0,
-      max: 500000,
+      max: 500_000,
       integer: true,
       unit: "token",
-      help: "单次冷瘦身预计节省 token 低于该值时跳过改写（小窗口模型自动按预算 25% 封顶）；填 0 关闭绝对值门槛（默认 30000）。",
+      advanced: true,
+      defaultValue: 30_000,
+      optionalZero: { offLabel: "不限", defaultOn: 30_000 },
+      presets: [
+        { label: "10K", value: 10_000 },
+        { label: "30K", value: 30_000 },
+        { label: "50K", value: 50_000 },
+        { label: "100K", value: 100_000 },
+      ],
+      tooltip: "单次冷瘦身预计节省 token 低于该值时跳过改写，小窗口模型自动按预算 25% 封顶（默认 30K）。",
     },
   ],
 };
@@ -488,7 +685,7 @@ const ownSubagentModelOff = (config: ObjectValue, base: Path) =>
 export const subagentSection: SectionDef = {
   id: "subagent",
   title: "子代理调度",
-  description: "控制该会话下后台子代理的并发额度、嵌套深度与默认运行预算，保存后立即生效。",
+  tooltip: "控制该会话后台子代理的并发额度、嵌套深度与默认提醒预算，保存后立即生效。",
   fields: [
     {
       key: "max_active",
@@ -497,7 +694,8 @@ export const subagentSection: SectionDef = {
       min: 1,
       max: 32,
       integer: true,
-      help: "该会话允许同时在后台运行的子代理数量上限；超出后自动排队等待空闲槽位。",
+      defaultValue: 8,
+      tooltip: "单会话允许同时在后台运行的子代理上限（默认 8），超出后自动排队。",
     },
     {
       key: "max_depth",
@@ -506,7 +704,10 @@ export const subagentSection: SectionDef = {
       min: 0,
       max: 5,
       integer: true,
-      help: "允许子代理继续派生下级子代理的最大层级（默认 2；0 表示仅主会话可派发，禁止嵌套）。",
+      unit: "层",
+      defaultValue: 2,
+      optionalZero: { offLabel: "禁止嵌套", defaultOn: 2 },
+      tooltip: "允许子代理继续派生下级子代理的最大层级（默认 2 层）。",
     },
     {
       key: "default_max_steps",
@@ -515,16 +716,29 @@ export const subagentSection: SectionDef = {
       min: 0,
       max: 10000,
       integer: true,
-      help: "派发或续跑子代理未显式指定步数时的提醒阈值（默认 80；到达后仅提醒主控而不终止；填 0 表示关闭）。",
+      unit: "步",
+      defaultValue: 80,
+      optionalZero: { offLabel: "关闭", defaultOn: 80 },
+      summary: "仅提醒主控，不强制终止",
+      tooltip: "派发或续跑子代理未显式指定步数时的提醒阈值（默认 80 步）。",
     },
     {
       key: "default_timeout_seconds",
       label: "默认超时提醒",
-      type: "number",
+      type: "duration",
       min: 0,
       max: 86400,
       unit: "秒",
-      help: "派发子代理未显式指定 timeout_seconds 时的提醒阈值（默认 1800 秒；到达后仅提醒主控而不终止；填 0 关闭，非 0 须 ≥ 30 秒）。",
+      defaultValue: 1800,
+      optionalZero: { offLabel: "关闭", defaultOn: 1800, minWhenOn: 30 },
+      presets: [
+        { label: "5m", value: 300 },
+        { label: "15m", value: 900 },
+        { label: "30m", value: 1800 },
+        { label: "1h", value: 3600 },
+      ],
+      summary: "仅提醒，开启须≥30秒",
+      tooltip: "派发子代理未显式指定 timeout_seconds 时的提醒阈值（默认 30 分钟），到达后仅提醒主控而不终止。",
     },
   ],
 };
@@ -532,25 +746,27 @@ export const subagentSection: SectionDef = {
 export const subagentModelSection: SectionDef = {
   id: "subagent-model",
   title: "子代理模型",
-  description: "可选为后台子代理单独指定模型与思考等级；留空则继承当前会话模型。",
+  tooltip: "可选为后台子代理单独指定模型与思考等级；留空则沿用当前会话模型。",
   fields: [
     {
       key: "provider",
       label: "服务商",
       type: "provider",
       emptyLabel: "沿用会话模型",
-      help: "留空时与主会话使用同一模型；可为高频后台任务选择更经济或更专长的模型。",
+      tooltip: "留空时与主会话使用同一模型；可为高频后台任务选择更经济或更专长的模型。",
     },
     { key: "name", label: "模型名称", type: "model", hidden: ownSubagentModelOff },
     { ...reasoningField, hidden: ownSubagentModelOff },
     {
       key: "max_context_tokens",
       label: "上下文预算",
-      type: "number",
+      type: "tokens",
       min: 4096,
       integer: true,
       unit: "token",
-      help: "子代理独立上下文长度预算；按当前会话上下文触发阈值自动轮内压缩。",
+      defaultValue: 400_000,
+      presets: contextTokenPresets,
+      tooltip: "子代理独立上下文长度预算，按当前会话上下文触发阈值自动轮内压缩（默认 400K）。",
       hidden: ownSubagentModelOff,
     },
   ],
@@ -565,7 +781,8 @@ export const wakeSection: SectionDef = {
       label: "唤醒关键词",
       type: "tags",
       placeholder: "输入关键词后按回车",
-      help: "消息包含任一关键词时唤醒。@机器人、回复机器人的消息总会唤醒。",
+      summary: "@或回复机器人总会唤醒",
+      tooltip: "消息包含任一关键词时唤醒；@机器人和回复机器人的消息始终唤醒。",
       hidden: (_config, base) => base[0] === "private",
     },
   ],
@@ -579,21 +796,20 @@ export const limitsSection: SectionDef = {
       key: "allow_at_all",
       label: "允许 @全体成员",
       type: "toggle",
-      help: "仍受 QQ 平台的次数限制。",
+      tooltip: "仍受 QQ 平台每日 @全体 次数限制。",
       hidden: (_config, base) => base[0] === "private",
     },
     {
       key: "cross_private",
       label: "允许私聊其他用户",
       type: "toggle",
-      help: "开启后，Agent 可以向当前会话以外的 QQ 用户发私聊。",
     },
     {
       key: "cross_groups",
       label: "可操作的其他群",
       type: "tags",
       placeholder: "输入群号后按回车",
-      help: "默认只作用于当前会话。列出的群可作为发送消息和已开放操作的目标。",
+      tooltip: "默认仅作用于当前会话；列出的群可作为发消息和已开放操作的目标。",
     },
   ],
 };
@@ -601,7 +817,7 @@ export const limitsSection: SectionDef = {
 export const promptsSection: SectionDef = {
   id: "prompts",
   title: "提示词与知识库",
-  description: "当前会话使用的人格提示词和知识库文件（相对配置目录的路径）。",
+  tooltip: "当前会话使用的人格提示词和知识库文件（相对配置目录的路径）。",
   fields: [
     {
       key: "persona_file",
@@ -610,14 +826,15 @@ export const promptsSection: SectionDef = {
       editable: true,
       options: [],
       placeholder: "persona.md",
-      help: "决定当前会话的角色设定与说话方式，留空无法保存。",
+      summary: "必填，决定角色与风格",
+      tooltip: "相对配置目录的路径，作为当前会话的系统人格指令注入。",
     },
     {
       key: "knowledge_files",
       label: "知识库文件",
       type: "tags",
       placeholder: "输入或选择知识库文件后按回车",
-      help: "作为背景资料提供给当前会话，按顺序注入；不进入系统指令。",
+      tooltip: "作为背景资料按顺序注入当前会话，不进入系统指令。",
     },
   ],
 };
@@ -625,12 +842,14 @@ export const promptsSection: SectionDef = {
 export const mcpConnectionSection: SectionDef = {
   id: "mcp-connection",
   title: "连接",
-  description: "MCP 服务的所有设置都在重启 MyBot 后生效。",
+  restart: true,
+  tooltip: "MCP 服务的所有连接与工具加载配置均在重启 MyBot 后生效。",
   fields: [
     {
       key: "transport",
       label: "传输方式",
       type: "segmented",
+      restart: true,
       options: [
         { value: "streamable_http", label: "Streamable HTTP" },
         { value: "stdio", label: "stdio" },
@@ -640,6 +859,7 @@ export const mcpConnectionSection: SectionDef = {
       key: "url",
       label: "服务地址",
       type: "text",
+      restart: true,
       placeholder: "https://example.com/mcp",
       hidden: (config, base) => transport(config, base) !== "streamable_http",
     },
@@ -647,32 +867,40 @@ export const mcpConnectionSection: SectionDef = {
       key: "proxy",
       label: "HTTP 代理",
       type: "text",
+      restart: true,
       placeholder: "http://127.0.0.1:7890",
-      help: "连接远端 MCP 服务时使用的代理；留空表示直连。",
       hidden: (config, base) => transport(config, base) !== "streamable_http",
     },
     {
       key: "command",
       label: "启动命令",
       type: "text",
+      restart: true,
       placeholder: "npx",
-      help: "本地 MCP 进程的启动命令（如 npx、uvx、node）。",
       hidden: (config, base) => transport(config, base) !== "stdio",
     },
     {
       key: "args",
       label: "命令参数",
       type: "tags",
-      placeholder: "输入一个参数后按回车",
-      help: "每项作为一个独立参数传入。",
+      restart: true,
+      splitComma: false,
+      placeholder: "输入单个参数后按回车",
       hidden: (config, base) => transport(config, base) !== "stdio",
     },
     {
       key: "timeout",
       label: "调用超时",
-      type: "number",
+      type: "duration",
       ...seconds,
-      help: "单次工具调用的最长等待时间。",
+      restart: true,
+      defaultValue: 600,
+      presets: [
+        { label: "30s", value: 30 },
+        { label: "2m", value: 120 },
+        { label: "10m", value: 600 },
+        { label: "30m", value: 1800 },
+      ],
     },
     {
       key: "defer_threshold",
@@ -681,23 +909,41 @@ export const mcpConnectionSection: SectionDef = {
       min: 0,
       max: 500,
       integer: true,
-      help: "该服务暴露的工具数超过此值时自动改为按需搜索加载（默认 40，qq__search_tools），避免占用每轮提示词预算；0 表示全部常驻。",
+      unit: "个",
+      restart: true,
+      advanced: true,
+      defaultValue: 40,
+      optionalZero: { offLabel: "全部常驻", defaultOn: 40 },
+      tooltip: "该服务暴露的工具数超过此值时自动改为按需搜索加载（qq__search_tools），节省每轮提示词预算（默认 40 个）。",
     },
     {
       key: "eager_tools",
       label: "常驻可见工具",
       type: "tags",
+      restart: true,
+      advanced: true,
+      defaultValue: [],
       placeholder: "输入工具原名后按回车",
-      help: "触发懒加载时仍保持常驻暴露的高频工具名称（如 firecrawl_scrape）。",
+      tooltip: "触发懒加载时仍保持常驻暴露的高频工具名称（如 firecrawl_scrape）。",
     },
     {
       key: "disconnect_grace_seconds",
       label: "断线保留工具宽限",
-      type: "number",
+      type: "duration",
       min: 0,
       max: 300,
       unit: "秒",
-      help: "连接抖动重连期间保留工具定义的秒数，避免顶层 tools 列表闪断破坏缓存（期间调用直接返回断线错误）；填 0 立即撤下（默认 20 秒）。",
+      restart: true,
+      advanced: true,
+      defaultValue: 20,
+      optionalZero: { offLabel: "立即撤下", defaultOn: 20 },
+      presets: [
+        { label: "10s", value: 10 },
+        { label: "20s", value: 20 },
+        { label: "1m", value: 60 },
+        { label: "2m", value: 120 },
+      ],
+      tooltip: "连接抖动重连期间保留工具定义的宽限时长（默认 20 秒），避免工具表闪断破坏前缀缓存。",
     },
   ],
 };
@@ -705,19 +951,22 @@ export const mcpConnectionSection: SectionDef = {
 export const mcpSecretsSection: SectionDef = {
   id: "mcp-secrets",
   title: "认证与环境",
+  restart: true,
   fields: [
     {
       key: "headers",
       label: "HTTP 请求头",
       type: "map",
-      help: "连接远端 MCP 服务时附带的 HTTP 请求头（如 Authorization）。",
+      restart: true,
+      placeholder: "请求头名称",
       hidden: (config, base) => transport(config, base) !== "streamable_http",
     },
     {
       key: "env",
       label: "环境变量",
       type: "map",
-      help: "传给本地 MCP 子进程的环境变量。",
+      restart: true,
+      placeholder: "变量名",
       hidden: (config, base) => transport(config, base) !== "stdio",
     },
   ],
@@ -726,14 +975,14 @@ export const mcpSecretsSection: SectionDef = {
 export const imageConnectionSection: SectionDef = {
   id: "image-connection",
   title: "生图接口与模型",
-  description:
-    "配置多协议图像生成接口（支持文生图与图生图），保存后立即生效。",
+  tooltip: "配置多协议图像生成接口（支持文生图与图生图），保存后立即生效。",
   fields: [
     {
       key: "enabled",
       label: "启用图像生成",
       type: "toggle",
-      help: "启用并选好模型后，在会话的「能力权限」中开放「生成图片」即可使用。",
+      summary: "还需在会话开放生图权限",
+      tooltip: "启用并选好模型后，在会话的「能力权限」中开放「生成图片」即可使用。",
     },
     {
       key: "protocol",
@@ -742,53 +991,59 @@ export const imageConnectionSection: SectionDef = {
       options: [
         {
           value: "openai_images",
-          label: "OpenAI Images（/images/generations & /edits，含 CPA GPT/Grok）",
+          label: "OpenAI Images",
+          description: "/images/generations & /edits · 适用 OpenAI、GPT Image 及标准兼容接口",
         },
         {
           value: "chat_completions",
-          label: "Chat Completions（/chat/completions，含 CPA Gemini / OpenRouter）",
+          label: "Chat Completions",
+          description: "/chat/completions · 适用 OpenRouter 及对话出图聚合接口",
         },
         {
           value: "responses",
-          label: "OpenAI Responses（/responses 内置生图工具）",
+          label: "OpenAI Responses",
+          description: "/responses · 适用 Responses API 内置生图工具",
         },
         {
           value: "gemini",
-          label: "Google Gemini 原生（:generateContent，含 CPA /v1beta）",
+          label: "Google Gemini 原生",
+          description: "/v1beta :generateContent · 适用 Google AI Studio 及原生 Gemini 代理",
         },
         {
           value: "xai_images",
-          label: "xAI Images（JSON /images/edits，Grok Imagine 直连）",
+          label: "xAI Images",
+          description: "JSON /images/edits · 适用 Grok Imagine 官方直连",
         },
         {
           value: "ark_images",
-          label: "火山方舟 Ark（/api/v3/images/generations，Seedream）",
+          label: "火山方舟 Ark",
+          description: "/api/v3/images/generations · 适用火山方舟 / BytePlus Seedream",
         },
         {
           value: "dashscope",
-          label: "阿里百炼 DashScope（原生 multimodal-generation）",
+          label: "阿里百炼 DashScope",
+          description: "原生 multimodal-generation · 适用通义万相 / Qwen-Image",
         },
       ],
-      help: "按生图服务商或代理实际支持的接口协议选择；切换并保存后自动刷新模型列表。",
+      tooltip: "按服务商或代理实际支持的生图接口选择；切换并保存后自动刷新模型列表。",
     },
     {
       key: "base_url",
       label: "接口地址",
       type: "text",
       placeholder: "https://api.openai.com/v1",
-      help: "生图接口根地址；仅填域名时按协议自动补齐默认路径（/v1、/v1beta、/api/v3 或 /api/v1）。",
+      tooltip: "仅填域名时按所选协议自动补齐默认路径（/v1、/v1beta、/api/v3 或 /api/v1）。",
     },
     {
       key: "api_key",
       label: "API Key",
       type: "secret",
-      help: "生图服务商接口密钥；Gemini 原生协议默认使用 x-goog-api-key，其余协议使用 Bearer 鉴权。",
+      tooltip: "Gemini 原生协议默认使用 x-goog-api-key，其余协议使用 Bearer 鉴权。",
     },
     {
       key: "model",
       label: "模型名称",
       type: "model",
-      help: "列表来自生图接口；读取失败或接口不提供模型列表时可直接输入。",
     },
     {
       key: "proxy",
@@ -796,7 +1051,6 @@ export const imageConnectionSection: SectionDef = {
       type: "text",
       nullable: true,
       placeholder: "http://127.0.0.1:7890",
-      help: "留空表示直连。",
     },
   ],
 };
@@ -808,9 +1062,15 @@ export const imageRequestSection: SectionDef = {
     {
       key: "timeout",
       label: "请求超时",
-      type: "number",
+      type: "duration",
       ...seconds,
-      help: "每次生图请求的最长等待时间；超时后按重试次数设置重新请求。",
+      defaultValue: 240,
+      presets: [
+        { label: "1m", value: 60 },
+        { label: "2m", value: 120 },
+        { label: "4m", value: 240 },
+        { label: "10m", value: 600 },
+      ],
     },
     {
       key: "max_retries",
@@ -818,14 +1078,17 @@ export const imageRequestSection: SectionDef = {
       type: "number",
       min: 0,
       integer: true,
-      help: "首次请求失败后最多重试的次数，默认 3 次；0 表示不重试。",
+      unit: "次",
+      defaultValue: 3,
+      optionalZero: { offLabel: "不重试", defaultOn: 3 },
     },
     {
       key: "headers",
       label: "自定义请求头",
       type: "map",
+      advanced: true,
+      defaultValue: {},
       placeholder: "请求头名称",
-      help: "请求生图接口时附带的额外 HTTP 请求头。",
     },
   ],
 };
@@ -833,7 +1096,7 @@ export const imageRequestSection: SectionDef = {
 export const workspaceSection: SectionDef = {
   id: "workspace",
   title: "目录与限制",
-  description: "持久化共享工作区与本地子进程执行限制；预算、超时与并发数保存后立即生效，工作区目录修改后需重启生效。",
+  tooltip: "持久化共享工作区与本地子进程限制；预算、超时与并发数立即生效，目录修改需重启生效。",
   fields: [
     {
       key: "root",
@@ -841,7 +1104,8 @@ export const workspaceSection: SectionDef = {
       type: "text",
       restart: true,
       placeholder: "./workspace",
-      help: "持久化工作区路径（不能与配置目录重叠）。容器部署建议挂载独立宿主机目录到 /workspace。",
+      summary: "不可与配置目录重叠",
+      tooltip: "持久化工作区路径；容器部署建议挂载独立宿主机目录到 /workspace。",
     },
     {
       key: "max_bytes",
@@ -850,14 +1114,22 @@ export const workspaceSection: SectionDef = {
       bytes: "decimal",
       min: 1_000_000,
       integer: true,
-      help: "工作区软容量上限；超出后仅暂停新写入，文件读取、清理与命令执行（附带告警）不受影响。",
+      defaultValue: 50_000_000_000,
+      tooltip: "工作区软容量上限（默认 50 GB）；超出后仅暂停新写入，读取、清理与命令执行不受影响。",
     },
     {
       key: "command_timeout",
       label: "单次命令时限",
-      type: "number",
+      type: "duration",
       ...seconds,
-      help: "单次子进程执行的最长等待时间；超时会终止进程树，已写入工作区的文件保留。",
+      defaultValue: 3600,
+      presets: [
+        { label: "5m", value: 300 },
+        { label: "15m", value: 900 },
+        { label: "1h", value: 3600 },
+        { label: "2h", value: 7200 },
+      ],
+      tooltip: "单次子进程执行的最长等待时间（默认 1 小时）；超时会终止进程树，已写入工作区的文件保留。",
     },
     {
       key: "output_limit",
@@ -866,7 +1138,9 @@ export const workspaceSection: SectionDef = {
       bytes: "binary",
       min: 1,
       integer: true,
-      help: "单次命令直接返回给模型的输出上限；超出时保留首尾摘要并将完整日志写入 .outputs/。",
+      advanced: true,
+      defaultValue: 2_097_152,
+      tooltip: "单次命令直接返回给模型的输出上限（默认 2 MiB）；超出时保留首尾摘要并将完整日志写入 .outputs/。",
     },
     {
       key: "transfer_max_bytes",
@@ -875,7 +1149,8 @@ export const workspaceSection: SectionDef = {
       bytes: "decimal",
       min: 1,
       integer: true,
-      help: "单次读写文件或保存媒体到工作区的大小上限。",
+      advanced: true,
+      defaultValue: 100_000_000,
     },
     {
       key: "concurrent_executions",
@@ -884,7 +1159,8 @@ export const workspaceSection: SectionDef = {
       min: 1,
       max: 32,
       integer: true,
-      help: "允许同时运行的命令子进程上限；不同会话可并行执行命令。",
+      advanced: true,
+      defaultValue: 4,
     },
     {
       key: "max_pending_operations",
@@ -892,7 +1168,8 @@ export const workspaceSection: SectionDef = {
       type: "number",
       min: 1,
       integer: true,
-      help: "并发繁忙时允许排队等待的命令数量上限。",
+      advanced: true,
+      defaultValue: 64,
     },
   ],
 };
@@ -1147,13 +1424,17 @@ export function fieldLabel(config: ObjectValue, path: Path): string {
 }
 
 function limit(field: FieldDef, value: number) {
-  return field.type === "bytes" ? formatBytes(value, field.bytes) : String(value);
+  if (field.type === "bytes") return formatBytes(value, field.bytes);
+  if (field.type === "duration") return `${value} 秒`;
+  return String(value);
 }
+
+const numericTypes = new Set<FieldType>(["number", "bytes", "duration", "tokens"]);
 
 export function validateClient(config: ObjectValue): { path: Path; message: string }[] {
   const errors: { path: Path; message: string }[] = [];
   for (const { field, path } of fieldInstances(config, true)) {
-    if (field.type !== "number" && field.type !== "bytes") continue;
+    if (!numericTypes.has(field.type)) continue;
     const value: Json | undefined = getAt(config, path);
     if (value === null && field.nullable) continue;
     let message = "";
@@ -1163,6 +1444,12 @@ export function validateClient(config: ObjectValue): { path: Path; message: stri
       message = "须大于 " + limit(field, field.gt);
     else if (field.min !== undefined && value < field.min)
       message = "最小为 " + limit(field, field.min);
+    else if (
+      field.optionalZero?.minWhenOn !== undefined &&
+      value > 0 &&
+      value < field.optionalZero.minWhenOn
+    )
+      message = "开启时最小为 " + limit(field, field.optionalZero.minWhenOn);
     else if (field.max !== undefined && value > field.max)
       message = "最大为 " + limit(field, field.max);
     if (message) errors.push({ path, message });
