@@ -14,32 +14,32 @@ export const conversationCopyParts: ConversationCopyPart[] = [
   {
     id: "wake_limits",
     label: "唤醒与跨会话",
-    description: "唤醒关键词、允许 @全体成员、跨会话私聊与可操作群",
+    description: "关键词、@全体与跨群范围",
   },
   {
     id: "prompts",
     label: "提示词与知识库",
-    description: "人格提示词文件与知识库文件列表",
+    description: "人格文件与注入资料列表",
   },
   {
     id: "model",
     label: "会话模型与回落链",
-    description: "主模型、备用回落模型链、思考等级、上下文预算与输入类型",
+    description: "主备模型、思考等级与预算",
   },
   {
     id: "context",
     label: "上下文与缓存",
-    description: "轮内压缩触发/目标比例、工具溢写上限与冷缓存瘦身",
+    description: "压缩阈值、转存与瘦身",
   },
   {
     id: "subagent",
     label: "子代理调度与模型",
-    description: "子代理并发上限、最大嵌套深度、默认步数/超时及独立子代理模型链",
+    description: "并发深度、提醒与独立模型",
   },
   {
     id: "permissions",
     label: "能力权限与参数限制",
-    description: "能力分类开关、单项工具授权与工具参数限制",
+    description: "分类开关、单项覆写与约束",
   },
 ];
 
@@ -147,13 +147,33 @@ export function conversationRefs(
 
 export interface ProviderUse extends ConversationRef {
   parts: string[];
+  /** 该会话引用此服务商的具体模型名称（多模型时以 “, ” 拼接，未填模型名时为空串）。 */
+  model: string;
+  /** 去重后的具体模型名称列表。 */
+  models: string[];
 }
 
-function listUsesProvider(raw: Json | undefined, provider: string): boolean {
-  return Array.isArray(raw) && raw.some((item) => object(item).provider === provider);
+export interface PromptUse extends ConversationRef {
+  parts: string[];
 }
 
-/** 引用某个服务商的会话，以及引用它的具体位置。 */
+function listModelsForProvider(raw: Json | undefined, provider: string): { matched: boolean; models: string[] } {
+  if (!Array.isArray(raw)) return { matched: false, models: [] };
+  let matched = false;
+  const models: string[] = [];
+  for (const item of raw) {
+    const entry = object(item);
+    if (entry.provider === provider) {
+      matched = true;
+      if (typeof entry.name === "string" && entry.name.trim()) {
+        models.push(entry.name.trim());
+      }
+    }
+  }
+  return { matched, models };
+}
+
+/** 引用某个服务商的会话，以及引用它的具体位置和模型名。 */
 export function providerUsage(
   config: ObjectValue,
   provider: string,
@@ -162,17 +182,35 @@ export function providerUsage(
   const uses: ProviderUse[] = [];
   for (const ref of conversationRefs(config, groups)) {
     const conversation = getAt(config, ref.base);
-    const parts = [
-      ...(getAt(conversation, ["model", "provider"]) === provider ? ["会话模型"] : []),
-      ...(listUsesProvider(getAt(conversation, ["fallback_models"]), provider)
-        ? ["回落模型"]
-        : []),
-      ...(getAt(conversation, ["subagent", "model", "provider"]) === provider ||
-      listUsesProvider(getAt(conversation, ["subagent", "fallback_models"]), provider)
-        ? ["子代理模型"]
-        : []),
-    ];
-    if (parts.length) uses.push({ ...ref, parts });
+    const parts: string[] = [];
+    const modelSet = new Set<string>();
+    const addModel = (raw: Json | undefined) => {
+      if (typeof raw === "string" && raw.trim()) modelSet.add(raw.trim());
+    };
+
+    if (getAt(conversation, ["model", "provider"]) === provider) {
+      parts.push("会话模型");
+      addModel(getAt(conversation, ["model", "name"]));
+    }
+
+    const fb = listModelsForProvider(getAt(conversation, ["fallback_models"]), provider);
+    if (fb.matched) {
+      parts.push("回落模型");
+      fb.models.forEach((name) => modelSet.add(name));
+    }
+
+    const subMainMatched = getAt(conversation, ["subagent", "model", "provider"]) === provider;
+    const subFb = listModelsForProvider(getAt(conversation, ["subagent", "fallback_models"]), provider);
+    if (subMainMatched || subFb.matched) {
+      parts.push("子代理模型");
+      if (subMainMatched) addModel(getAt(conversation, ["subagent", "model", "name"]));
+      subFb.models.forEach((name) => modelSet.add(name));
+    }
+
+    if (parts.length) {
+      const models = [...modelSet];
+      uses.push({ ...ref, parts, model: models.join(", "), models });
+    }
   }
   return uses;
 }
@@ -182,8 +220,8 @@ export function promptUsage(
   config: ObjectValue,
   filePath: string,
   groups: Map<string, GroupInfo>,
-): ProviderUse[] {
-  const uses: ProviderUse[] = [];
+): PromptUse[] {
+  const uses: PromptUse[] = [];
   for (const ref of conversationRefs(config, groups)) {
     const conversation = object(getAt(config, ref.base));
     const knowledge = Array.isArray(conversation.knowledge_files)
