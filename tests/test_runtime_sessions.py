@@ -561,14 +561,20 @@ async def test_idle_lru_capacity_and_shutdown_release_retained_sessions(tmp_path
 
 @pytest.mark.parametrize("protocol", ["chat_completions", "responses"])
 async def test_previous_turn_input_is_compactable_and_summary_survives_next_wake(protocol):
+    from qq_agent_harness.providers import IN_PREFIX_COMPACTION_MARKER
     from qq_agent_harness.settings import ModelEndpoint
 
     bodies = []
 
+    def _is_compaction(body: dict[str, object]) -> bool:
+        return "tools" not in body or IN_PREFIX_COMPACTION_MARKER in json.dumps(
+            body, ensure_ascii=False
+        )
+
     def respond(request):
         body = json.loads(request.content)
         bodies.append(body)
-        text = "SUMMARY_OF_FIRST_TURN" if "tools" not in body else "VISIBLE_FACT_" * 400
+        text = "SUMMARY_OF_FIRST_TURN" if _is_compaction(body) else "VISIBLE_FACT_" * 400
         return httpx.Response(200, json=answer(protocol, text))
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
@@ -584,7 +590,7 @@ async def test_previous_turn_input_is_compactable_and_summary_survives_next_wake
         await session.step([])
         compactions = session.context_state["compactions"]
         assert isinstance(compactions, int) and compactions >= 1
-        assert any("FIRST_INPUT_" in json.dumps(body) for body in bodies if "tools" not in body)
+        assert any("FIRST_INPUT_" in json.dumps(body) for body in bodies if _is_compaction(body))
         assert "SECOND_INPUT" in json.dumps(bodies[-1])
         session.end_turn("completed")
         session.begin_turn("THIRD_INPUT")

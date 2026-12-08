@@ -26,7 +26,7 @@ from qq_agent_harness.contracts import (
     schema,
 )
 from qq_agent_harness.napcat.media import MediaAsset, MediaBatch
-from qq_agent_harness.providers import ModelSession
+from qq_agent_harness.providers import IN_PREFIX_COMPACTION_MARKER, ModelSession
 from qq_agent_harness.registry import ToolRegistry
 from qq_agent_harness.runtime import AgentRuntime, ConversationSession, SessionBusy
 from qq_agent_harness.session_view import project
@@ -202,7 +202,10 @@ async def test_view_follows_turns_without_reasoning_or_raw_media(tmp_path, proto
 async def test_compacted_context_shows_summary_in_place_of_original_text(protocol):
     def respond(request):
         body = json.loads(request.content)
-        text = "SUMMARY_OF_FIRST_TURN" if "tools" not in body else "VISIBLE_FACT_" * 400
+        is_compaction = "tools" not in body or IN_PREFIX_COMPACTION_MARKER in json.dumps(
+            body, ensure_ascii=False
+        )
+        text = "SUMMARY_OF_FIRST_TURN" if is_compaction else "VISIBLE_FACT_" * 400
         return httpx.Response(200, json=answer(protocol, text))
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:

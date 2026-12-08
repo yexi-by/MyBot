@@ -167,6 +167,7 @@ def create_app(config_path: Path, *, connect_mcp: bool = True) -> FastAPI:
         on_record=runtime.record,
         on_media=runtime.attach_generated_media,
         get_parent_session_id=runtime.session_id_for,
+        get_parent_cache_session_id=runtime.cache_session_id_for,
         provider_coordinator=runtime.provider_coordinator,
         workspace_inspector=workspace_service,
     )

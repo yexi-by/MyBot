@@ -371,7 +371,7 @@ export const contextSection: SectionDef = {
   id: "context",
   title: "上下文与缓存策略",
   description:
-    "配置轮内自动摘要压缩阈值、大工具输出溢写上限与冷缓存无损瘦身。",
+    "配置热前缀压缩、缓存临期预压缩、大工具输出溢写上限与冷缓存无损瘦身门槛。",
   fields: [
     {
       key: "trigger_percent",
@@ -394,6 +394,52 @@ export const contextSection: SectionDef = {
       help: "轮内摘要压缩后尽量保留到预算的该百分比以下，须小于触发比例（默认 35%）。",
     },
     {
+      key: "prune_relief_percent",
+      label: "瘦身免压缩回落线",
+      type: "number",
+      min: 10,
+      max: 94,
+      integer: true,
+      unit: "%",
+      help: "触发压缩前仅当无损瘦身能将上下文压回该比例以下时才免去摘要；否则保留热前缀直接压缩（默认 45%）。",
+    },
+    {
+      key: "in_prefix_compaction",
+      label: "启用热前缀压缩",
+      type: "toggle",
+      help: "压缩时优先复用当前热前缀、工具表与 Session-Id 生成摘要以命中上游缓存，失败或溢出时自动回落分块摘要。",
+    },
+    {
+      key: "pre_expiry_compact_seconds",
+      label: "缓存临期预压缩等待",
+      type: "number",
+      min: 0,
+      max: 86400,
+      integer: true,
+      unit: "秒",
+      help: "会话空闲达到该秒数且上下文占比偏高时，趁热缓存尚未过期自动预压缩；期间新消息到达会立即取消并重置计时；填 0 关闭（默认 2700 秒）。",
+    },
+    {
+      key: "pre_expiry_compact_percent",
+      label: "临期预压缩触发比例",
+      type: "number",
+      min: 10,
+      max: 94,
+      integer: true,
+      unit: "%",
+      help: "仅当空闲会话上下文达到预算的该百分比时才调度临期预压缩（默认 60%）。",
+    },
+    {
+      key: "pre_expiry_keep_recent_turns",
+      label: "临期预压缩保留轮次",
+      type: "number",
+      min: 0,
+      max: 10,
+      integer: true,
+      unit: "轮",
+      help: "临期预压缩时原样保留最近已完成轮次的数量，确保后续追问衔接自然（默认 1 轮）。",
+    },
+    {
       key: "tool_output_max_chars",
       label: "工具输出入库上限",
       type: "number",
@@ -411,7 +457,27 @@ export const contextSection: SectionDef = {
       max: 86400,
       integer: true,
       unit: "秒",
-      help: "距上次请求超过该秒数且上下文占比超过 40% 时，自动零模型开销清理旧工具载荷与内联媒体；填 0 关闭。",
+      help: "距上次请求超过该秒数且上下文占比超过 40% 时，允许执行零模型开销冷缓存瘦身；填 0 关闭（默认 7200 秒）。",
+    },
+    {
+      key: "cold_trim_min_savings_percent",
+      label: "冷瘦身最小节省比例",
+      type: "number",
+      min: 0,
+      max: 90,
+      integer: true,
+      unit: "%",
+      help: "单次冷瘦身预计节省比例低于该值时跳过改写，避免为少量收益打碎前缀缓存；填 0 关闭比例门槛（默认 20%）。",
+    },
+    {
+      key: "cold_trim_min_savings_tokens",
+      label: "冷瘦身最小节省量",
+      type: "number",
+      min: 0,
+      max: 500000,
+      integer: true,
+      unit: "token",
+      help: "单次冷瘦身预计节省 token 低于该值时跳过改写（小窗口模型自动按预算 25% 封顶）；填 0 关闭绝对值门槛（默认 30000）。",
     },
   ],
 };
@@ -623,6 +689,15 @@ export const mcpConnectionSection: SectionDef = {
       type: "tags",
       placeholder: "输入工具原名后按回车",
       help: "触发懒加载时仍保持常驻暴露的高频工具名称（如 firecrawl_scrape）。",
+    },
+    {
+      key: "disconnect_grace_seconds",
+      label: "断线保留工具宽限",
+      type: "number",
+      min: 0,
+      max: 300,
+      unit: "秒",
+      help: "连接抖动重连期间保留工具定义的秒数，避免顶层 tools 列表闪断破坏缓存（期间调用直接返回断线错误）；填 0 立即撤下（默认 20 秒）。",
     },
   ],
 };
@@ -856,8 +931,15 @@ export function defaultContext(): ObjectValue {
   return {
     trigger_percent: 80,
     target_percent: 35,
+    prune_relief_percent: 45,
+    in_prefix_compaction: true,
+    pre_expiry_compact_seconds: 2700,
+    pre_expiry_compact_percent: 60,
+    pre_expiry_keep_recent_turns: 1,
     tool_output_max_chars: 100000,
-    cache_cold_seconds: 3600,
+    cache_cold_seconds: 7200,
+    cold_trim_min_savings_percent: 20,
+    cold_trim_min_savings_tokens: 30000,
   };
 }
 export function defaultSubagent(): ObjectValue {
@@ -911,6 +993,7 @@ export function defaultMcp(): ObjectValue {
     timeout: 600,
     defer_threshold: 40,
     eager_tools: [],
+    disconnect_grace_seconds: 20,
   };
 }
 

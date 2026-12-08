@@ -10,6 +10,7 @@ import pytest
 from qq_agent_harness.context import estimate_tokens
 from qq_agent_harness.contracts import ToolResult
 from qq_agent_harness.providers import (
+    IN_PREFIX_COMPACTION_MARKER,
     CompactionError,
     ContextLimitError,
     ContextWindowExceeded,
@@ -196,15 +197,20 @@ async def test_usage_counts_cached_input_once_and_reasoning_output_once(protocol
         }
     )
     bodies = []
+    headers = []
 
     def respond(request):
         body = json.loads(request.content)
         bodies.append(body)
+        headers.append(dict(request.headers))
+        is_compaction = "tools" not in body or IN_PREFIX_COMPACTION_MARKER in json.dumps(
+            body, ensure_ascii=False
+        )
         return httpx.Response(
             200,
             json=answer(
                 protocol,
-                "背景已归纳" if "tools" not in body else "ok",
+                "背景已归纳" if is_compaction else "ok",
                 **({"usage": usage} if len(bodies) == 1 else {}),
             ),
         )
@@ -222,7 +228,9 @@ async def test_usage_counts_cached_input_once_and_reasoning_output_once(protocol
         assert session.context_state["usage_source"] == "api_calibrated"
         await session.step([])
         assert session.context_state["compactions"] == 1
-    assert "tools" not in bodies[1]
+    assert "tools" in bodies[1]
+    assert IN_PREFIX_COMPACTION_MARKER in json.dumps(bodies[1], ensure_ascii=False)
+    assert headers[1].get("session-id") == headers[0].get("session-id")
 
 
 @pytest.mark.parametrize("invalid", ["empty", "tools", "truncated", "no_shrink"])
@@ -617,13 +625,19 @@ async def test_many_consecutive_steps_and_media_budget_recovery_after_compaction
     import base64
 
     bodies = []
+    normal_count = 0
 
     def respond(request):
+        nonlocal normal_count
         body = json.loads(request.content)
         bodies.append(body)
-        if "tools" not in body:
+        is_compaction = "tools" not in body or IN_PREFIX_COMPACTION_MARKER in json.dumps(
+            body, ensure_ascii=False
+        )
+        if is_compaction:
             return httpx.Response(200, json=answer("responses", "已摘要历史媒体和工具调用"))
-        if len([item for item in bodies if "tools" in item]) <= 24:
+        normal_count += 1
+        if normal_count <= 24:
             return httpx.Response(200, json=call_answer("responses", f"step-{len(bodies)}"))
         return httpx.Response(200, json=answer("responses", "all-done"))
 
@@ -675,12 +689,16 @@ async def test_many_consecutive_steps_and_media_budget_recovery_after_compaction
 async def test_session_id_header_stability_rotation_and_override():
     import uuid
 
-    seen_headers: list[tuple[bool, str | None]] = []
+    seen_headers: list[tuple[bool, str | None, str | None]] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
-        is_summary = "tools" not in body
-        seen_headers.append((is_summary, request.headers.get("session-id")))
+        is_summary = "tools" not in body or IN_PREFIX_COMPACTION_MARKER in json.dumps(
+            body, ensure_ascii=False
+        )
+        seen_headers.append(
+            (is_summary, request.headers.get("session-id"), request.headers.get("x-parent-session-id"))
+        )
         if is_summary:
             return httpx.Response(200, json=answer("chat_completions", "压缩摘要"))
         if len(seen_headers) == 1:
@@ -701,26 +719,50 @@ async def test_session_id_header_stability_rotation_and_override():
         session.begin_turn("第二轮")
         await session.step([])
 
-        warm_ids = [sid for _, sid in seen_headers]
+        warm_ids = [sid for _, sid, _ in seen_headers]
         assert warm_ids[0] is not None
         assert warm_ids[0] == str(uuid.UUID(warm_ids[0]))
         assert warm_ids == [warm_ids[0], warm_ids[0], warm_ids[0]]
 
-        # cold_trim 改写历史后自动轮换 Session-Id
+        # cold_trim 不再轮换 Session-Id，保住上游会话亲和与未改动前缀缓存
         changed, _, _ = session.cold_trim()
         assert changed
         await session.step([])
-        post_trim_id = seen_headers[-1][1]
-        assert post_trim_id is not None and post_trim_id != warm_ids[0]
+        assert seen_headers[-1][1] == warm_ids[0]
 
-        # 轮内摘要请求不带 Session-Id，压缩切换 epoch 后再次轮换
-        await session._compact([], force=True)
-        assert seen_headers[-1] == (True, None)
+        # 非强制热前缀压缩沿用同一 Session-Id；压缩后仍保持同一 Session-Id 复用 system+tools 缓存
+        await session._compact([], force=False)
+        assert seen_headers[-1][:2] == (True, warm_ids[0])
         session.end_turn("completed")
         session.begin_turn("第三轮")
         await session.step([])
-        post_compact_id = seen_headers[-1][1]
-        assert post_compact_id is not None and post_compact_id not in (warm_ids[0], post_trim_id)
+        assert seen_headers[-1][1] == warm_ids[0]
+
+        # force=True 走独立分块兜底摘要时不带 Session-Id
+        await session._compact([], force=True)
+        assert seen_headers[-1][:2] == (True, None)
+
+        # 切换路由（更换模型）后轮换 Session-Id
+        await session.configure(
+            ModelEndpoint(protocol="chat_completions", model="gemini-4-other"),
+            "固定人格",
+        )
+        await session.step([])
+        switched_id = seen_headers[-1][1]
+        assert switched_id is not None and switched_id != warm_ids[0]
+
+        # 子代理请求附带 X-Parent-Session-Id 继承主会话亲和
+        sub_session = ModelSession(
+            ep,
+            "子代理系统",
+            "子任务",
+            client=client,
+            default_request_kind="subagent",
+            parent_cache_session_id=warm_ids[0],
+        )
+        await sub_session.step([])
+        assert seen_headers[-1][1] == sub_session.cache_session_id()
+        assert seen_headers[-1][2] == warm_ids[0]
 
         # 服务商显式配置了 session-id 时不覆盖
         custom_ep = ModelEndpoint(
@@ -730,7 +772,7 @@ async def test_session_id_header_stability_rotation_and_override():
         )
         custom_session = ModelSession(custom_ep, "固定人格", "首轮", client=client)
         await custom_session.step([])
-        assert seen_headers[-1] == (False, "custom-fixed-id")
+        assert seen_headers[-1][:2] == (False, "custom-fixed-id")
 
 
 async def test_turn_compaction_overrides_high_reasoning_model_suffix():

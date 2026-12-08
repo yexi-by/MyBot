@@ -498,6 +498,8 @@ async def test_two_stage_pre_compaction_prunes_large_results_and_offloads_old_im
             max_context_tokens=26_000,
             tool_output_max_chars=6_000,
             cache_cold_seconds=300,
+            cold_trim_min_savings_percent=0,
+            cold_trim_min_savings_tokens=0,
             modalities=["image"],
             stream=False,
         )

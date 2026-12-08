@@ -70,18 +70,42 @@ class SessionModelSettings(ModelChoice):
 
 COMPACTION_TRIGGER_PERCENT = 80
 COMPACTION_TARGET_PERCENT = 35
+PRUNE_RELIEF_PERCENT = 45
 DEFAULT_TOOL_OUTPUT_MAX_CHARS = 100_000
+DEFAULT_CACHE_COLD_SECONDS = 7_200
+DEFAULT_COLD_TRIM_MIN_SAVINGS_PERCENT = 20
+DEFAULT_COLD_TRIM_MIN_SAVINGS_TOKENS = 30_000
+DEFAULT_PRE_EXPIRY_COMPACT_SECONDS = 2_700
+DEFAULT_PRE_EXPIRY_COMPACT_PERCENT = 60
+DEFAULT_PRE_EXPIRY_KEEP_RECENT_TURNS = 1
 
 
 class ContextSettings(Model):
-    """上下文工具入库溢写、冷缓存无损瘦身与轮内压缩比例策略。"""
+    """上下文工具入库溢写、冷缓存无损瘦身、热前缀压缩与临期预压缩策略。"""
 
     tool_output_max_chars: int = Field(
         default=DEFAULT_TOOL_OUTPUT_MAX_CHARS, ge=1000, le=1_000_000
     )
-    cache_cold_seconds: int = Field(default=3_600, ge=0, le=86_400)
+    cache_cold_seconds: int = Field(default=DEFAULT_CACHE_COLD_SECONDS, ge=0, le=86_400)
+    cold_trim_min_savings_percent: int = Field(
+        default=DEFAULT_COLD_TRIM_MIN_SAVINGS_PERCENT, ge=0, le=90
+    )
+    cold_trim_min_savings_tokens: int = Field(
+        default=DEFAULT_COLD_TRIM_MIN_SAVINGS_TOKENS, ge=0, le=500_000
+    )
     trigger_percent: int = Field(default=COMPACTION_TRIGGER_PERCENT, ge=20, le=95)
     target_percent: int = Field(default=COMPACTION_TARGET_PERCENT, ge=10, le=79)
+    prune_relief_percent: int = Field(default=PRUNE_RELIEF_PERCENT, ge=10, le=94)
+    in_prefix_compaction: bool = True
+    pre_expiry_compact_seconds: int = Field(
+        default=DEFAULT_PRE_EXPIRY_COMPACT_SECONDS, ge=0, le=86_400
+    )
+    pre_expiry_compact_percent: int = Field(
+        default=DEFAULT_PRE_EXPIRY_COMPACT_PERCENT, ge=10, le=94
+    )
+    pre_expiry_keep_recent_turns: int = Field(
+        default=DEFAULT_PRE_EXPIRY_KEEP_RECENT_TURNS, ge=0, le=10
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -211,10 +235,27 @@ class ModelEndpoint(ProviderSettings):
     max_context_tokens: int = Field(default=400_000, ge=4096)
     compaction_trigger_percent: int = Field(default=COMPACTION_TRIGGER_PERCENT, ge=20, le=95)
     compaction_target_percent: int = Field(default=COMPACTION_TARGET_PERCENT, ge=10, le=79)
+    prune_relief_percent: int = Field(default=PRUNE_RELIEF_PERCENT, ge=10, le=94)
     tool_output_max_chars: int = Field(
         default=DEFAULT_TOOL_OUTPUT_MAX_CHARS, ge=1000, le=1_000_000
     )
-    cache_cold_seconds: int = Field(default=3_600, ge=0, le=86_400)
+    cache_cold_seconds: int = Field(default=DEFAULT_CACHE_COLD_SECONDS, ge=0, le=86_400)
+    cold_trim_min_savings_percent: int = Field(
+        default=DEFAULT_COLD_TRIM_MIN_SAVINGS_PERCENT, ge=0, le=90
+    )
+    cold_trim_min_savings_tokens: int = Field(
+        default=DEFAULT_COLD_TRIM_MIN_SAVINGS_TOKENS, ge=0, le=500_000
+    )
+    in_prefix_compaction: bool = True
+    pre_expiry_compact_seconds: int = Field(
+        default=DEFAULT_PRE_EXPIRY_COMPACT_SECONDS, ge=0, le=86_400
+    )
+    pre_expiry_compact_percent: int = Field(
+        default=DEFAULT_PRE_EXPIRY_COMPACT_PERCENT, ge=10, le=94
+    )
+    pre_expiry_keep_recent_turns: int = Field(
+        default=DEFAULT_PRE_EXPIRY_KEEP_RECENT_TURNS, ge=0, le=10
+    )
     modalities: list[Modality] = Field(default_factory=lambda: ["text", "image"])
 
     def route_key(self) -> tuple[str, str, str, str]:
@@ -264,6 +305,8 @@ class MCPSettings(Model):
     defer_threshold: int = Field(default=40, ge=0, le=500)
     # 即使触发自动延迟代理，仍保持常驻顶层工具列表的高频工具名称（原始名或 mcp__<srv>__<name>）。
     eager_tools: list[str] = Field(default_factory=list)
+    # 断线重连宽限秒数：窗口内保留工具定义防顶层 tools 抖动破坏缓存，期间调用直接返回断线错误；0 表示立即撤下。
+    disconnect_grace_seconds: float = Field(default=20.0, ge=0.0, le=300.0)
 
 
 class WorkspaceSettings(Model):
@@ -393,8 +436,15 @@ class HarnessSettings(Model):
             max_context_tokens=choice.max_context_tokens,
             compaction_trigger_percent=context.trigger_percent,
             compaction_target_percent=context.target_percent,
+            prune_relief_percent=context.prune_relief_percent,
             tool_output_max_chars=context.tool_output_max_chars,
             cache_cold_seconds=context.cache_cold_seconds,
+            cold_trim_min_savings_percent=context.cold_trim_min_savings_percent,
+            cold_trim_min_savings_tokens=context.cold_trim_min_savings_tokens,
+            in_prefix_compaction=context.in_prefix_compaction,
+            pre_expiry_compact_seconds=context.pre_expiry_compact_seconds,
+            pre_expiry_compact_percent=context.pre_expiry_compact_percent,
+            pre_expiry_keep_recent_turns=context.pre_expiry_keep_recent_turns,
             modalities=effective_modalities,
         )
 

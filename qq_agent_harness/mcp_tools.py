@@ -118,6 +118,8 @@ class MCPManager:
         self.statuses: dict[str, JsonObject] = {}
         self.directories: dict[str, dict[str, ToolDefinition]] = {}
         self.connections: dict[str, asyncio.Event] = {}
+        self._bound_events: dict[str, asyncio.Event] = {}
+        self._grace_tasks: dict[str, asyncio.Task[None]] = {}
         self._digests: dict[str, str] = {}
         self._stderr_buffers: dict[str, _BoundedStderrBuffer] = {}
 
@@ -133,10 +135,48 @@ class MCPManager:
                 self.statuses[name] = {"state": "connecting"}
                 self.tasks.append(asyncio.create_task(self._serve(name, config)))
 
+    def _cancel_grace(self, name: str) -> None:
+        task = self._grace_tasks.pop(name, None)
+        if task is not None and not task.done():
+            task.cancel()
+
+    def _arm_grace_withdraw(
+        self, name: str, event: asyncio.Event, grace_seconds: float
+    ) -> None:
+        if name in self._grace_tasks and not self._grace_tasks[name].done():
+            return
+        if self._bound_events.get(name) is not event or not self.directories.get(name):
+            return
+
+        async def _grace() -> None:
+            try:
+                await asyncio.sleep(grace_seconds)
+                if self._bound_events.get(name) is event:
+                    self._withdraw(name)
+                    status = self.statuses.get(name)
+                    if status is not None and status.get("state") == "reconnecting":
+                        self.statuses[name] = {
+                            **status,
+                            "message": "MCP 连接持续中断，已撤下工具；等待重新连接",
+                        }
+            except asyncio.CancelledError:
+                return
+            finally:
+                if self._grace_tasks.get(name) is asyncio.current_task():
+                    self._grace_tasks.pop(name, None)
+
+        self._grace_tasks[name] = asyncio.create_task(_grace())
+
     async def close(self) -> None:
         for task in self.tasks:
             task.cancel()
-        await asyncio.gather(*self.tasks, return_exceptions=True)
+        grace_tasks = list(self._grace_tasks.values())
+        self._grace_tasks.clear()
+        for gtask in grace_tasks:
+            gtask.cancel()
+        await asyncio.gather(*self.tasks, *grace_tasks, return_exceptions=True)
+        for name in list(self.directories):
+            self._withdraw(name)
 
     async def _serve(self, name: str, config: MCPSettings) -> None:
         retry_delay = RETRY_INITIAL
@@ -146,6 +186,7 @@ class MCPManager:
             self.connections[name] = disconnected
             self.statuses[name] = {"state": "connecting"}
             connected_at: float | None = None
+            cancelled = False
             stderr_buf = _BoundedStderrBuffer()
             self._stderr_buffers[name] = stderr_buf
 
@@ -153,11 +194,15 @@ class MCPManager:
                 # 旧连接中尚未返回的调用不能撤掉重连后的新目录。
                 event.set()
                 if self.connections.get(name) is event:
-                    self._withdraw(name)
-                    status: JsonObject = {
-                        "state": "reconnecting",
-                        "message": "MCP 连接中断，已撤下工具；等待重新连接",
-                    }
+                    grace = config.disconnect_grace_seconds
+                    if grace > 0 and self.directories.get(name) and self._bound_events.get(name) is event:
+                        self._arm_grace_withdraw(name, event, grace)
+                        msg = f"MCP 连接中断，宽限 {grace:g} 秒内保留工具定义；等待重新连接"
+                    else:
+                        self._cancel_grace(name)
+                        self._withdraw(name)
+                        msg = "MCP 连接中断，已撤下工具；等待重新连接"
+                    status: JsonObject = {"state": "reconnecting", "message": msg}
                     if tail := stderr_buf.text():
                         status["stderr_tail"] = tail
                     self.statuses[name] = status
@@ -267,6 +312,7 @@ class MCPManager:
                                 "message": f"工具目录刷新失败{suffix}，保留上次可用目录；稍后重试",
                             }
             except asyncio.CancelledError:
+                cancelled = True
                 self.statuses[name] = {"state": "stopped"}
                 raise
             except Exception as error:
@@ -286,7 +332,12 @@ class MCPManager:
                     status_info["stderr_tail"] = tail
                 self.statuses[name] = status_info
             finally:
-                self._withdraw(name)
+                disconnected.set()
+                if cancelled or config.disconnect_grace_seconds <= 0:
+                    self._cancel_grace(name)
+                    self._withdraw(name)
+                elif self.directories.get(name) and self._bound_events.get(name) is disconnected:
+                    self._arm_grace_withdraw(name, disconnected, config.disconnect_grace_seconds)
                 if self.connections.get(name) is disconnected:
                     del self.connections[name]
             await asyncio.sleep(retry_delay)
@@ -334,6 +385,7 @@ class MCPManager:
     def _withdraw(self, name: str) -> None:
         # 精确移除自己登记的对象，服务名互为前缀时也不会删除别人的工具。
         self._digests.pop(name, None)
+        self._bound_events.pop(name, None)
         for tool_name, definition in self.directories.pop(name, {}).items():
             if self.registry.tools.get(tool_name) is definition:
                 del self.registry.tools[tool_name]
@@ -428,7 +480,11 @@ class MCPManager:
                 ensure_ascii=False,
             ).encode("utf-8")
         ).hexdigest()
-        if self._digests.get(name) == digest and self._directory_intact(name):
+        if (
+            self._digests.get(name) == digest
+            and self._directory_intact(name)
+            and self._bound_events.get(name) is disconnected
+        ):
             return
 
         final_definitions: list[ToolDefinition] = []
@@ -452,6 +508,7 @@ class MCPManager:
             )
             final_definitions.append(replace(base_def, deferred=True) if should_defer else base_def)
 
+        self._cancel_grace(name)
         self._withdraw(name)
         owned: dict[str, ToolDefinition] = {}
         self.directories[name] = owned
@@ -462,6 +519,7 @@ class MCPManager:
             self.registry.add(definition)
             owned[definition.name] = definition
         self._digests[name] = digest
+        self._bound_events[name] = disconnected
         deferred_count = sum(1 for item in owned.values() if item.deferred)
         self.statuses[name] = {
             **self.statuses.get(name, {}),

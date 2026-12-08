@@ -1,5 +1,8 @@
 """人格和知识库之外固定加载的运行与安全规则。"""
 
+import json
+from collections.abc import Sequence
+
 SILENT_RESPONSE = "本轮不发言。"
 
 SYSTEM_RULES = f"""
@@ -16,3 +19,51 @@ SYSTEM_RULES = f"""
 
 def compose_prompt(persona: str) -> str:
     return SYSTEM_RULES + "\n\n人格设定：\n" + persona
+
+
+def append_static_catalogs(
+    base_prompt: str,
+    *,
+    skills: Sequence[tuple[str, str]] = (),
+    deferred_builtin: Sequence[tuple[str, Sequence[str]]] = (),
+    deferred_mcp: Sequence[tuple[str, int]] = (),
+) -> str:
+    """将技能与按需工具静态目录确定性拼入 system 尾部，既稳定前缀缓存又避免首条用户消息跨群撞车。"""
+    blocks: list[str] = []
+    if skills:
+        blocks.append(
+            json.dumps(
+                {
+                    "可用技能目录": [{"名称": name, "说明": desc} for name, desc in skills],
+                    "说明": "处理对应任务前先调用 skill__load 读取规范。",
+                },
+                ensure_ascii=False,
+            )
+        )
+    if deferred_builtin:
+        blocks.append(
+            json.dumps(
+                {
+                    "按需内置工具目录": [
+                        {"分类": cat, "工具": list(names)} for cat, names in deferred_builtin
+                    ],
+                    "说明": "调用 qq__search_tools 查看定义，再用 qq__call_tool 调用。",
+                },
+                ensure_ascii=False,
+            )
+        )
+    if deferred_mcp:
+        blocks.append(
+            json.dumps(
+                {
+                    "按需MCP工具目录": [
+                        {"服务": server, "工具数": count} for server, count in deferred_mcp
+                    ],
+                    "说明": "调用 qq__search_tools（传关键词或 category='mcp.<服务名>'）查看定义，再用 qq__call_tool 调用。",
+                },
+                ensure_ascii=False,
+            )
+        )
+    if not blocks:
+        return base_prompt
+    return base_prompt + "\n\n工具与技能目录：\n" + "\n".join(blocks)

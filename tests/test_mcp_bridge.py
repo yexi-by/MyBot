@@ -87,7 +87,9 @@ if __name__ == '__main__':
         await manager.close()
 
 
-def restarting_server(tmp_path: Path, mode: str) -> tuple[MCPManager, ToolRegistry, Path, Path]:
+def restarting_server(
+    tmp_path: Path, mode: str, *, disconnect_grace_seconds: float = 0.0
+) -> tuple[MCPManager, ToolRegistry, Path, Path]:
     """使用真实子进程和 JSON-RPC 管道，模拟服务重启、响应前掉线与 tools/list_changed 通知。"""
     server = tmp_path / "restarting_mcp.py"
     starts = tmp_path / "starts.txt"
@@ -157,6 +159,7 @@ for line in sys.stdin:
         command=sys.executable,
         args=[str(server), str(starts), str(effects), mode],
         timeout=3,
+        disconnect_grace_seconds=disconnect_grace_seconds,
     )
     settings = HarnessSettings(
         groups={
@@ -255,6 +258,55 @@ async def test_stdio_recovery_never_replays_unknown_effect(tmp_path, monkeypatch
         )
         assert result.status == "ok"
         assert effects.read_text() == "1"
+    finally:
+        await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_disconnect_grace_keeps_tools_during_brief_reconnect_and_rejects_calls(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(mcp_tools, "RETRY_INITIAL", 0.4)
+    monkeypatch.setattr(mcp_tools, "RETRY_MAX", 0.4)
+    manager, registry, starts, _ = restarting_server(
+        tmp_path, "idle_disconnect", disconnect_grace_seconds=5.0
+    )
+    await manager.start()
+    try:
+        await wait_until(lambda: manager.statuses["fixture"]["state"] == "connected")
+        await wait_until(lambda: manager.statuses["fixture"]["state"] == "reconnecting")
+        # 宽限期内工具定义保留在注册表中防前缀抖动，但调用立即返回 MCPDisconnected。
+        assert "mcp__fixture__echo" in registry.tools
+        context = ToolContext(
+            ConversationScope(bot_id="bot", kind="group", peer_id="g"), "turn", FakeConnection()
+        )
+        during_outage = await registry.execute(context, "mcp__fixture__echo", {"text": "ping"})
+        assert during_outage.status == "error"
+        assert during_outage.error_type == "MCPDisconnected"
+        # 重连成功后自动绑定新连接并可正常调用。
+        await wait_until(lambda: manager.statuses["fixture"]["state"] == "connected")
+        assert int(starts.read_text()) == 2
+        recovered = await registry.execute(context, "mcp__fixture__echo", {"text": "ok"})
+        assert recovered.status == "ok"
+    finally:
+        await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_disconnect_grace_withdraws_tools_after_grace_expires(tmp_path, monkeypatch):
+    monkeypatch.setattr(mcp_tools, "RETRY_INITIAL", 2.0)
+    monkeypatch.setattr(mcp_tools, "RETRY_MAX", 2.0)
+    manager, registry, starts, _ = restarting_server(
+        tmp_path, "idle_disconnect", disconnect_grace_seconds=0.15
+    )
+    await manager.start()
+    try:
+        await wait_until(lambda: manager.statuses["fixture"]["state"] == "connected")
+        await wait_until(lambda: manager.statuses["fixture"]["state"] == "reconnecting")
+        assert "mcp__fixture__echo" in registry.tools
+        # 超过宽限期仍未连上则正式撤下工具。
+        await wait_until(lambda: "mcp__fixture__echo" not in registry.tools)
+        assert int(starts.read_text()) == 1
     finally:
         await manager.close()
 

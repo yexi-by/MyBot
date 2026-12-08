@@ -74,7 +74,7 @@ const turnStates: Record<string, Label> = {
   idle: { text: "等待唤醒", tone: "neutral" },
   queued: { text: "排队中", tone: "neutral" },
   running: { text: "运行中", tone: "accent" },
-  compacting: { text: "轮内压缩", tone: "warning" },
+  compacting: { text: "上下文压缩", tone: "warning" },
   retrying: { text: "等待重试", tone: "warning" },
 };
 export const turnState = (state: string | undefined): Label =>

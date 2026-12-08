@@ -27,6 +27,7 @@ from ..engine import (
     execute_tool_calls,
     resolve_call_target,
 )
+from ..prompts import append_static_catalogs
 from ..providers import (
     CompactionError,
     ContextLimitError,
@@ -120,6 +121,7 @@ class SubagentManager:
         on_record: m.RecordCallback | None = None,
         on_media: m.MediaCallback | None = None,
         get_parent_session_id: m.SessionIdLookup | None = None,
+        get_parent_cache_session_id: m.SessionIdLookup | None = None,
         provider_coordinator: ProviderCoordinator | None = None,
         workspace_inspector: m.WorkspaceInspector | None = None,
         max_active_per_scope: int | None = None,
@@ -130,6 +132,7 @@ class SubagentManager:
         self.get_store, self.registry, self.session_factory = get_store, registry, session_factory
         self.get_napcat, self.on_wake, self.on_record = get_napcat, on_wake, on_record
         self.on_media, self.get_parent_session_id = on_media, get_parent_session_id
+        self.get_parent_cache_session_id = get_parent_cache_session_id
         self.provider_coordinator = provider_coordinator or ProviderCoordinator()
         self.workspace_inspector = workspace_inspector
         self._max_active_per_scope = max_active_per_scope
@@ -163,10 +166,20 @@ class SubagentManager:
         cleaned = scrub(active[0]) if active else None
         return cleaned if isinstance(cleaned, dict) else None
 
-    def _bind_session(self, session: ModelSession, store: ConfigStore) -> None:
+    def _bind_session(self, record: SubagentRecord, session: ModelSession, store: ConfigStore) -> None:
         session.default_request_kind = "subagent"
         session.coordinator = self.provider_coordinator
         session.media_limit = store.settings.napcat.media_max_bytes
+        parent_cache_id = (
+            self.get_parent_cache_session_id(record.scope.key)
+            if self.get_parent_cache_session_id is not None
+            else ""
+        )
+        if not parent_cache_id and record.parent_subagent_id:
+            parent_rec = self.records.get(record.parent_subagent_id)
+            if parent_rec is not None and parent_rec.model is not None:
+                parent_cache_id = parent_rec.model.cache_session_id()
+        session.parent_cache_session_id = parent_cache_id
 
     def _cancel_timeout_watch(self, record: SubagentRecord) -> None:
         watch = record.timeout_watch_handle
@@ -242,35 +255,24 @@ class SubagentManager:
             return matched
         return next((e for e in endpoints if self.provider_coordinator.is_available(e)), endpoints[0])
 
-    def _inject_background(
-        self, session: ModelSession, scope: ConversationScope, tool_filter: Callable[[ToolDefinition], bool]
-    ) -> None:
+    def _compose_system_prompt(
+        self, scope: ConversationScope, tool_filter: Callable[[ToolDefinition], bool]
+    ) -> str:
         store = self.get_store()
         skill_tool = self.registry.tools.get(SKILL_TOOL_NAME)
-        if skill_tool and self.registry.permitted(scope, skill_tool)[0]:
-            if skills := [(s.name, s.description) for s in discover_skills(store)]:
-                session.add_background(
-                    json.dumps({"可用技能目录": [{"名称": n, "说明": d} for n, d in skills]}, ensure_ascii=False),
-                    "background",
-                )
-        if deferred_builtin := self.registry.deferred_builtin_summary(scope, tool_filter=tool_filter):
-            session.add_background(
-                json.dumps(
-                    {
-                        "按需内置工具目录": [
-                            {"分类": cat, "工具": names} for cat, names in deferred_builtin
-                        ],
-                        "说明": "调用 qq__search_tools 查看定义，再用 qq__call_tool 调用。",
-                    },
-                    ensure_ascii=False,
-                ),
-                "background",
-            )
-        if deferred := self.registry.deferred_mcp_summary(scope, tool_filter=tool_filter):
-            session.add_background(
-                json.dumps({"按需MCP工具目录": [{"服务": s, "工具数": c} for s, c in deferred]}, ensure_ascii=False),
-                "background",
-            )
+        skills = (
+            [(s.name, s.description) for s in discover_skills(store)]
+            if skill_tool and self.registry.permitted(scope, skill_tool)[0]
+            else []
+        )
+        deferred_builtin = self.registry.deferred_builtin_summary(scope, tool_filter=tool_filter)
+        deferred_mcp = self.registry.deferred_mcp_summary(scope, tool_filter=tool_filter)
+        return append_static_catalogs(
+            SUBAGENT_SYSTEM_PREFIX,
+            skills=skills,
+            deferred_builtin=deferred_builtin,
+            deferred_mcp=deferred_mcp,
+        )
 
     def _launch(self, record: SubagentRecord) -> bool:
         if self.closed or record.cancel_requested:
@@ -291,16 +293,16 @@ class SubagentManager:
                 prompt["父子代理"] = record.parent_subagent_id
             if record.context_hint:
                 prompt["补充背景"] = record.context_hint
+            tf = subagent_tool_filter(depth=record.depth, max_depth=self._max_depth_for(record.scope))
+            system_prompt = self._compose_system_prompt(record.scope, tf)
             session = self.session_factory(
-                self._pick_endpoint(endpoints), SUBAGENT_SYSTEM_PREFIX, json.dumps(prompt, ensure_ascii=False)
+                self._pick_endpoint(endpoints), system_prompt, json.dumps(prompt, ensure_ascii=False)
             )
             session.spill_store = record.spill_store
-            tf = subagent_tool_filter(depth=record.depth, max_depth=self._max_depth_for(record.scope))
-            self._inject_background(session, record.scope, tf)
             record.model = session
             self._emit(record, f"启动后台子代理「{record.title}」（{record.id}）", "running")
 
-        self._bind_session(record.model, store)
+        self._bind_session(record, record.model, store)
         record.state, record.finished_at = "running", None
         record.started_at = record.touch()
         self.records.move_to_end(record.id)
@@ -433,8 +435,12 @@ class SubagentManager:
         endpoints = store.settings.subagent_endpoints(record.scope, reasoning_effort=record.reasoning_effort)
         if not endpoints:
             raise ValueError("所属会话未配置有效模型，无法续跑子代理")
-        await record.model.configure(self._pick_endpoint(endpoints, record.model.settings), SUBAGENT_SYSTEM_PREFIX)
-        self._bind_session(record.model, store)
+        tf = subagent_tool_filter(depth=record.depth, max_depth=self._max_depth_for(record.scope))
+        await record.model.configure(
+            self._pick_endpoint(endpoints, record.model.settings),
+            self._compose_system_prompt(record.scope, tf),
+        )
+        self._bind_session(record, record.model, store)
         record.model.begin_turn(
             json.dumps(
                 {"来源会话": record.scope.model_dump(mode="json"), "来源": label, "子代理续跑指令": text},

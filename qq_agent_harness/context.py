@@ -35,6 +35,7 @@ __all__ = [
     "ModelReply",
     "ModelResponse",
     "ProviderError",
+    "SummaryOrigin",
     "ToolCall",
     "ToolGroup",
     "UsageDetails",
@@ -113,6 +114,9 @@ class MediaInput:
     filename: str = ""
 
 
+SummaryOrigin = Literal["", "turn", "pre_expiry"]
+
+
 @dataclass(frozen=True)
 class ItemNote:
     """面向只读投影的条目标注视图；只含元信息，不含正文。"""
@@ -120,7 +124,7 @@ class ItemNote:
     kind: ItemKind
     turn: int
     at: float
-    origin: Literal["", "turn"] = ""
+    origin: SummaryOrigin = ""
     model: str = ""
     pruned: bool = False
     spill_ref: str | None = None
@@ -309,7 +313,7 @@ class ContextEntry:
     call_id: str | None = None
     tool_name: str | None = None
     group_id: str | None = None
-    origin: Literal["", "turn"] = ""
+    origin: SummaryOrigin = ""
     model: str = ""
     media_bytes: int = 0
     est_tokens: int = 0
@@ -338,14 +342,14 @@ class ContextEntry:
         )
 
 
-def _compact_tool_result_text(
+def _plan_compact_tool_result_text(
     raw: str,
     *,
     tool_name: str | None,
     spill_ref: str | None,
-    spill_store: OutputSpillStore | None = None,
-) -> tuple[str, str | None] | None:
-    """将已完成历史轮次的工具结果折叠为保留换行与缩进的预览回执，并在必要时转存溢写区。"""
+    has_spill_store: bool,
+) -> tuple[JsonObject, str | None, str | None] | None:
+    """为历史轮次工具结果规划保留换行与缩进的预览回执，不提前写入 spill_store。"""
     if len(raw) <= COLD_PRUNE_PREVIEW_CHARS + 160:
         return None
     status = "ok"
@@ -395,11 +399,13 @@ def _compact_tool_result_text(
     probe_encoded = json.dumps(compact, ensure_ascii=False)
     if len(probe_encoded) + 40 >= len(raw):
         return None
-    if detected_spill is None and spill_store is not None:
-        detected_spill = spill_store.put(tool_name or "tool", preview_source).spill_id
-        compact["spill_id"] = detected_spill
-    encoded = json.dumps(compact, ensure_ascii=False)
-    return (encoded, detected_spill) if len(encoded) < len(raw) else None
+    pending_spill_source: str | None = None
+    if detected_spill is None and has_spill_store:
+        pending_spill_source = preview_source
+        probe_with_id = {**compact, "spill_id": "sp_000000000000"}
+        if len(json.dumps(probe_with_id, ensure_ascii=False)) >= len(raw):
+            return None
+    return compact, detected_spill, pending_spill_source
 
 
 def _split_oversized_entry(entry: ContextEntry, item: JsonValue, budget: int) -> list[JsonValue]:
@@ -546,7 +552,7 @@ class ContextLedger:
         call_id: str | None = None,
         tool_name: str | None = None,
         group_id: str | None = None,
-        origin: Literal["", "turn"] = "",
+        origin: SummaryOrigin = "",
         model: str = "",
         media_bytes: int = 0,
     ) -> ContextEntry:
@@ -953,12 +959,12 @@ class ContextLedger:
             self.usage_anchor = (details.input_tokens + output_tokens, post_step_est)
 
     @staticmethod
-    def _unload_media_entry(
+    def _plan_unload_media_parts(
         entry: ContextEntry, *, text_type: str, reason: str | None = None
-    ) -> bool:
+    ) -> list[JsonValue] | None:
         parts = entry.payload.get("content")
         if not isinstance(parts, list):
-            return False
+            return None
         new_parts: list[JsonValue] = []
         item_changed = False
 
@@ -1003,7 +1009,14 @@ class ContextLedger:
                 item_changed = True
             else:
                 new_parts.append(part)
-        if not item_changed:
+        return new_parts if item_changed else None
+
+    @classmethod
+    def _unload_media_entry(
+        cls, entry: ContextEntry, *, text_type: str, reason: str | None = None
+    ) -> bool:
+        new_parts = cls._plan_unload_media_parts(entry, text_type=text_type, reason=reason)
+        if new_parts is None:
             return False
         entry.payload["content"] = new_parts
         entry.pruned = True
@@ -1037,9 +1050,14 @@ class ContextLedger:
         protect_turn: int | None = None,
         allow_current_turn_old_groups: bool = False,
         spill_store: OutputSpillStore | None = None,
+        min_savings_percent: int = 0,
+        min_savings_tokens: int = 0,
+        max_after_tokens: int | None = None,
+        extra_est: int = 0,
     ) -> tuple[bool, int, int]:
-        """Tier 1 零模型开销瘦身：仅在冷缓存高占用或即将触发压缩时执行，不破坏热缓存。"""
-        before = self.total_tokens()
+        """Tier 1 零模型开销瘦身：先预演收益，达标后才原地提交，未达标时零副作用。"""
+        before = self.total_tokens(extra_est=extra_est)
+        before_est = self.conversation_est_tokens() + self.tools_est_tokens + extra_est
         cutoff_turn = self.turn if protect_turn is None else protect_turn
         protected_groups: set[str] = set()
         if allow_current_turn_old_groups:
@@ -1053,6 +1071,11 @@ class ContextLedger:
         changed = False
         text_type = "text" if protocol == "chat_completions" else "input_text"
         new_entries: list[ContextEntry] = []
+        # 延迟提交计划，确保未满足最小收益门槛或目标回落线时零状态变更、零溢写污染。
+        tool_plans: list[tuple[ContextEntry, str, JsonObject, str | None, str | None]] = []
+        media_plans: list[tuple[ContextEntry, list[JsonValue]]] = []
+        reasoning_plans: list[tuple[ContextEntry, bool, bool]] = []
+        candidate_conv_tokens = 0
 
         latest_knowledge_id = next(
             (e.entry_id for e in reversed(self.entries) if e.kind == "knowledge"),
@@ -1072,14 +1095,17 @@ class ContextLedger:
             in_protected_turn = entry.turn >= cutoff_turn
             if in_protected_turn and not allow_current_turn_old_groups:
                 new_entries.append(entry)
+                candidate_conv_tokens += entry.est_tokens
                 continue
             if in_protected_turn and allow_current_turn_old_groups:
                 if entry.group_id is None or entry.group_id in protected_groups:
                     new_entries.append(entry)
+                    candidate_conv_tokens += entry.est_tokens
                     continue
 
             if entry.pinned:
                 new_entries.append(entry)
+                candidate_conv_tokens += entry.est_tokens
                 continue
 
             # 1. 折叠历史已完成工具回执（幂等，豁免关键检索/技能/溢写/子代理回读工具）。
@@ -1096,27 +1122,45 @@ class ContextLedger:
                     else ""
                 )
                 if field_name and isinstance(raw_val := entry.payload.get(field_name), str):
-                    compacted = _compact_tool_result_text(
+                    planned = _plan_compact_tool_result_text(
                         raw_val,
                         tool_name=entry.tool_name,
                         spill_ref=entry.spill_ref,
-                        spill_store=spill_store,
+                        has_spill_store=spill_store is not None,
                     )
-                    if compacted is not None:
-                        encoded_val, new_spill = compacted
-                        entry.payload[field_name] = encoded_val
-                        if new_spill:
-                            entry.spill_ref = new_spill
-                        entry.pruned = True
-                        entry.recompute_tokens()
+                    if planned is not None:
+                        compact, detected_spill, pending_spill = planned
+                        probe = (
+                            {**compact, "spill_id": "sp_000000000000"}
+                            if pending_spill is not None
+                            else compact
+                        )
+                        probe_payload = {
+                            **entry.payload,
+                            field_name: json.dumps(probe, ensure_ascii=False),
+                        }
+                        tool_plans.append(
+                            (entry, field_name, compact, detected_spill, pending_spill)
+                        )
+                        candidate_conv_tokens += estimate_tokens(probe_payload)
                         changed = True
+                        new_entries.append(entry)
+                        continue
                 new_entries.append(entry)
+                candidate_conv_tokens += entry.est_tokens
                 continue
 
             # 2. 卸载历史轮次内联媒体 base64（图片/音频/文件/视频）。
             if entry.kind == "media" and not entry.pruned:
-                if self._unload_media_entry(entry, text_type=text_type):
+                new_parts = self._plan_unload_media_parts(entry, text_type=text_type)
+                if new_parts is not None:
+                    media_plans.append((entry, new_parts))
+                    candidate_conv_tokens += estimate_tokens(
+                        {**entry.payload, "content": new_parts}
+                    )
                     changed = True
+                else:
+                    candidate_conv_tokens += entry.est_tokens
                 new_entries.append(entry)
                 continue
 
@@ -1127,21 +1171,63 @@ class ContextLedger:
                         changed = True
                         continue
                 else:
-                    stripped = False
-                    if "reasoning_content" in entry.payload:
-                        del entry.payload["reasoning_content"]
-                        stripped = True
-                    if "reasoning_details" in entry.payload and not entry.payload.get("tool_calls"):
-                        del entry.payload["reasoning_details"]
-                        stripped = True
-                    if stripped:
-                        entry.recompute_tokens()
+                    strip_rc = "reasoning_content" in entry.payload
+                    strip_rd = "reasoning_details" in entry.payload and not entry.payload.get(
+                        "tool_calls"
+                    )
+                    if strip_rc or strip_rd:
+                        probe_payload = {
+                            k: v
+                            for k, v in entry.payload.items()
+                            if not (
+                                (strip_rc and k == "reasoning_content")
+                                or (strip_rd and k == "reasoning_details")
+                            )
+                        }
+                        reasoning_plans.append((entry, strip_rc, strip_rd))
+                        candidate_conv_tokens += estimate_tokens(probe_payload)
                         changed = True
+                        new_entries.append(entry)
+                        continue
 
             new_entries.append(entry)
+            candidate_conv_tokens += entry.est_tokens
 
         if not changed:
             return False, before, before
+
+        candidate_after = candidate_conv_tokens + self.tools_est_tokens + extra_est
+        saved_est = max(0, before_est - candidate_after)
+        if min_savings_tokens > 0 and saved_est < min_savings_tokens:
+            return False, before, before
+        if min_savings_percent > 0 and saved_est * 100 < max(1, before_est) * min_savings_percent:
+            return False, before, before
+        if max_after_tokens is not None and candidate_after > max_after_tokens:
+            return False, before, before
+
+        for entry, field_name, compact, detected_spill, pending_spill in tool_plans:
+            final_spill = detected_spill
+            if pending_spill is not None and spill_store is not None:
+                final_spill = spill_store.put(entry.tool_name or "tool", pending_spill).spill_id
+                compact["spill_id"] = final_spill
+            entry.payload[field_name] = json.dumps(compact, ensure_ascii=False)
+            if final_spill:
+                entry.spill_ref = final_spill
+            entry.pruned = True
+            entry.recompute_tokens()
+
+        for entry, new_parts in media_plans:
+            entry.payload["content"] = new_parts
+            entry.pruned = True
+            entry.media_bytes = 0
+            entry.recompute_tokens()
+
+        for entry, strip_rc, strip_rd in reasoning_plans:
+            if strip_rc:
+                entry.payload.pop("reasoning_content", None)
+            if strip_rd:
+                entry.payload.pop("reasoning_details", None)
+            entry.recompute_tokens()
 
         self.entries = new_entries
         live_groups = {
@@ -1154,5 +1240,5 @@ class ContextLedger:
         self.version += 1
         self.last_usage = UsageDetails()
         self.usage_anchor = None
-        after = self.total_tokens()
+        after = self.total_tokens(extra_est=extra_est)
         return True, before, after

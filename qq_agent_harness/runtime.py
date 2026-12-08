@@ -34,7 +34,7 @@ from .engine import (
 )
 from .napcat.arguments import ReadMedia
 from .napcat.media import MediaBatch
-from .prompts import SILENT_RESPONSE, compose_prompt
+from .prompts import SILENT_RESPONSE, append_static_catalogs, compose_prompt
 from .providers import (
     CompactionError,
     ContextLimitError,
@@ -46,7 +46,7 @@ from .providers import (
 )
 from .registry import ToolRegistry
 from .session_view import project, scrub
-from .settings import HarnessSettings, ModelEndpoint
+from .settings import HarnessSettings, ModelEndpoint, compaction_reasoning_effort
 from .skills import SKILL_TOOL_NAME, discover_skills
 from .spill import OutputSpillStore
 
@@ -74,9 +74,6 @@ class ConversationSession:
     generated_media: OrderedDict[str, GeneratedMedia] = field(default_factory=OrderedDict)
     spill_store: OutputSpillStore = field(default_factory=OutputSpillStore)
     knowledge: list[tuple[str, str]] = field(default_factory=list)
-    skills_catalog: list[tuple[str, str]] = field(default_factory=list)
-    deferred_mcp_catalog: list[tuple[str, int]] = field(default_factory=list)
-    deferred_builtin_catalog: list[tuple[str, list[str]]] = field(default_factory=list)
     updated_at: float = 0
     outcome: str = ""
     retained_bytes: int = 0
@@ -93,9 +90,6 @@ class ConversationSession:
         """基于账本条目增量估算的轻量内存计量，避免每次全量 json.dumps(items)。"""
         model_bytes = self.model.ledger.approx_bytes() if self.model else 0
         meta_bytes = sum(len(p.encode("utf-8")) + len(t.encode("utf-8")) for p, t in self.knowledge)
-        meta_bytes += sum(
-            len(n.encode("utf-8")) + len(d.encode("utf-8")) for n, d in self.skills_catalog
-        )
         media_bytes = sum(
             len(item.content) + len(item.id) + len(item.mime_type)
             for item in self.generated_media.values()
@@ -138,6 +132,8 @@ class AgentRuntime:
         self.provider_coordinator = provider_coordinator or ProviderCoordinator()
         self.pending: dict[str, list[Message]] = {}
         self.workers: dict[str, asyncio.Task[None]] = {}
+        self.pre_expiry_tasks: dict[str, asyncio.Task[None]] = {}
+        self.pre_expiry_active: set[str] = set()
         self.turns: dict[str, JsonObject] = {}
         self.activity: deque[JsonObject] = deque(maxlen=store.settings.runtime.activity_limit)
         self.semaphore = asyncio.Semaphore(store.settings.runtime.concurrent_conversations)
@@ -157,7 +153,171 @@ class AgentRuntime:
         """应用生命周期兼容钩子（无后台轮询任务）。"""
 
     def on_config_updated(self) -> None:
-        """配置热重载兼容钩子。"""
+        """配置热重载：同步空闲会话上下文策略并重算缓存临期预压缩定时器。"""
+        if self.closing:
+            return
+        for key, retained in list(self.sessions.items()):
+            if key in self.workers or key in self.pre_expiry_active:
+                continue
+            model = retained.model
+            if model is None:
+                self._cancel_pre_expiry_now(key)
+                continue
+            ctx = self.store.settings.conversation(retained.scope).context
+            model.settings = model.settings.model_copy(
+                update={
+                    "compaction_trigger_percent": ctx.trigger_percent,
+                    "compaction_target_percent": ctx.target_percent,
+                    "prune_relief_percent": ctx.prune_relief_percent,
+                    "tool_output_max_chars": ctx.tool_output_max_chars,
+                    "cache_cold_seconds": ctx.cache_cold_seconds,
+                    "cold_trim_min_savings_percent": ctx.cold_trim_min_savings_percent,
+                    "cold_trim_min_savings_tokens": ctx.cold_trim_min_savings_tokens,
+                    "in_prefix_compaction": ctx.in_prefix_compaction,
+                    "pre_expiry_compact_seconds": ctx.pre_expiry_compact_seconds,
+                    "pre_expiry_compact_percent": ctx.pre_expiry_compact_percent,
+                    "pre_expiry_keep_recent_turns": ctx.pre_expiry_keep_recent_turns,
+                }
+            )
+            self._schedule_pre_expiry(key)
+
+    def _cancel_pre_expiry_now(self, key: str, *, pop: bool = True) -> asyncio.Task[None] | None:
+        task = self.pre_expiry_tasks.pop(key, None) if pop else self.pre_expiry_tasks.get(key)
+        if task is not None and not task.done():
+            task.cancel()
+        return task
+
+    async def _await_cancel_pre_expiry(self, key: str) -> None:
+        task = self._cancel_pre_expiry_now(key, pop=True)
+        if task is not None:
+            with suppress(asyncio.CancelledError):
+                await task
+        self.pre_expiry_active.discard(key)
+
+    def _schedule_pre_expiry(self, key: str) -> None:
+        """空闲且上下文超过临期预压缩比例时挂载一次性定时器，无轮询开销。"""
+        self._cancel_pre_expiry_now(key, pop=True)
+        if self.closing or key in self.workers or self.pending.get(key) or key in self.stopping:
+            return
+        retained = self.sessions.get(key)
+        if retained is None or retained.model is None:
+            return
+        conv = self.store.settings.conversation(retained.scope)
+        delay_seconds = conv.context.pre_expiry_compact_seconds
+        if not conv.enabled or delay_seconds <= 0:
+            return
+        model = retained.model
+        if not model.can_pre_expiry_compact():
+            return
+        elapsed = (
+            max(0.0, time.monotonic() - model.ledger.last_request_at)
+            if model.ledger.last_request_at > 0.0
+            else 0.0
+        )
+        remaining = max(0.0, float(delay_seconds) - elapsed)
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self.pre_expiry_tasks[key] = asyncio.create_task(
+            self._pre_expiry_worker(key, retained.session_id, model.version, remaining)
+        )
+
+    async def _pre_expiry_worker(
+        self, key: str, expected_session_id: str, expected_version: int, delay: float
+    ) -> None:
+        try:
+            if delay > 0:
+                await asyncio.sleep(delay)
+            retained = self.sessions.get(key)
+            if (
+                self.closing
+                or key in self.workers
+                or self.pending.get(key)
+                or key in self.stopping
+                or retained is None
+                or retained.session_id != expected_session_id
+                or retained.model is None
+                or retained.model.version != expected_version
+            ):
+                return
+            conv = self.store.settings.conversation(retained.scope)
+            if not conv.enabled or conv.context.pre_expiry_compact_seconds <= 0:
+                return
+            model = retained.model
+            if not model.can_pre_expiry_compact():
+                return
+            endpoints = self.store.settings.session_endpoints(retained.scope)
+            compaction_chain = [
+                ep.model_copy(update={"reasoning_effort": compaction_reasoning_effort(ep.model)})
+                for ep in endpoints
+            ]
+
+            def should_commit() -> bool:
+                return (
+                    not self.closing
+                    and key not in self.workers
+                    and not self.pending.get(key)
+                    and key not in self.stopping
+                    and self.sessions.get(key) is retained
+                    and retained.session_id == expected_session_id
+                    and retained.model is model
+                    and model.version == expected_version
+                    and not model.ledger.turn_open
+                )
+
+            def on_pre_expiry_event(event: JsonObject) -> None:
+                phase = event.get("phase")
+                if phase == "compacting":
+                    self.record(key, "compaction", "缓存即将过期，正在执行临期预压缩", status="running")
+                elif phase == "compacted":
+                    if retained.knowledge and not model.contains("knowledge"):
+                        retained.knowledge = []
+                    self.record(
+                        key,
+                        "compaction",
+                        f"缓存临期预压缩完成：{event.get('before_tokens')} → {event.get('after_tokens')} token",
+                        status="completed",
+                    )
+
+            self.pre_expiry_active.add(key)
+            prev_ctx_cb = model.on_context_event
+            prev_req_cb = model.on_request_event
+            model.on_context_event = on_pre_expiry_event
+            model.on_request_event = lambda event: self._model_request_event(key, event)
+            try:
+                await model.compact_pre_expiry(
+                    endpoints=compaction_chain,
+                    keep_recent_turns=conv.context.pre_expiry_keep_recent_turns,
+                    should_commit=should_commit,
+                )
+            finally:
+                if model.on_context_event is on_pre_expiry_event:
+                    model.on_context_event = prev_ctx_cb
+                model.on_request_event = prev_req_cb
+                self.pre_expiry_active.discard(key)
+            retained.updated_at = time.time()
+            retained.retained_bytes = retained.measure()
+        except asyncio.CancelledError:
+            return
+        except (CompactionError, ContextLimitError, ProviderError) as exc:
+            self.record(
+                key,
+                "compaction",
+                f"缓存临期预压缩未完成，原上下文已保留：{exc}",
+                status="warning",
+            )
+        except Exception as exc:
+            logger.error(
+                "pre_expiry_compaction_failed scope=%s error_type=%s",
+                key,
+                type(exc).__name__,
+                exc_info=True,
+            )
+        finally:
+            self.pre_expiry_active.discard(key)
+            if self.pre_expiry_tasks.get(key) is asyncio.current_task():
+                self.pre_expiry_tasks.pop(key, None)
 
     def record(self, scope_key: str, kind: str, message: str, **extra: str | int) -> None:
         self.activity.append(
@@ -202,7 +362,7 @@ class AgentRuntime:
         label = {
             "model": "模型请求",
             "subagent": "子代理模型请求",
-            "compaction": "轮内压缩请求",
+            "compaction": "上下文压缩请求",
         }.get(str(kind), "模型请求")
         level = (
             logging.ERROR
@@ -291,6 +451,8 @@ class AgentRuntime:
             return False
         queue.append(message)
         self.seen[identity] = now
+        # 新消息到达立即中止尚未提交的临期预压缩（保留任务句柄供 _worker 等待退出，确保严格串行）。
+        self._cancel_pre_expiry_now(key, pop=False)
         if key not in self.workers:
             self.stopping.discard(key)
             self.turns[key] = {"scope_key": key, "state": "queued", "started_at": time.time()}
@@ -329,6 +491,12 @@ class AgentRuntime:
         if retained is None or retained.model is None:
             return ""
         return retained.session_id
+
+    def cache_session_id_for(self, key: str) -> str:
+        retained = self.sessions.get(key)
+        if retained is None or retained.model is None:
+            return ""
+        return retained.model.cache_session_id()
 
     def attach_generated_media(
         self, key: str, parent_session_id: str, item: GeneratedMedia
@@ -389,10 +557,12 @@ class AgentRuntime:
             return
         else:
             self.pending.pop(key, None)
+            self._schedule_pre_expiry(key)
         await self._trim_sessions()
 
     async def _worker(self, key: str) -> None:
         try:
+            await self._await_cancel_pre_expiry(key)
             while self.pending.get(key):
                 turn = self.turns.get(key)
                 if turn is None or turn.get("state") != "queued":
@@ -425,12 +595,15 @@ class AgentRuntime:
                 (
                     key
                     for key in self.sessions
-                    if key not in self.workers and not self._has_active_subagents(key)
+                    if key not in self.workers
+                    and key not in self.pre_expiry_active
+                    and not self._has_active_subagents(key)
                 ),
                 None,
             )
             if idle is None:
                 return
+            await self._await_cancel_pre_expiry(idle)
             retained = self.sessions.pop(idle)
             if retained.model:
                 await retained.model.close()
@@ -557,11 +730,9 @@ class AgentRuntime:
                 m.model_dump(mode="json", exclude={"scope"}) for m in batch
             ]
             conversation = json.dumps(wake_payload, ensure_ascii=False)
-            persona = self.store.resolve_file(config.conversation(scope).persona_file).read_text(
-                encoding="utf-8"
-            )
+            system_prompt = self._compose_system_prompt(scope, config)
             if retained is None or retained.model is None:
-                session = self.session_factory(endpoint, compose_prompt(persona), conversation)
+                session = self.session_factory(endpoint, system_prompt, conversation)
                 if retained is None:
                     retained = ConversationSession(session, scope)
                     self.sessions[key] = retained
@@ -574,7 +745,7 @@ class AgentRuntime:
             else:
                 session = retained.model
                 session.spill_store = retained.spill_store
-                await session.configure(endpoint, compose_prompt(persona))
+                await session.configure(endpoint, system_prompt)
                 session.begin_turn(conversation)
                 turn_started = True
             self.sessions.move_to_end(key)
@@ -788,9 +959,6 @@ class AgentRuntime:
             )
         elif phase == "compacted":
             if retained := self.sessions.get(key):
-                retained.skills_catalog = []
-                retained.deferred_mcp_catalog = []
-                retained.deferred_builtin_catalog = []
                 if retained.knowledge and not session.contains("knowledge"):
                     retained.knowledge = []
             self.record(
@@ -824,6 +992,25 @@ class AgentRuntime:
             history_error = "历史消息读取失败，本轮仅包含当前收到的消息。"
         return history, history_error
 
+    def _compose_system_prompt(self, scope: ConversationScope, config: HarnessSettings) -> str:
+        persona = self.store.resolve_file(config.conversation(scope).persona_file).read_text(
+            encoding="utf-8"
+        )
+        skill_tool = self.registry.tools.get(SKILL_TOOL_NAME)
+        skills = (
+            [(item.name, item.description) for item in discover_skills(self.store)]
+            if skill_tool is not None and self.registry.permitted(scope, skill_tool)[0]
+            else []
+        )
+        deferred_builtin = self.registry.deferred_builtin_summary(scope)
+        deferred_mcp = self.registry.deferred_mcp_summary(scope)
+        return append_static_catalogs(
+            compose_prompt(persona),
+            skills=skills,
+            deferred_builtin=deferred_builtin,
+            deferred_mcp=deferred_mcp,
+        )
+
     def _add_background(
         self,
         session: ModelSession,
@@ -850,54 +1037,6 @@ class AgentRuntime:
                 "knowledge",
             )
             retained.knowledge = knowledge
-
-        skill_tool = self.registry.tools.get(SKILL_TOOL_NAME)
-        if skill_tool is not None and self.registry.permitted(scope, skill_tool)[0]:
-            skills = [(item.name, item.description) for item in discover_skills(self.store)]
-            if skills and skills != retained.skills_catalog:
-                session.add_background(
-                    json.dumps(
-                        {
-                            "可用技能目录": [{"名称": name, "说明": desc} for name, desc in skills],
-                            "说明": "处理对应任务前先调用 skill__load 读取规范。",
-                        },
-                        ensure_ascii=False,
-                    ),
-                    "background",
-                )
-                retained.skills_catalog = skills
-
-        deferred_builtin = self.registry.deferred_builtin_summary(scope)
-        if deferred_builtin and deferred_builtin != retained.deferred_builtin_catalog:
-            session.add_background(
-                json.dumps(
-                    {
-                        "按需内置工具目录": [
-                            {"分类": cat, "工具": names} for cat, names in deferred_builtin
-                        ],
-                        "说明": "调用 qq__search_tools 查看定义，再用 qq__call_tool 调用。",
-                    },
-                    ensure_ascii=False,
-                ),
-                "background",
-            )
-            retained.deferred_builtin_catalog = deferred_builtin
-
-        deferred_mcp = self.registry.deferred_mcp_summary(scope)
-        if deferred_mcp and deferred_mcp != retained.deferred_mcp_catalog:
-            session.add_background(
-                json.dumps(
-                    {
-                        "按需MCP工具目录": [
-                            {"服务": server, "工具数": count} for server, count in deferred_mcp
-                        ],
-                        "说明": "调用 qq__search_tools（传关键词或 category='mcp.<服务名>'）查看定义，再用 qq__call_tool 调用。",
-                    },
-                    ensure_ascii=False,
-                ),
-                "background",
-            )
-            retained.deferred_mcp_catalog = deferred_mcp
 
         current_ids = {message.message_id for message in batch}
         waiting_ids = {message.message_id for message in self.pending.get(key, [])}
@@ -982,9 +1121,11 @@ class AgentRuntime:
             )
 
     async def cancel(self, key: str) -> bool:
+        was_pre_expiry = key in self.pre_expiry_active
+        await self._await_cancel_pre_expiry(key)
         task = self.workers.get(key)
         if task is None:
-            return False
+            return was_pre_expiry
         self.stopping.add(key)
         self.pending.pop(key, None)
         task.cancel()
@@ -1014,6 +1155,7 @@ class AgentRuntime:
                 await self.subagents.clear_scope(key)
         elif self.subagents is not None:
             await self.subagents.clear_scope(key)
+        await self._await_cancel_pre_expiry(key)
         if self.sessions.get(key) is not retained:
             raise KeyError(key)
         if key in self.workers or self._has_active_subagents(key):
@@ -1021,9 +1163,6 @@ class AgentRuntime:
         model, retained.model = retained.model, None
         retained.session_id = uuid.uuid4().hex
         retained.knowledge = []
-        retained.skills_catalog = []
-        retained.deferred_mcp_catalog = []
-        retained.deferred_builtin_catalog = []
         retained.generated_media.clear()
         retained.spill_store.clear()
         retained.message_ids.clear()
@@ -1037,6 +1176,7 @@ class AgentRuntime:
 
     async def close(self) -> None:
         self.closing = True
+        await asyncio.gather(*(self._await_cancel_pre_expiry(key) for key in list(self.pre_expiry_tasks)))
         await asyncio.gather(*(self.cancel(key) for key in list(self.workers)))
         sessions, self.sessions = self.sessions, OrderedDict()
         await asyncio.gather(
@@ -1047,6 +1187,8 @@ class AgentRuntime:
         turn = self.turns.get(key)
         if turn is not None:
             return str(turn.get("state", "queued"))
+        if key in self.pre_expiry_active:
+            return "compacting"
         return "queued" if key in self.workers else "idle"
 
     def _summary(self, key: str, retained: ConversationSession) -> JsonObject:

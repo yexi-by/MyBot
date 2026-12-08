@@ -703,7 +703,7 @@ function StandaloneEntry({
       <details className="session-standalone">
         <summary>
           <span className="entry-label">系统提示</span>
-          <span className="tiny muted">运行规则与人格，每轮按当前配置更新</span>
+          <span className="tiny muted">运行规则、人格与静态目录，按当前配置更新</span>
         </summary>
         <pre className="entry-pre">{entry.text}</pre>
       </details>
@@ -713,7 +713,11 @@ function StandaloneEntry({
       <section className="session-standalone session-digest">
         <div className="entry-head">
           <span className="entry-label">
-            {entry.origin === "idle" ? "历史压缩摘要" : "轮内压缩摘要"}
+            {entry.origin === "pre_expiry"
+              ? "临期预压缩摘要"
+              : entry.origin === "idle"
+                ? "历史压缩摘要"
+                : "轮内压缩摘要"}
           </span>
           <span className="tiny muted">
             {(entry.turn !== null ? "第 " + entry.turn + " 轮" : "") + "生成，替代了更早的原文"}
