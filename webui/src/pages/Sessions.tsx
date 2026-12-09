@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import {
   ArrowDown,
@@ -35,6 +35,7 @@ import {
   SegmentedBar,
   StatusDot,
   Tooltip,
+  useCollapsiblePresence,
 } from "../components/primitives";
 import type { SegmentedBarSegment } from "../components/primitives";
 import {
@@ -44,7 +45,6 @@ import {
   MasterDetail,
   QQAvatar,
   SearchInput,
-  getDetailScroller,
 } from "../components/shell";
 import { SubagentRailToggle, SubagentsAside } from "../components/SubagentsAside";
 import { conversationRoute, scopeLabel } from "../lib/conversations";
@@ -81,11 +81,13 @@ import {
   messageText,
   pretty,
   resetSession,
+  sameJsonValue,
   sendPreview,
   sendSubagentInstruction,
   senderLabel,
   sessionRoute,
   shortModelName,
+  stabilizeBlocks,
   stopSubagent,
   stopTurn,
   subagentRoute,
@@ -275,7 +277,21 @@ function compactScalarPreview(value: Json | undefined): Array<[string, string]> 
   return pairs;
 }
 
-function PayloadViewer({
+const PayloadPre = memo(function PayloadPre({
+  text,
+  highlight,
+}: {
+  text: string;
+  highlight: boolean;
+}) {
+  const rendered = useMemo(
+    () => (highlight ? renderHighlightedJson(text) : text),
+    [highlight, text],
+  );
+  return <pre className="entry-pre payload-pre">{rendered}</pre>;
+});
+
+const PayloadViewer = memo(function PayloadViewer({
   label,
   value,
   defaultOpen = false,
@@ -291,10 +307,6 @@ function PayloadViewer({
   const stats = useMemo(() => estimateTextStats(text), [text]);
   const scalarPairs = useMemo(() => (isString ? null : compactScalarPreview(value)), [isString, value]);
   const shouldHighlight = !isString && stats.bytes <= HIGHLIGHT_BYTE_LIMIT;
-  const rendered = useMemo(
-    () => (shouldHighlight ? renderHighlightedJson(text) : text),
-    [shouldHighlight, text],
-  );
 
   const meta =
     stats.lines > 1
@@ -303,6 +315,7 @@ function PayloadViewer({
 
   return (
     <Disclosure
+      lazy
       variant={variant}
       defaultOpen={defaultOpen}
       className="payload-viewer"
@@ -326,10 +339,10 @@ function PayloadViewer({
       }
       actions={<CopyButton text={text} label={"复制" + label} />}
     >
-      <pre className="entry-pre payload-pre">{rendered}</pre>
+      <PayloadPre text={text} highlight={shouldHighlight} />
     </Disclosure>
   );
-}
+});
 
 /* ---------- 左侧会话列表与单行容量条 ---------- */
 
@@ -1024,25 +1037,19 @@ interface ToolGroupBucket {
   }>;
 }
 
-function AvailableToolsDrawer({
-  open,
-  onClose,
+function AvailableToolsDrawerBody({
   names,
   catalog,
   settingsRoute,
+  onClose,
 }: {
-  open: boolean;
-  onClose: () => void;
   names: string[];
   catalog: ToolCatalog;
   settingsRoute: string;
+  onClose: () => void;
 }) {
   const [query, setQuery] = useState("");
   const [openGroups, setOpenGroups] = useState<Set<string> | null>(null);
-
-  useEffect(() => {
-    if (!open) setQuery("");
-  }, [open]);
 
   const groups = useMemo<ToolGroupBucket[]>(() => {
     const order = new Map(catalog.categories.map((cat, idx) => [cat.id, idx]));
@@ -1150,6 +1157,7 @@ function AvailableToolsDrawer({
     return (
       <Disclosure
         key={group.id}
+        lazy
         variant="card"
         open={isExpanded}
         onOpenChange={(next) => {
@@ -1170,6 +1178,7 @@ function AvailableToolsDrawer({
             return (
               <li key={name} className="tools-drawer-item">
                 <Disclosure
+                  lazy
                   variant="subtle"
                   summary={
                     <span className="tools-item-head">
@@ -1235,19 +1244,7 @@ function AvailableToolsDrawer({
     filteredGroups.every((g) => effectiveOpen.has(g.id));
 
   return (
-    <Dialog
-      open={open}
-      onClose={onClose}
-      variant="drawer"
-      size="lg"
-      title={
-        <span className="row">
-          <span>当前可用工具</span>
-          <Badge tone="accent">{names.length}</Badge>
-        </span>
-      }
-      description="按内置分类与 MCP 服务分组展示本会话当前已开放给模型的工具定义。"
-    >
+    <>
       <div className="tools-drawer-toolbar">
         <SearchInput
           value={query}
@@ -1310,13 +1307,95 @@ function AvailableToolsDrawer({
           )}
         </div>
       )}
+    </>
+  );
+}
+
+function AvailableToolsDrawer({
+  open,
+  onClose,
+  names,
+  catalog,
+  settingsRoute,
+}: {
+  open: boolean;
+  onClose: () => void;
+  names: string[];
+  catalog: ToolCatalog;
+  settingsRoute: string;
+}) {
+  return (
+    <Dialog
+      open={open}
+      onClose={onClose}
+      variant="drawer"
+      size="lg"
+      title={
+        <span className="row">
+          <span>当前可用工具</span>
+          <Badge tone="accent">{names.length}</Badge>
+        </span>
+      }
+      description="按内置分类与 MCP 服务分组展示本会话当前已开放给模型的工具定义。"
+    >
+      <AvailableToolsDrawerBody
+        names={names}
+        catalog={catalog}
+        settingsRoute={settingsRoute}
+        onClose={onClose}
+      />
     </Dialog>
   );
 }
 
 /* ---------- 时间线条目渲染（聊天气泡 / 轨迹行 / 旁白 / 边界） ---------- */
 
-function MessageLine({ message, botId, tag }: { message: QQMessage; botId: string; tag?: string }) {
+const EMPTY_ENTRIES: SessionEntry[] = [];
+const EMPTY_MESSAGES: QQMessage[] = [];
+const EMPTY_STEERS: QueuedSteer[] = [];
+const EMPTY_SUBAGENTS = new Map<string, SubagentSummary>();
+
+function useStableSubagentsMap(
+  runtimeSubs: readonly SubagentSummary[],
+  detailSubs?: readonly SubagentSummary[],
+): Map<string, SubagentSummary> {
+  const prevRef = useRef<Map<string, SubagentSummary>>(EMPTY_SUBAGENTS);
+  return useMemo(() => {
+    if (!runtimeSubs.length && (!detailSubs || !detailSubs.length)) {
+      prevRef.current = EMPTY_SUBAGENTS;
+      return EMPTY_SUBAGENTS;
+    }
+    const next = new Map<string, SubagentSummary>();
+    for (const item of runtimeSubs) next.set(item.subagent_id, item);
+    if (detailSubs) {
+      for (const item of detailSubs) next.set(item.subagent_id, item);
+    }
+    const prev = prevRef.current;
+    if (prev.size === next.size) {
+      let same = true;
+      for (const [id, val] of next) {
+        const old = prev.get(id);
+        if (!old || !sameJsonValue(old, val)) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return prev;
+    }
+    prevRef.current = next;
+    return next;
+  }, [runtimeSubs, detailSubs]);
+}
+
+const MessageLine = memo(function MessageLine({
+  message,
+  botId,
+  tag,
+}: {
+  message: QQMessage;
+  botId: string;
+  tag?: string;
+}) {
   const sender = senderLabel(message, botId);
   return (
     <li className="qq-chat-item is-peer">
@@ -1333,9 +1412,9 @@ function MessageLine({ message, botId, tag }: { message: QQMessage; botId: strin
       </div>
     </li>
   );
-}
+});
 
-function EntryCard({
+const EntryCard = memo(function EntryCard({
   label,
   note,
   tone = "neutral",
@@ -1358,9 +1437,9 @@ function EntryCard({
       <div className="entry-body">{children}</div>
     </li>
   );
-}
+});
 
-function OutcomeView({ result }: { result: ToolOutcome }) {
+const OutcomeView = memo(function OutcomeView({ result }: { result: ToolOutcome }) {
   return (
     <div className="entry-outcome">
       {result.message && <p className="small secondary">{result.message}</p>}
@@ -1377,10 +1456,10 @@ function OutcomeView({ result }: { result: ToolOutcome }) {
       )}
     </div>
   );
-}
+});
 
-/** Bot 发送 QQ 消息气泡：去重标题，原始参数/回执收入角落极小 `</>` 图标按需展开。 */
-function SendMessageBubble({
+/** Bot 发送 QQ 消息气泡：去重标题，原始参数/回执收入角落极小 `</>` 图标按需惰性展开。 */
+const SendMessageBubble = memo(function SendMessageBubble({
   entry,
   botId,
 }: {
@@ -1388,6 +1467,11 @@ function SendMessageBubble({
   botId: string;
 }) {
   const [inspectOpen, setInspectOpen] = useState(false);
+  const {
+    mounted: inspectMounted,
+    visualOpen: inspectVisualOpen,
+    panelRef: inspectPanelRef,
+  } = useCollapsiblePresence(inspectOpen, true, 240);
   const preview = sendPreview(entry.name, entry.arguments);
   const args = object(entry.arguments);
   const target =
@@ -1429,29 +1513,32 @@ function SendMessageBubble({
             <p className="tiny danger-text">{entry.result.message}</p>
           )}
           <div
-            className={"bubble-inspect-panel" + (inspectOpen ? " is-open" : "")}
-            aria-hidden={!inspectOpen || undefined}
+            ref={inspectPanelRef}
+            className={"bubble-inspect-panel" + (inspectVisualOpen ? " is-open" : "")}
+            aria-hidden={!inspectVisualOpen || undefined}
             inert={!inspectOpen ? true : undefined}
           >
             <div className="bubble-inspect-inner">
-              <div className="bubble-inspect-body">
-                <div className="tiny muted row wrap">
-                  <span className="mono">{entry.name}</span>
-                  {elapsed !== null && <span className="num">耗时 {formatCompactElapsed(elapsed)}</span>}
+              {inspectMounted && (
+                <div className="bubble-inspect-body">
+                  <div className="tiny muted row wrap">
+                    <span className="mono">{entry.name}</span>
+                    {elapsed !== null && <span className="num">耗时 {formatCompactElapsed(elapsed)}</span>}
+                  </div>
+                  <PayloadViewer label="发送参数" value={entry.arguments} variant="subtle" />
+                  {entry.result && <OutcomeView result={entry.result} />}
                 </div>
-                <PayloadViewer label="发送参数" value={entry.arguments} variant="subtle" />
-                {entry.result && <OutcomeView result={entry.result} />}
-              </div>
+              )}
             </div>
           </div>
         </div>
       </div>
     </li>
   );
-}
+});
 
-/** 内部工具调用紧凑轨迹行（用于 Trace Group 内）：单行高信噪比，点击平滑展开详情。 */
-function TraceRow({
+/** 内部工具调用紧凑轨迹行（用于 Trace Group 内）：单行高信噪比，点击平滑惰性展开详情。 */
+const TraceRow = memo(function TraceRow({
   entry,
   tools,
   scopeKey,
@@ -1494,6 +1581,7 @@ function TraceRow({
       <span className={"trace-node tone-" + dotTone + (isRunning ? " is-pulsing" : "")} aria-hidden="true" />
       <div className="trace-content">
         <Disclosure
+          lazy
           variant="subtle"
           className="trace-disclosure"
           summary={
@@ -1581,10 +1669,10 @@ function TraceRow({
       </div>
     </li>
   );
-}
+});
 
 /** 极简轮次结束分隔胶囊：常态省去尝试次数与 10 位消息 ID，放入 Tooltip。 */
-function BoundaryEntry({ entry }: { entry: EntryOf<"boundary"> }) {
+const BoundaryEntry = memo(function BoundaryEntry({ entry }: { entry: EntryOf<"boundary"> }) {
   const receipts = entry.sent_receipts ?? [];
   const status = resultStatus(entry.outcome);
   const ids = receipts
@@ -1622,7 +1710,7 @@ function BoundaryEntry({ entry }: { entry: EntryOf<"boundary"> }) {
       </Tooltip>
     </li>
   );
-}
+});
 
 const mediaKindLabels: Record<string, string> = {
   image: "图片",
@@ -1631,7 +1719,27 @@ const mediaKindLabels: Record<string, string> = {
   file: "文件",
 };
 
-function EntryView({
+const KnowledgeFilesList = memo(function KnowledgeFilesList({
+  files,
+}: {
+  files: EntryOf<"knowledge">["files"];
+}) {
+  return (
+    <>
+      {files.map((file) => (
+        <div key={file.path} className="entry-file">
+          <div className="row">
+            <p className="tiny muted mono grow">{file.path}</p>
+            <CopyButton text={file.text} label={`复制 ${file.path}`} />
+          </div>
+          <pre className="entry-pre">{file.text}</pre>
+        </div>
+      ))}
+    </>
+  );
+});
+
+const EntryView = memo(function EntryView({
   entry,
   botId,
 }: {
@@ -1690,6 +1798,7 @@ function EntryView({
       return (
         <li className="session-fold-row">
           <Disclosure
+            lazy
             variant="row"
             summary={
               <span className="fold-summary">
@@ -1705,15 +1814,7 @@ function EntryView({
               </span>
             }
           >
-            {entry.files.map((file) => (
-              <div key={file.path} className="entry-file">
-                <div className="row">
-                  <p className="tiny muted mono grow">{file.path}</p>
-                  <CopyButton text={file.text} label={`复制 ${file.path}`} />
-                </div>
-                <pre className="entry-pre">{file.text}</pre>
-              </div>
-            ))}
+            <KnowledgeFilesList files={entry.files} />
           </Disclosure>
         </li>
       );
@@ -1789,7 +1890,7 @@ function EntryView({
         </EntryCard>
       );
   }
-}
+});
 
 /** 汇总历史消息折叠头行：时间区间 + 前 2-3 名发言者摘要。 */
 function summarizeHistoryMessages(messages: QQMessage[], botId: string): {
@@ -1822,6 +1923,57 @@ function summarizeHistoryMessages(messages: QQMessage[], botId: string): {
   return { timeRange, speakers };
 }
 
+const HistoryMessageList = memo(function HistoryMessageList({
+  messages,
+  botId,
+}: {
+  messages: QQMessage[];
+  botId: string;
+}) {
+  const keyedMsgs = useMemo(
+    () => assignStableKeys(messages, (msg) => msg.message_id || `${msg.sender_id}:${msg.time}`),
+    [messages],
+  );
+  return (
+    <ul className="session-messages">
+      {keyedMsgs.map(({ key, item: message }) => (
+        <MessageLine key={key} message={message} botId={botId} />
+      ))}
+    </ul>
+  );
+});
+
+const HistoryDisclosure = memo(function HistoryDisclosure({
+  messages,
+  botId,
+}: {
+  messages: QQMessage[];
+  botId: string;
+}) {
+  const { timeRange, speakers } = useMemo(
+    () => summarizeHistoryMessages(messages, botId),
+    [messages, botId],
+  );
+  return (
+    <li className="session-fold-row">
+      <Disclosure
+        lazy
+        variant="row"
+        className="session-history-disclosure"
+        summary={
+          <span className="fold-summary">
+            <span className="entry-label">补入历史消息 {messages.length} 条</span>
+            {timeRange && <span className="tiny muted num nowrap">{timeRange}</span>}
+            {speakers && <span className="tiny muted truncate">{speakers}</span>}
+          </span>
+        }
+      >
+        <HistoryMessageList messages={messages} botId={botId} />
+      </Disclosure>
+    </li>
+  );
+});
+
 type TurnItem =
   | { type: "history"; key: string; messages: QQMessage[] }
   | { type: "traces"; key: string; calls: EntryOf<"call">[] }
@@ -1836,7 +1988,7 @@ function isEntryVisibleInChatMode(entry: SessionEntry, isSubagent: boolean): boo
   return false;
 }
 
-function TurnSection({
+const TurnSection = memo(function TurnSection({
   block,
   current,
   botId,
@@ -1864,10 +2016,13 @@ function TurnSection({
   const started = wake?.at ?? block.entries[0]?.at ?? null;
   const status = boundary ? resultStatus(boundary.outcome) : null;
 
-  const visibleEntries =
-    viewMode === "chat"
-      ? block.entries.filter((entry) => isEntryVisibleInChatMode(entry, isSubagent))
-      : block.entries;
+  const visibleEntries = useMemo(
+    () =>
+      viewMode === "chat"
+        ? block.entries.filter((entry) => isEntryVisibleInChatMode(entry, isSubagent))
+        : block.entries,
+    [block.entries, viewMode, isSubagent],
+  );
 
   const hiddenTraceCount = block.entries.length - visibleEntries.length;
 
@@ -1927,32 +2082,7 @@ function TurnSection({
       <ol className="session-entries">
         {items.map((item) => {
           if (item.type === "history") {
-            const { timeRange, speakers } = summarizeHistoryMessages(item.messages, botId);
-            const keyedMsgs = assignStableKeys(
-              item.messages,
-              (msg) => msg.message_id || `${msg.sender_id}:${msg.time}`,
-            );
-            return (
-              <li key={item.key} className="session-fold-row">
-                <Disclosure
-                  variant="row"
-                  className="session-history-disclosure"
-                  summary={
-                    <span className="fold-summary">
-                      <span className="entry-label">补入历史消息 {item.messages.length} 条</span>
-                      {timeRange && <span className="tiny muted num nowrap">{timeRange}</span>}
-                      {speakers && <span className="tiny muted truncate">{speakers}</span>}
-                    </span>
-                  }
-                >
-                  <ul className="session-messages">
-                    {keyedMsgs.map(({ key, item: message }) => (
-                      <MessageLine key={key} message={message} botId={botId} />
-                    ))}
-                  </ul>
-                </Disclosure>
-              </li>
-            );
+            return <HistoryDisclosure key={item.key} messages={item.messages} botId={botId} />;
           }
 
           if (item.type === "traces") {
@@ -1979,9 +2109,9 @@ function TurnSection({
       </ol>
     </section>
   );
-}
+});
 
-function StandaloneEntry({
+const StandaloneEntry = memo(function StandaloneEntry({
   entry,
   botId,
   viewMode,
@@ -1992,21 +2122,26 @@ function StandaloneEntry({
   viewMode: TimelineViewMode;
   isSubagent: boolean;
 }) {
+  const stats = useMemo(
+    () => (entry.kind === "system" || entry.kind === "transfer" ? estimateTextStats(entry.text) : null),
+    [entry],
+  );
+
   if (viewMode === "chat" && !isEntryVisibleInChatMode(entry, isSubagent)) {
     return null;
   }
 
   if (entry.kind === "system") {
-    const stats = estimateTextStats(entry.text);
     return (
       <Disclosure
+        lazy
         variant="row"
         className="session-system-disclosure"
         summary={
           <span className="fold-summary">
             <span className="entry-label">系统提示</span>
             <span className="tiny muted num">
-              {formatNumber(stats.chars)} 字 · 约 {formatCompactTokens(stats.estTokens)} token
+              {formatNumber(stats?.chars ?? 0)} 字 · 约 {formatCompactTokens(stats?.estTokens ?? 0)} token
             </span>
           </span>
         }
@@ -2042,15 +2177,15 @@ function StandaloneEntry({
   }
 
   if (entry.kind === "transfer") {
-    const stats = estimateTextStats(entry.text);
     return (
       <Disclosure
+        lazy
         variant="row"
         className="session-system-disclosure"
         summary={
           <span className="fold-summary">
             <span className="entry-label">切换模型前的资料</span>
-            <span className="tiny muted num">{formatNumber(stats.chars)} 字</span>
+            <span className="tiny muted num">{formatNumber(stats?.chars ?? 0)} 字</span>
           </span>
         }
         actions={<CopyButton text={entry.text} label="复制转入资料" />}
@@ -2065,11 +2200,11 @@ function StandaloneEntry({
       <EntryView entry={entry} botId={botId} />
     </ol>
   );
-}
+});
 
 /* ---------- 实时命令尾块（归位到子代理时间线最底端） ---------- */
 
-function LiveExecutionBlock({ live }: { live: LiveExecution }) {
+const LiveExecutionBlock = memo(function LiveExecutionBlock({ live }: { live: LiveExecution }) {
   const queued = live.state === "queued";
   return (
     <section className="live-exec-card" aria-label="实时工作区命令">
@@ -2092,282 +2227,73 @@ function LiveExecutionBlock({ live }: { live: LiveExecution }) {
       </div>
     </section>
   );
-}
+});
 
-/* ---------- 时间线主组件（独立滚动 + 修复 autoFollow + 零 ResizeObserver 拽底） ---------- */
+/* ---------- 时间线列表正文（独立记忆化，避免滚动显隐回底胶囊时重渲染整棵列表） ---------- */
 
-function Timeline({
+const TimelineContent = memo(function TimelineContent({
   entries,
-  sessionKey,
-  marker,
-  liveBytes = 0,
   active,
-  cleared = false,
   botId,
+  tools,
   scopeKey,
   subagentsById,
   onSubagentChanged,
-  onRefresh,
   viewMode,
   onResetViewMode,
-  isSubagent = false,
-  pendingMessages = [],
-  liveExecution = null,
-  queuedSteers = [],
-  title = "保留的上下文",
-  emptyTitle,
-  emptyDetail,
+  isSubagent,
+  pendingMessages,
+  liveExecution,
+  queuedSteers,
 }: {
   entries: SessionEntry[];
-  sessionKey: string;
-  marker: string;
-  liveBytes?: number;
   active: boolean;
-  cleared?: boolean;
   botId: string;
+  tools: Map<string, string>;
   scopeKey?: string;
   subagentsById?: Map<string, SubagentSummary>;
   onSubagentChanged?: () => void;
-  onRefresh?: () => void;
   viewMode: TimelineViewMode;
   onResetViewMode?: () => void;
-  isSubagent?: boolean;
-  pendingMessages?: QQMessage[];
-  liveExecution?: LiveExecution | null;
-  queuedSteers?: QueuedSteer[];
-  title?: string;
-  emptyTitle?: string;
-  emptyDetail?: string;
+  isSubagent: boolean;
+  pendingMessages: QQMessage[];
+  liveExecution: LiveExecution | null;
+  queuedSteers: QueuedSteer[];
 }) {
-  const { titles: tools } = useToolCatalog();
-  const hasAnyContent =
-    entries.length > 0 ||
-    pendingMessages.length > 0 ||
-    Boolean(liveExecution) ||
-    queuedSteers.length > 0;
-  const blocks = useMemo(() => groupEntries(entries), [entries]);
+  const prevBlocksRef = useRef<TimelineBlock[]>([]);
+  const blocks = useMemo(() => {
+    const next = stabilizeBlocks(prevBlocksRef.current, groupEntries(entries));
+    prevBlocksRef.current = next;
+    return next;
+  }, [entries]);
   const keyedBlocks = useMemo(() => assignStableKeys(blocks, blockFingerprint), [blocks]);
 
-  const sectionRef = useRef<HTMLElement>(null);
-  const endRef = useRef<HTMLDivElement>(null);
-  const autoFollow = useRef(true);
-  const initializedFor = useRef("");
-  const seenMarker = useRef("");
-  const seenLiveBytes = useRef(liveBytes);
-  const lastScrollTop = useRef<number | null>(null);
-  const programmaticUntil = useRef(0);
-  const lastPullRefresh = useRef(0);
-  const [fresh, setFresh] = useState(false);
-  const [showJump, setShowJump] = useState(false);
-
-  const readScroll = useCallback(() => {
-    const scroller = getDetailScroller(sectionRef.current);
-    if (scroller) {
-      return {
-        top: scroller.scrollTop,
-        client: scroller.clientHeight,
-        height: scroller.scrollHeight,
-        distance: scroller.scrollHeight - (scroller.scrollTop + scroller.clientHeight),
-      };
-    }
-    const doc = document.documentElement;
-    const top = window.scrollY;
-    const client = window.innerHeight;
-    const height = doc.scrollHeight;
-    return { top, client, height, distance: height - (top + client) };
-  }, []);
-
-  const scrollToBottom = useCallback((smooth = false) => {
-    const behavior: ScrollBehavior = smooth && !prefersReducedMotion() ? "smooth" : "instant";
-    programmaticUntil.current = performance.now() + (behavior === "smooth" ? 480 : 120);
-    const scroller = getDetailScroller(sectionRef.current);
-    if (scroller) {
-      scroller.scrollTo({ top: scroller.scrollHeight, behavior });
-    } else {
-      window.scrollTo({ top: document.documentElement.scrollHeight, behavior });
-    }
-  }, []);
-
-  // 打开或切换会话后，直接定位到最底部并启用自动跟随。
-  useLayoutEffect(() => {
-    if (!hasAnyContent || initializedFor.current === sessionKey) return;
-    initializedFor.current = sessionKey;
-    seenMarker.current = marker;
-    seenLiveBytes.current = liveBytes;
-    autoFollow.current = true;
-    setFresh(false);
-    setShowJump(false);
-    scrollToBottom(false);
-    const raf1 = requestAnimationFrame(() => {
-      if (autoFollow.current) scrollToBottom(false);
-    });
-    const raf2 = requestAnimationFrame(() => {
-      lastScrollTop.current = readScroll().top;
-    });
-    return () => {
-      cancelAnimationFrame(raf1);
-      cancelAnimationFrame(raf2);
-    };
-  }, [hasAnyContent, sessionKey, marker, liveBytes, scrollToBottom, readScroll]);
-
-  // 严格滚动状态机：任何向上滚动立即关闭 autoFollow；仅主动向下滚至 distance <= 20 或点按钮才恢复。
-  useEffect(() => {
-    if (!hasAnyContent) return;
-    const bodyPane = sectionRef.current?.closest<HTMLElement>(".detail-body") ?? null;
-
-    const triggerPullRefresh = () => {
-      if (!onRefresh) return;
-      const now = performance.now();
-      if (now - lastPullRefresh.current < 1500) return;
-      lastPullRefresh.current = now;
-      onRefresh();
-    };
-
-    const pauseFollow = () => {
-      programmaticUntil.current = 0;
-      autoFollow.current = false;
-    };
-
-    const onWheel = (event: WheelEvent) => {
-      if (event.deltaY < 0) {
-        pauseFollow();
-        return;
-      }
-      if (event.deltaY > 0) {
-        const metrics = readScroll();
-        if (metrics.distance <= 20) {
-          autoFollow.current = true;
-          setFresh(false);
-          setShowJump(false);
-          triggerPullRefresh();
-        }
-      }
-    };
-
-    let touchStartY: number | null = null;
-    const onTouchStart = (event: TouchEvent) => {
-      touchStartY = event.touches[0]?.clientY ?? null;
-    };
-    const onTouchMove = (event: TouchEvent) => {
-      const currentY = event.touches[0]?.clientY;
-      if (touchStartY === null || currentY === undefined) return;
-      if (currentY > touchStartY + 4) {
-        pauseFollow();
-      } else if (currentY < touchStartY - 12 && readScroll().distance <= 20) {
-        autoFollow.current = true;
-        setFresh(false);
-        setShowJump(false);
-        triggerPullRefresh();
-      }
-    };
-
-    const onScroll = () => {
-      const metrics = readScroll();
-      const prevTop = lastScrollTop.current;
-      lastScrollTop.current = metrics.top;
-      if (performance.now() < programmaticUntil.current) return;
-
-      const movedUp = prevTop !== null && metrics.top < prevTop - 1;
-      const movedDown = prevTop !== null && metrics.top > prevTop + 1;
-
-      if (movedUp) {
-        autoFollow.current = false;
-        setShowJump(metrics.distance > 120);
-        return;
-      }
-
-      if (movedDown && metrics.distance <= 20) {
-        autoFollow.current = true;
-        setFresh(false);
-        setShowJump(false);
-        if (metrics.distance <= 8) triggerPullRefresh();
-        return;
-      }
-
-      if (metrics.distance > 20) {
-        autoFollow.current = false;
-      }
-      setShowJump(metrics.distance > 120);
-    };
-
-    const gestureTarget: EventTarget = bodyPane ?? window;
-    window.addEventListener("scroll", onScroll, { passive: true });
-    window.addEventListener("resize", onScroll);
-    bodyPane?.addEventListener("scroll", onScroll, { passive: true });
-    gestureTarget.addEventListener("wheel", onWheel as EventListener, { passive: true });
-    gestureTarget.addEventListener("touchstart", onTouchStart as EventListener, { passive: true });
-    gestureTarget.addEventListener("touchmove", onTouchMove as EventListener, { passive: true });
-    return () => {
-      window.removeEventListener("scroll", onScroll);
-      window.removeEventListener("resize", onScroll);
-      bodyPane?.removeEventListener("scroll", onScroll);
-      gestureTarget.removeEventListener("wheel", onWheel as EventListener);
-      gestureTarget.removeEventListener("touchstart", onTouchStart as EventListener);
-      gestureTarget.removeEventListener("touchmove", onTouchMove as EventListener);
-    };
-  }, [hasAnyContent, onRefresh, readScroll]);
-
-  const jump = useCallback(() => {
-    autoFollow.current = true;
-    setFresh(false);
-    setShowJump(false);
-    scrollToBottom(true);
-    onRefresh?.();
-  }, [onRefresh, scrollToBottom]);
-
-  // 仅当新条目到达（marker 变化）或流式命令 output_bytes 增长且 autoFollow === true 时贴底。
-  useEffect(() => {
-    const prevMarker = seenMarker.current;
-    const prevBytes = seenLiveBytes.current;
-    seenMarker.current = marker;
-    seenLiveBytes.current = liveBytes;
-
-    const markerChanged = Boolean(prevMarker) && prevMarker !== marker;
-    const bytesGrew = liveBytes > prevBytes;
-    if (!markerChanged && !bytesGrew) return;
-
-    if (autoFollow.current) {
-      scrollToBottom(false);
-      requestAnimationFrame(() => {
-        if (autoFollow.current) scrollToBottom(false);
-      });
-    } else {
-      setFresh(true);
-    }
-  }, [marker, liveBytes, scrollToBottom]);
-
-  if (!hasAnyContent) {
-    return (
-      <EmptyState
-        icon={ScrollText}
-        title={emptyTitle ?? (cleared ? "上下文已清空" : "还没有内容")}
-        compact
-      >
-        {emptyDetail ??
-          (cleared ? "下次唤醒时会从近期 QQ 历史重新建立上下文。" : "会话建立后，这里会按轮次显示保留的内容。")}
-      </EmptyState>
-    );
-  }
-
-  const lastTurn = blocks.findLast((block) => block.type === "turn");
-  const hasVisibleInChat =
-    viewMode === "full" ||
-    entries.some((entry) => isEntryVisibleInChatMode(entry, isSubagent)) ||
-    pendingMessages.length > 0 ||
-    Boolean(liveExecution);
-
-  const keyedPending = assignStableKeys(
-    pendingMessages,
-    (msg) => msg.message_id || `${msg.sender_id}:${msg.time}`,
+  const lastTurn = useMemo(() => blocks.findLast((block) => block.type === "turn"), [blocks]);
+  const hasVisibleInChat = useMemo(
+    () =>
+      viewMode === "full" ||
+      entries.some((entry) => isEntryVisibleInChatMode(entry, isSubagent)) ||
+      pendingMessages.length > 0 ||
+      Boolean(liveExecution),
+    [viewMode, entries, isSubagent, pendingMessages.length, liveExecution],
   );
-  const keyedSteers = assignStableKeys(
-    queuedSteers,
-    (steer) => `${steer.source}:${steer.text.slice(0, 48)}`,
+
+  const keyedPending = useMemo(
+    () =>
+      assignStableKeys(
+        pendingMessages,
+        (msg) => msg.message_id || `${msg.sender_id}:${msg.time}`,
+      ),
+    [pendingMessages],
   );
-  const floatVisible = fresh || showJump;
+  const keyedSteers = useMemo(
+    () =>
+      assignStableKeys(queuedSteers, (steer) => `${steer.source}:${steer.text.slice(0, 48)}`),
+    [queuedSteers],
+  );
 
   return (
-    <section ref={sectionRef} className="session-timeline" aria-label={title}>
+    <>
       {!hasVisibleInChat ? (
         <EmptyState
           icon={ScrollText}
@@ -2449,6 +2375,327 @@ function Timeline({
           </div>
         </section>
       )}
+    </>
+  );
+});
+
+/* ---------- 时间线主组件（独立滚动 + 修复 autoFollow + 零热路径样式查询） ---------- */
+
+const Timeline = memo(function Timeline({
+  entries,
+  sessionKey,
+  marker,
+  liveBytes = 0,
+  active,
+  cleared = false,
+  botId,
+  scopeKey,
+  subagentsById,
+  onSubagentChanged,
+  onRefresh,
+  viewMode,
+  onResetViewMode,
+  isSubagent = false,
+  pendingMessages = EMPTY_MESSAGES,
+  liveExecution = null,
+  queuedSteers = EMPTY_STEERS,
+  title = "保留的上下文",
+  emptyTitle,
+  emptyDetail,
+}: {
+  entries: SessionEntry[];
+  sessionKey: string;
+  marker: string;
+  liveBytes?: number;
+  active: boolean;
+  cleared?: boolean;
+  botId: string;
+  scopeKey?: string;
+  subagentsById?: Map<string, SubagentSummary>;
+  onSubagentChanged?: () => void;
+  onRefresh?: () => void;
+  viewMode: TimelineViewMode;
+  onResetViewMode?: () => void;
+  isSubagent?: boolean;
+  pendingMessages?: QQMessage[];
+  liveExecution?: LiveExecution | null;
+  queuedSteers?: QueuedSteer[];
+  title?: string;
+  emptyTitle?: string;
+  emptyDetail?: string;
+}) {
+  const { titles: tools } = useToolCatalog();
+  const hasAnyContent =
+    entries.length > 0 ||
+    pendingMessages.length > 0 ||
+    Boolean(liveExecution) ||
+    queuedSteers.length > 0;
+
+  const sectionRef = useRef<HTMLElement>(null);
+  const bodyPaneRef = useRef<HTMLElement | null>(null);
+  const bodyScrollableRef = useRef(false);
+  const endRef = useRef<HTMLDivElement>(null);
+  const autoFollow = useRef(true);
+  const initializedFor = useRef("");
+  const seenMarker = useRef("");
+  const seenLiveBytes = useRef(liveBytes);
+  const lastScrollTop = useRef<number | null>(null);
+  const programmaticUntil = useRef(0);
+  const lastPullRefresh = useRef(0);
+  const [fresh, setFresh] = useState(false);
+  const [showJump, setShowJump] = useState(false);
+
+  const syncScrollerMeta = useCallback(() => {
+    const body = sectionRef.current?.closest<HTMLElement>(".detail-body") ?? null;
+    bodyPaneRef.current = body;
+    if (!body) {
+      bodyScrollableRef.current = false;
+      return;
+    }
+    const overflowY = getComputedStyle(body).overflowY;
+    bodyScrollableRef.current = overflowY === "auto" || overflowY === "scroll";
+  }, []);
+
+  const activeScroller = useCallback((): HTMLElement | null => {
+    let body = bodyPaneRef.current;
+    if (!body && sectionRef.current) {
+      syncScrollerMeta();
+      body = bodyPaneRef.current;
+    }
+    if (body && bodyScrollableRef.current && body.scrollHeight > body.clientHeight + 4) {
+      return body;
+    }
+    return null;
+  }, [syncScrollerMeta]);
+
+  const readScroll = useCallback(() => {
+    const scroller = activeScroller();
+    if (scroller) {
+      return {
+        top: scroller.scrollTop,
+        client: scroller.clientHeight,
+        height: scroller.scrollHeight,
+        distance: scroller.scrollHeight - (scroller.scrollTop + scroller.clientHeight),
+      };
+    }
+    const doc = document.documentElement;
+    const top = window.scrollY;
+    const client = window.innerHeight;
+    const height = doc.scrollHeight;
+    return { top, client, height, distance: height - (top + client) };
+  }, [activeScroller]);
+
+  const scrollToBottom = useCallback(
+    (smooth = false) => {
+      const behavior: ScrollBehavior = smooth && !prefersReducedMotion() ? "smooth" : "instant";
+      programmaticUntil.current = performance.now() + (behavior === "smooth" ? 480 : 120);
+      const scroller = activeScroller();
+      if (scroller) {
+        scroller.scrollTo({ top: scroller.scrollHeight, behavior });
+      } else {
+        window.scrollTo({ top: document.documentElement.scrollHeight, behavior });
+      }
+    },
+    [activeScroller],
+  );
+
+  // 打开或切换会话后，直接定位到最底部并启用自动跟随。
+  useLayoutEffect(() => {
+    if (!hasAnyContent || initializedFor.current === sessionKey) return;
+    initializedFor.current = sessionKey;
+    seenMarker.current = marker;
+    seenLiveBytes.current = liveBytes;
+    autoFollow.current = true;
+    setFresh(false);
+    setShowJump(false);
+    syncScrollerMeta();
+    scrollToBottom(false);
+    const raf1 = requestAnimationFrame(() => {
+      if (autoFollow.current) scrollToBottom(false);
+    });
+    const raf2 = requestAnimationFrame(() => {
+      lastScrollTop.current = readScroll().top;
+    });
+    return () => {
+      cancelAnimationFrame(raf1);
+      cancelAnimationFrame(raf2);
+    };
+  }, [hasAnyContent, sessionKey, marker, liveBytes, scrollToBottom, readScroll, syncScrollerMeta]);
+
+  // 严格滚动状态机：任何向上滚动立即关闭 autoFollow；仅主动向下滚至 distance <= 20 或点按钮才恢复。
+  useEffect(() => {
+    if (!hasAnyContent) return;
+    syncScrollerMeta();
+    const bodyPane = bodyPaneRef.current;
+
+    const triggerPullRefresh = () => {
+      if (!onRefresh) return;
+      const now = performance.now();
+      if (now - lastPullRefresh.current < 1500) return;
+      lastPullRefresh.current = now;
+      onRefresh();
+    };
+
+    const pauseFollow = () => {
+      programmaticUntil.current = 0;
+      autoFollow.current = false;
+    };
+
+    const onWheel = (event: WheelEvent) => {
+      if (event.deltaY < 0) {
+        pauseFollow();
+        return;
+      }
+      if (event.deltaY > 0) {
+        const metrics = readScroll();
+        if (metrics.distance <= 20) {
+          autoFollow.current = true;
+          setFresh(false);
+          setShowJump(false);
+          triggerPullRefresh();
+        }
+      }
+    };
+
+    let touchStartY: number | null = null;
+    const onTouchStart = (event: TouchEvent) => {
+      touchStartY = event.touches[0]?.clientY ?? null;
+    };
+    const onTouchMove = (event: TouchEvent) => {
+      const currentY = event.touches[0]?.clientY;
+      if (touchStartY === null || currentY === undefined) return;
+      if (currentY > touchStartY + 4) {
+        pauseFollow();
+      } else if (currentY < touchStartY - 12 && readScroll().distance <= 20) {
+        autoFollow.current = true;
+        setFresh(false);
+        setShowJump(false);
+        triggerPullRefresh();
+      }
+    };
+
+    const evaluateScroll = () => {
+      const metrics = readScroll();
+      const prevTop = lastScrollTop.current;
+      lastScrollTop.current = metrics.top;
+      if (performance.now() < programmaticUntil.current) return;
+
+      const movedUp = prevTop !== null && metrics.top < prevTop - 1;
+      const movedDown = prevTop !== null && metrics.top > prevTop + 1;
+
+      if (movedUp) {
+        autoFollow.current = false;
+        setShowJump(metrics.distance > 120);
+        return;
+      }
+
+      if (movedDown && metrics.distance <= 20) {
+        autoFollow.current = true;
+        setFresh(false);
+        setShowJump(false);
+        if (metrics.distance <= 8) triggerPullRefresh();
+        return;
+      }
+
+      if (metrics.distance > 20) {
+        autoFollow.current = false;
+      }
+      setShowJump(metrics.distance > 120);
+    };
+
+    let scrollRaf = 0;
+    const onScroll = () => {
+      if (scrollRaf) return;
+      scrollRaf = requestAnimationFrame(() => {
+        scrollRaf = 0;
+        evaluateScroll();
+      });
+    };
+
+    const onResize = () => {
+      syncScrollerMeta();
+      evaluateScroll();
+    };
+
+    const gestureTarget: EventTarget = bodyPane ?? window;
+    window.addEventListener("scroll", onScroll, { passive: true });
+    window.addEventListener("resize", onResize);
+    bodyPane?.addEventListener("scroll", onScroll, { passive: true });
+    gestureTarget.addEventListener("wheel", onWheel as EventListener, { passive: true });
+    gestureTarget.addEventListener("touchstart", onTouchStart as EventListener, { passive: true });
+    gestureTarget.addEventListener("touchmove", onTouchMove as EventListener, { passive: true });
+    return () => {
+      cancelAnimationFrame(scrollRaf);
+      window.removeEventListener("scroll", onScroll);
+      window.removeEventListener("resize", onResize);
+      bodyPane?.removeEventListener("scroll", onScroll);
+      gestureTarget.removeEventListener("wheel", onWheel as EventListener);
+      gestureTarget.removeEventListener("touchstart", onTouchStart as EventListener);
+      gestureTarget.removeEventListener("touchmove", onTouchMove as EventListener);
+    };
+  }, [hasAnyContent, onRefresh, readScroll, syncScrollerMeta]);
+
+  const jump = useCallback(() => {
+    autoFollow.current = true;
+    setFresh(false);
+    setShowJump(false);
+    scrollToBottom(true);
+    onRefresh?.();
+  }, [onRefresh, scrollToBottom]);
+
+  // 仅当新条目到达（marker 变化）或流式命令 output_bytes 增长且 autoFollow === true 时贴底。
+  useEffect(() => {
+    const prevMarker = seenMarker.current;
+    const prevBytes = seenLiveBytes.current;
+    seenMarker.current = marker;
+    seenLiveBytes.current = liveBytes;
+
+    const markerChanged = Boolean(prevMarker) && prevMarker !== marker;
+    const bytesGrew = liveBytes > prevBytes;
+    if (!markerChanged && !bytesGrew) return;
+
+    if (autoFollow.current) {
+      scrollToBottom(false);
+      requestAnimationFrame(() => {
+        if (autoFollow.current) scrollToBottom(false);
+      });
+    } else {
+      setFresh(true);
+    }
+  }, [marker, liveBytes, scrollToBottom]);
+
+  if (!hasAnyContent) {
+    return (
+      <EmptyState
+        icon={ScrollText}
+        title={emptyTitle ?? (cleared ? "上下文已清空" : "还没有内容")}
+        compact
+      >
+        {emptyDetail ??
+          (cleared ? "下次唤醒时会从近期 QQ 历史重新建立上下文。" : "会话建立后，这里会按轮次显示保留的内容。")}
+      </EmptyState>
+    );
+  }
+
+  const floatVisible = fresh || showJump;
+
+  return (
+    <section ref={sectionRef} className="session-timeline" aria-label={title}>
+      <TimelineContent
+        entries={entries}
+        active={active}
+        botId={botId}
+        tools={tools}
+        scopeKey={scopeKey}
+        subagentsById={subagentsById}
+        onSubagentChanged={onSubagentChanged}
+        viewMode={viewMode}
+        onResetViewMode={onResetViewMode}
+        isSubagent={isSubagent}
+        pendingMessages={pendingMessages}
+        liveExecution={liveExecution}
+        queuedSteers={queuedSteers}
+      />
 
       <div ref={endRef} className="session-end" />
 
@@ -2469,7 +2716,7 @@ function Timeline({
       </div>
     </section>
   );
-}
+});
 
 /* ---------- 轻量切换骨架占位（替代整屏 Spinner 跳闪） ---------- */
 
@@ -2551,12 +2798,10 @@ function SessionView({
     ].join("|"),
   );
 
-  const subagentsById = useMemo(() => {
-    const map = new Map<string, SubagentSummary>();
-    for (const item of runtimeSubs) map.set(item.subagent_id, item);
-    for (const item of detail?.subagents ?? []) map.set(item.subagent_id, item);
-    return map;
-  }, [runtimeSubs, detail?.subagents]);
+  const subagentsById = useStableSubagentsMap(runtimeSubs, detail?.subagents);
+  const resetViewMode = useCallback(() => setViewMode("full"), []);
+  const openToolsDrawer = useCallback(() => setToolsDrawerOpen(true), []);
+  const closeToolsDrawer = useCallback(() => setToolsDrawerOpen(false), []);
 
   const scope = parseScopeKey(scopeKey);
   const back = { to: "/sessions", label: "会话列表" };
@@ -2694,7 +2939,7 @@ function SessionView({
             updatedAt={detail.updated_at}
             lastOutcome={detail.last_outcome}
             availableToolsCount={detail.available_tools.length}
-            onOpenTools={() => setToolsDrawerOpen(true)}
+            onOpenTools={openToolsDrawer}
             toolTitles={catalog.titles}
           />
         }
@@ -2710,7 +2955,7 @@ function SessionView({
           </p>
         )}
         <Timeline
-          entries={detail.entries ?? []}
+          entries={detail.entries ?? EMPTY_ENTRIES}
           sessionKey={scopeKey + ":" + detail.session_id}
           marker={timelineMarker}
           active={busy}
@@ -2721,14 +2966,14 @@ function SessionView({
           onSubagentChanged={refresh}
           onRefresh={refresh}
           viewMode={viewMode}
-          onResetViewMode={() => setViewMode("full")}
+          onResetViewMode={resetViewMode}
           pendingMessages={detail.pending_messages}
         />
       </DetailPane>
 
       <AvailableToolsDrawer
         open={toolsDrawerOpen}
-        onClose={() => setToolsDrawerOpen(false)}
+        onClose={closeToolsDrawer}
         names={detail.available_tools}
         catalog={catalog}
         settingsRoute={settings}
@@ -2889,10 +3134,8 @@ function SubagentView({
     () => (runtime?.subagents ?? []).filter((item) => item.scope_key === effectiveScopeKey),
     [runtime?.subagents, effectiveScopeKey],
   );
-  const subagentsById = useMemo(
-    () => new Map(scopeSubagents.map((item) => [item.subagent_id, item])),
-    [scopeSubagents],
-  );
+  const subagentsById = useStableSubagentsMap(scopeSubagents);
+  const resetViewMode = useCallback(() => setViewMode("full"), []);
   const childrenSubagents = useMemo(
     () => scopeSubagents.filter((item) => item.parent_subagent_id === subagentId),
     [scopeSubagents, subagentId],
@@ -3059,6 +3302,7 @@ function SubagentView({
 
         {hasReport && (
           <Disclosure
+            lazy
             variant="card"
             defaultOpen={!active}
             className="subagent-report-card"
@@ -3120,7 +3364,7 @@ function SubagentView({
         )}
 
         <Timeline
-          entries={detail.entries ?? []}
+          entries={detail.entries ?? EMPTY_ENTRIES}
           sessionKey={"subagent:" + detail.subagent_id}
           marker={timelineMarker}
           liveBytes={detail.live_execution?.output_bytes ?? 0}
@@ -3131,7 +3375,7 @@ function SubagentView({
           onSubagentChanged={refresh}
           onRefresh={refresh}
           viewMode={viewMode}
-          onResetViewMode={() => setViewMode("full")}
+          onResetViewMode={resetViewMode}
           isSubagent
           liveExecution={detail.live_execution ?? null}
           queuedSteers={detail.queued_steers}

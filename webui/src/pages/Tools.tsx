@@ -1041,6 +1041,7 @@ function McpDetail({
 
             {discoveredTools.length > 0 && (
               <Disclosure
+                lazy
                 variant="subtle"
                 className="tools-mcp-disclosure"
                 summary={

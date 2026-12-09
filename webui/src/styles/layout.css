@@ -804,6 +804,9 @@
   scroll-padding-top: 16px;
   padding: 0 max(24px, calc((100% - 1120px) / 2)) 48px;
 }
+.detail-body:not(.is-fill) {
+  scrollbar-gutter: stable;
+}
 .detail-body:not(.is-fill) > * {
   flex-shrink: 0;
 }
@@ -1172,6 +1175,7 @@
   .detail-body.is-fill {
     overflow: visible;
     overscroll-behavior: auto;
+    scrollbar-gutter: auto;
     padding: 14px 14px 36px;
   }
   .detail-body:not(.is-fill) > :first-child {

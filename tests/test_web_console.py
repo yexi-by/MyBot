@@ -116,3 +116,18 @@ def test_runtime_and_subagent_detail_project_nested_fields(tmp_path):
             assert key not in detail
 
         assert client.get("/api/subagents/detail", params={"id": "sub_missing"}).status_code == 404
+
+
+def test_large_api_response_is_gzip_compressed(tmp_path):
+    store = make_store(tmp_path)
+    app = create_app(store.path, connect_mcp=False)
+    with TestClient(app) as client:
+        tools_resp = client.get("/api/tools", headers={"Accept-Encoding": "gzip"})
+        assert tools_resp.status_code == 200
+        assert tools_resp.headers.get("content-encoding") == "gzip"
+        assert len(tools_resp.json()["tools"]) > 0
+
+        health_resp = client.get("/api/health", headers={"Accept-Encoding": "gzip"})
+        assert health_resp.status_code == 200
+        assert "content-encoding" not in health_resp.headers
+        assert health_resp.json()["ok"] is True

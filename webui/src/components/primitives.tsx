@@ -17,6 +17,7 @@ import type {
   ReactElement,
   ReactNode,
   Ref,
+  RefObject,
 } from "react";
 import { createPortal } from "react-dom";
 import { ChevronRight, LoaderCircle } from "lucide-react";
@@ -1167,7 +1168,95 @@ export function MetricChip({
   );
 }
 
-/* ---------- 平滑折叠容器（Disclosure：grid-template-rows 0fr -> 1fr） ---------- */
+/* ---------- 平滑折叠容器（Disclosure：grid-template-rows 0fr -> 1fr，支持可中断惰性挂载） ---------- */
+
+const DISCLOSURE_EXIT_MS = 260;
+
+/**
+ * 折叠面板挂载与动效生命周期：
+ * - lazy=false：始终保留子节点，直接同步开关态；
+ * - lazy=true：折叠态卸载子节点，展开时先以 0fr 挂载再于下一帧平滑展开，
+ *   收起时等 grid-template-rows 过渡完成后卸载，且中途再次展开可立即可中断反转。
+ */
+export function useCollapsiblePresence(
+  open: boolean,
+  lazy = true,
+  exitMs = DISCLOSURE_EXIT_MS,
+): {
+  mounted: boolean;
+  visualOpen: boolean;
+  panelRef: RefObject<HTMLDivElement | null>;
+} {
+  const panelRef = useRef<HTMLDivElement>(null);
+  const [mounted, setMounted] = useState(() => !lazy || open);
+  const [visualOpen, setVisualOpen] = useState(open);
+  const mountedRef = useRef(mounted);
+  const visualOpenRef = useRef(visualOpen);
+  mountedRef.current = mounted;
+  visualOpenRef.current = visualOpen;
+
+  useEffect(() => {
+    if (!lazy) {
+      setMounted(true);
+      setVisualOpen(open);
+      return;
+    }
+
+    if (open) {
+      if (prefersReducedMotion() || mountedRef.current) {
+        setMounted(true);
+        setVisualOpen(true);
+        return;
+      }
+      setMounted(true);
+      let raf2 = 0;
+      const raf1 = requestAnimationFrame(() => {
+        raf2 = requestAnimationFrame(() => {
+          setVisualOpen(true);
+        });
+      });
+      return () => {
+        cancelAnimationFrame(raf1);
+        cancelAnimationFrame(raf2);
+      };
+    }
+
+    setVisualOpen(false);
+    if (!mountedRef.current) return;
+    if (!visualOpenRef.current || prefersReducedMotion() || exitMs <= 0) {
+      setMounted(false);
+      return;
+    }
+
+    const panel = panelRef.current;
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      window.clearTimeout(timer);
+      panel?.removeEventListener("transitionend", onTransitionEnd);
+      setMounted(false);
+    };
+    const onTransitionEnd = (event: TransitionEvent) => {
+      if (event.target === panel && event.propertyName === "grid-template-rows") {
+        finish();
+      }
+    };
+    panel?.addEventListener("transitionend", onTransitionEnd);
+    const timer = window.setTimeout(finish, exitMs);
+    return () => {
+      done = true;
+      window.clearTimeout(timer);
+      panel?.removeEventListener("transitionend", onTransitionEnd);
+    };
+  }, [open, lazy, exitMs]);
+
+  return {
+    mounted: !lazy || mounted,
+    visualOpen: !lazy ? open : visualOpen,
+    panelRef,
+  };
+}
 
 export interface DisclosureProps {
   open?: boolean;
@@ -1176,6 +1265,8 @@ export interface DisclosureProps {
   summary: ReactNode;
   actions?: ReactNode;
   children: ReactNode;
+  /** 折叠态卸载子节点，仅在展开及收起退场动画期间挂载 DOM。 */
+  lazy?: boolean;
   variant?: "card" | "row" | "subtle";
   className?: string;
   summaryClassName?: string;
@@ -1189,6 +1280,7 @@ export function Disclosure({
   summary,
   actions,
   children,
+  lazy = false,
   variant = "row",
   className = "",
   summaryClassName = "",
@@ -1198,6 +1290,7 @@ export function Disclosure({
   const [internalOpen, setInternalOpen] = useState(defaultOpen);
   const isControlled = open !== undefined;
   const isOpen = isControlled ? open : internalOpen;
+  const { mounted, visualOpen, panelRef } = useCollapsiblePresence(isOpen, lazy);
 
   const toggle = () => {
     const next = !isOpen;
@@ -1210,7 +1303,7 @@ export function Disclosure({
       className={[
         "disclosure",
         "disclosure-" + variant,
-        isOpen ? "is-open" : "",
+        visualOpen ? "is-open" : "",
         className,
       ]
         .filter(Boolean)
@@ -1230,15 +1323,18 @@ export function Disclosure({
         {actions && <div className="disclosure-actions">{actions}</div>}
       </div>
       <div
+        ref={panelRef}
         id={bodyId}
         className="disclosure-panel"
-        aria-hidden={!isOpen || undefined}
+        aria-hidden={!visualOpen || undefined}
         inert={!isOpen ? true : undefined}
       >
         <div className="disclosure-panel-inner">
-          <div className={["disclosure-body", bodyClassName].filter(Boolean).join(" ")}>
-            {children}
-          </div>
+          {mounted && (
+            <div className={["disclosure-body", bodyClassName].filter(Boolean).join(" ")}>
+              {children}
+            </div>
+          )}
         </div>
       </div>
     </div>

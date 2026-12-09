@@ -16,6 +16,7 @@ from typing import Literal
 import httpx
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
 from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field, ValidationError, field_validator
@@ -248,6 +249,7 @@ def create_app(config_path: Path, *, connect_mcp: bool = True) -> FastAPI:
             await workspace_service.close()
 
     app = FastAPI(title="MyBot", lifespan=lifespan)
+    app.add_middleware(GZipMiddleware, minimum_size=1024)
     app.state.store = store
     app.state.runtime = runtime
     app.state.registry = registry

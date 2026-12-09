@@ -461,6 +461,126 @@ export function groupEntries(entries: SessionEntry[]): TimelineBlock[] {
 export const pretty = (value: Json | undefined) =>
   typeof value === "string" ? value : JSON.stringify(value ?? null, null, 2);
 
+/** 零序列化深比较（遇到同一引用立即 O(1) 返回），用于轮询去重与未变条目引用复用。 */
+export function sameJsonValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!sameJsonValue(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (Array.isArray(b)) return false;
+  const objA = a as Record<string, unknown>;
+  const objB = b as Record<string, unknown>;
+  const keysA = Object.keys(objA);
+  const keysB = Object.keys(objB);
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i++) {
+    const key = keysA[i];
+    if (!Object.hasOwn(objB, key) || !sameJsonValue(objA[key], objB[key])) return false;
+  }
+  return true;
+}
+
+/**
+ * 轮询收到全量新条目数组时，复用内容未变的旧条目对象引用，
+ * 避免 React.memo 失效与已完成轮次反复重渲染。
+ */
+export function reuseUnchangedEntries(
+  prev: SessionEntry[] | null,
+  next: SessionEntry[] | null,
+): SessionEntry[] | null {
+  if (!prev || !next || prev.length === 0) return next;
+
+  let allSame = prev.length === next.length;
+  let pool: Map<string, SessionEntry[]> | null = null;
+  const result = new Array<SessionEntry>(next.length);
+
+  for (let i = 0; i < next.length; i++) {
+    const item = next[i];
+    if (i < prev.length && sameJsonValue(prev[i], item)) {
+      result[i] = prev[i];
+      continue;
+    }
+    allSame = false;
+    if (pool === null) {
+      pool = new Map<string, SessionEntry[]>();
+      for (let j = i; j < prev.length; j++) {
+        const fp = entryFingerprint(prev[j]);
+        const bucket = pool.get(fp);
+        if (bucket) bucket.push(prev[j]);
+        else pool.set(fp, [prev[j]]);
+      }
+    }
+    const bucket = pool.get(entryFingerprint(item));
+    let matched: SessionEntry | undefined;
+    if (bucket) {
+      for (let k = 0; k < bucket.length; k++) {
+        if (sameJsonValue(bucket[k], item)) {
+          matched = bucket[k];
+          bucket.splice(k, 1);
+          break;
+        }
+      }
+    }
+    result[i] = matched ?? item;
+  }
+  return allSame ? prev : result;
+}
+
+/** 复用内容完全未变的 TimelineBlock 引用，保证历史轮次直接命中 React.memo。 */
+export function stabilizeBlocks(
+  prev: TimelineBlock[],
+  next: TimelineBlock[],
+): TimelineBlock[] {
+  if (!prev.length) return next;
+  let allSame = prev.length === next.length;
+  const prevByTurn = new Map<number, Extract<TimelineBlock, { type: "turn" }>>();
+  for (const block of prev) {
+    if (block.type === "turn") prevByTurn.set(block.turn, block);
+  }
+  const result = next.map((block, index) => {
+    const direct = prev[index];
+    if (block.type === "entry") {
+      if (direct?.type === "entry" && direct.entry === block.entry) return direct;
+      allSame = false;
+      return block;
+    }
+    const candidate =
+      direct?.type === "turn" && direct.turn === block.turn
+        ? direct
+        : prevByTurn.get(block.turn);
+    if (
+      candidate &&
+      candidate.entries.length === block.entries.length &&
+      candidate.entries.every((entry, idx) => entry === block.entries[idx])
+    ) {
+      if (candidate !== direct) allSame = false;
+      return candidate;
+    }
+    allSame = false;
+    return block;
+  });
+  return allSame ? prev : result;
+}
+
+function mergeDetailSnapshot<T extends { entries: SessionEntry[] | null }>(
+  prev: T | null,
+  next: T,
+  sameIdentity: boolean,
+): T {
+  if (!sameIdentity || prev === null) return next;
+  const entries =
+    next.entries === null
+      ? prev.entries
+      : reuseUnchangedEntries(prev.entries, next.entries);
+  const candidate = { ...next, entries };
+  return sameJsonValue(prev, candidate) ? prev : candidate;
+}
+
 interface DetailState {
   detail: SessionDetail | null;
   missing: boolean;
@@ -496,11 +616,15 @@ export function useSessionDetail(key: string, signal: string) {
       try {
         const next = await get<SessionDetail>("/api/sessions/detail?" + params.toString());
         if (cancelled || request !== sequence) return;
-        held =
-          next.entries === null && held?.session_id === next.session_id
-            ? { ...next, entries: held.entries }
-            : next;
-        setState({ detail: held, missing: false, error: "", loading: false });
+        const merged = mergeDetailSnapshot(held, next, held?.session_id === next.session_id);
+        const unchanged = merged === held;
+        held = merged;
+        setState((current) => {
+          if (unchanged && current.detail === held && !current.missing && !current.error && !current.loading) {
+            return current;
+          }
+          return { detail: held, missing: false, error: "", loading: false };
+        });
       } catch (error) {
         if (cancelled || request !== sequence) return;
         if (error instanceof ApiError && error.status === 404) {
@@ -562,11 +686,15 @@ export function useSubagentDetail(id: string, signal: string) {
       try {
         const next = await get<SubagentDetail>("/api/subagents/detail?" + params.toString());
         if (cancelled || request !== sequence) return;
-        held =
-          next.entries === null && held?.subagent_id === next.subagent_id
-            ? { ...next, entries: held.entries }
-            : next;
-        setState({ detail: held, missing: false, error: "", loading: false });
+        const merged = mergeDetailSnapshot(held, next, held?.subagent_id === next.subagent_id);
+        const unchanged = merged === held;
+        held = merged;
+        setState((current) => {
+          if (unchanged && current.detail === held && !current.missing && !current.error && !current.loading) {
+            return current;
+          }
+          return { detail: held, missing: false, error: "", loading: false };
+        });
       } catch (error) {
         if (cancelled || request !== sequence) return;
         if (error instanceof ApiError && error.status === 404) {
