@@ -55,6 +55,11 @@ export interface FileEnvelope {
   content: string;
   sha: string;
 }
+export interface WorkspaceBreakdown {
+  user_bytes: number;
+  cache_bytes: number;
+  temp_bytes: number;
+}
 export interface WorkspaceStatus {
   enabled: boolean;
   available: boolean;
@@ -64,6 +69,7 @@ export interface WorkspaceStatus {
   root: string;
   max_bytes: number;
   used_bytes: number | null;
+  breakdown?: WorkspaceBreakdown;
   reason: string;
   restart_required: boolean;
   configuration_notice?: string;
@@ -76,8 +82,33 @@ export interface WorkspaceFile {
   size: number;
   is_dir: boolean;
   mtime?: number;
+  is_symlink?: boolean;
   is_system?: boolean;
 }
+export type WorkspaceFileSort = "name" | "mtime" | "size";
+export type WorkspaceSortOrder = "asc" | "desc";
+export interface WorkspaceFilesEnvelope {
+  path: string;
+  files: WorkspaceFile[];
+  total: number;
+  next_offset: number | null;
+  hidden_system_count?: number;
+}
+export type WorkspaceFilePreview =
+  | {
+      kind: "text";
+      content: string;
+      totalBytes: number;
+      truncated: boolean;
+      encodingFallback: boolean;
+      mediaType: string;
+    }
+  | {
+      kind: "image";
+      blob: Blob;
+      totalBytes: number;
+      mediaType: string;
+    };
 export interface TurnContext {
   input_tokens?: number;
   conversation_tokens?: number;

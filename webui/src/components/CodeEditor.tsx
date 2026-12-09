@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { EditorState, Compartment } from "@codemirror/state";
+import { EditorState, Compartment, Transaction } from "@codemirror/state";
 import {
   EditorView,
   keymap,
@@ -115,11 +115,13 @@ export default function CodeEditor({
   onChange,
   markdownMode,
   label,
+  visible = true,
 }: {
   value: string;
   onChange: (value: string) => void;
   markdownMode: boolean;
   label: string;
+  visible?: boolean;
 }) {
   const host = useRef<HTMLDivElement>(null),
     view = useRef<EditorView | null>(null),
@@ -162,10 +164,18 @@ export default function CodeEditor({
     const editor = view.current;
     if (editor && editor.state.sliceDoc() !== value) {
       syncing.current = true;
-      editor.dispatch({ changes: { from: 0, to: editor.state.doc.length, insert: value } });
+      editor.dispatch({
+        changes: { from: 0, to: editor.state.doc.length, insert: value },
+        annotations: Transaction.addToHistory.of(false),
+      });
       syncing.current = false;
     }
   }, [value]);
+  useEffect(() => {
+    if (!visible) return;
+    const frame = requestAnimationFrame(() => view.current?.requestMeasure());
+    return () => cancelAnimationFrame(frame);
+  }, [visible]);
   useEffect(() => {
     view.current?.dispatch({ effects: language.current.reconfigure(languageFor(markdownMode)) });
   }, [markdownMode]);

@@ -1,5 +1,12 @@
 import { useSyncExternalStore } from "react";
-import type { AuthStatus, Json } from "./types";
+import type {
+  AuthStatus,
+  Json,
+  WorkspaceFilePreview,
+  WorkspaceFilesEnvelope,
+  WorkspaceFileSort,
+  WorkspaceSortOrder,
+} from "./types";
 
 export class ApiError extends Error {
   constructor(
@@ -119,12 +126,20 @@ const shapes: [RegExp, (value: Data) => boolean][] = [
       typeof v.busy === "boolean" &&
       text(v.root) &&
       typeof v.max_bytes === "number" &&
-      (v.used_bytes === null || typeof v.used_bytes === "number"),
+      (v.used_bytes === null || typeof v.used_bytes === "number") &&
+      (v.breakdown === undefined ||
+        (record(v.breakdown) &&
+          typeof v.breakdown.user_bytes === "number" &&
+          typeof v.breakdown.cache_bytes === "number" &&
+          typeof v.breakdown.temp_bytes === "number")),
   ],
   [
     /^\/api\/workspace\/files$/,
     (v) =>
       text(v.path) &&
+      typeof v.total === "number" &&
+      (v.next_offset === null || typeof v.next_offset === "number") &&
+      (v.hidden_system_count === undefined || typeof v.hidden_system_count === "number") &&
       arrayOf(
         v.files,
         (f) =>
@@ -192,6 +207,88 @@ export const post = <T>(url: string, body: Json = {}) =>
   request<T>(url, { method: "POST", body: JSON.stringify(body) });
 export const put = <T>(url: string, body: Json) =>
   request<T>(url, { method: "PUT", body: JSON.stringify(body) });
+
+export interface WorkspaceFilesQuery {
+  path?: string;
+  offset?: number;
+  limit?: number;
+  sort?: WorkspaceFileSort;
+  order?: WorkspaceSortOrder;
+  includeSystem?: boolean;
+}
+
+export function fetchWorkspaceFiles(
+  query: WorkspaceFilesQuery = {},
+): Promise<WorkspaceFilesEnvelope> {
+  const params = new URLSearchParams();
+  params.set("path", query.path ?? "");
+  if (query.offset !== undefined) params.set("offset", String(query.offset));
+  if (query.limit !== undefined) params.set("limit", String(query.limit));
+  if (query.sort !== undefined) params.set("sort", query.sort);
+  if (query.order !== undefined) params.set("order", query.order);
+  if (query.includeSystem !== undefined)
+    params.set("include_system", String(query.includeSystem));
+  return get<WorkspaceFilesEnvelope>("/api/workspace/files?" + params.toString());
+}
+
+export function workspaceFileUrl(path: string, download = false): string {
+  const params = new URLSearchParams({ path });
+  if (download) params.set("download", "true");
+  return "/api/workspace/file?" + params.toString();
+}
+
+export async function fetchWorkspaceFilePreview(
+  path: string,
+  signal?: AbortSignal,
+): Promise<WorkspaceFilePreview> {
+  let response: Response;
+  try {
+    response = await fetch(workspaceFileUrl(path, false), { signal });
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    throw new ApiError(0, {}, "无法连接控制台服务，请确认服务正在运行");
+  }
+  if (!response.ok) {
+    const payload: unknown = await response.json().catch(() => ({}));
+    const data = record(payload) ? payload : {};
+    if (response.status === 401 && data.auth_required === true) {
+      emitAuth({ checked: true, protected: true, locked: true });
+    }
+    const detail =
+      typeof data.detail === "string"
+        ? data.detail
+        : typeof data.message === "string"
+          ? data.message
+          : "请求失败（HTTP " + response.status + "）";
+    throw new ApiError(response.status, data, detail);
+  }
+  const kindHeader = response.headers.get("X-Workspace-Preview-Kind");
+  const totalHeader = Number(response.headers.get("X-Workspace-Total-Bytes"));
+  const mediaType = response.headers.get("Content-Type") ?? "";
+  if (kindHeader === "image" || mediaType.startsWith("image/")) {
+    const blob = await response.blob();
+    return {
+      kind: "image",
+      blob,
+      totalBytes: Number.isFinite(totalHeader) ? totalHeader : blob.size,
+      mediaType: mediaType || blob.type || "image/*",
+    };
+  }
+  const content = await response.text();
+  const truncated = response.headers.get("X-Workspace-Truncated") === "true";
+  const encodingFallback =
+    response.headers.get("X-Workspace-Encoding-Fallback") === "true";
+  return {
+    kind: "text",
+    content,
+    totalBytes: Number.isFinite(totalHeader)
+      ? totalHeader
+      : new TextEncoder().encode(content).byteLength,
+    truncated,
+    encodingFallback,
+    mediaType: mediaType || "text/plain; charset=utf-8",
+  };
+}
 
 export async function refreshAuthGate(): Promise<AuthGateState> {
   try {

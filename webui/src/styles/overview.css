@@ -1,0 +1,1370 @@
+/* 总览页（Overview）独立样式：单工作区 Bento 仪表盘、KPI 条与图形化运行态指标。 */
+
+.ov-page {
+  background: var(--canvas);
+}
+
+.ov-body {
+  gap: 16px;
+  padding: 0 max(24px, calc((100% - 1440px) / 2)) 40px;
+}
+
+.ov-body > :first-child {
+  margin-top: 18px;
+}
+
+/* ---------- 顶部单行固定顶栏 ---------- */
+.ov-page > .detail-sticky {
+  min-height: 54px;
+  padding: 9px max(24px, calc((100% - 1440px) / 2));
+}
+
+.ov-header-badges {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.ov-sync-chip {
+  font-size: 11px;
+}
+
+/* ---------- 顶部 5 列等高可视化 KPI 条 ---------- */
+.ov-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 12px;
+  align-items: stretch;
+}
+
+.ov-kpi {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+  min-height: 118px;
+  padding: 13px 15px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow-card);
+  color: var(--text);
+  text-decoration: none;
+  transition:
+    border-color var(--dur) var(--ease),
+    background-color var(--dur) var(--ease),
+    box-shadow var(--dur) var(--ease),
+    transform 120ms var(--ease);
+}
+
+.ov-kpi:hover {
+  border-color: var(--border-strong);
+  background: var(--surface);
+  box-shadow: var(--shadow-hover);
+  text-decoration: none;
+  transform: translateY(-1px);
+}
+
+.ov-kpi:active {
+  transform: translateY(0);
+}
+
+.ov-kpi:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--focus);
+}
+
+.ov-kpi.is-danger {
+  border-color: color-mix(in srgb, var(--danger) 40%, var(--border));
+}
+
+.ov-kpi.is-warning {
+  border-color: color-mix(in srgb, var(--warning) 36%, var(--border));
+}
+
+.ov-kpi-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ov-kpi-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.ov-kpi-label svg {
+  flex-shrink: 0;
+  opacity: 0.82;
+}
+
+.ov-kpi-arrow {
+  flex-shrink: 0;
+  color: var(--text-3);
+  opacity: 0.55;
+  transition:
+    transform var(--dur) var(--ease),
+    opacity var(--dur) var(--ease),
+    color var(--dur) var(--ease);
+}
+
+.ov-kpi:hover .ov-kpi-arrow {
+  color: var(--accent-text);
+  opacity: 1;
+  transform: translateX(2px);
+}
+
+.ov-kpi-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.ov-kpi-main {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+
+.ov-kpi-figure-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ov-kpi-figure {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  min-width: 0;
+  color: var(--text);
+  font-size: 19px;
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
+}
+
+.ov-kpi-denom {
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  letter-spacing: 0;
+  white-space: nowrap;
+}
+
+.ov-kpi-pct {
+  flex-shrink: 0;
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+}
+
+.ov-kpi-pct.is-warn {
+  color: var(--warning-text);
+}
+
+.ov-kpi-pct.is-danger {
+  color: var(--danger-text);
+}
+
+.ov-kpi-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+  color: var(--text-3);
+  font-size: 11.5px;
+  line-height: 1.35;
+}
+
+.ov-kpi-cta {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 2px;
+  color: var(--accent-text);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.ov-kpi-alert {
+  color: var(--danger-text);
+  font-weight: 500;
+}
+
+/* KPI 1：QQ 接入（头像 + 呼吸灯） */
+.ov-qq-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.ov-qq-avatar {
+  position: relative;
+  flex-shrink: 0;
+}
+
+.ov-qq-info {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ov-qq-name {
+  overflow: hidden;
+  color: var(--text);
+  font-size: var(--fs-md);
+  font-weight: 600;
+  line-height: 1.3;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ov-qq-sub {
+  overflow: hidden;
+  color: var(--text-3);
+  font-size: 11.5px;
+  line-height: 1.3;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 呼吸状态点（在线绿灯 / 运行中蓝灯） */
+@keyframes ov-pulse-ring {
+  0% {
+    transform: scale(0.95);
+    opacity: 0.72;
+  }
+  70% {
+    transform: scale(2.15);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(2.15);
+    opacity: 0;
+  }
+}
+
+.ov-breath-dot {
+  position: relative;
+  display: inline-flex;
+  flex-shrink: 0;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--text-3);
+}
+
+.ov-breath-dot.is-online {
+  background: var(--success);
+}
+
+.ov-breath-dot.is-busy {
+  background: var(--accent);
+}
+
+.ov-breath-dot.is-warning {
+  background: var(--warning);
+}
+
+.ov-breath-dot.is-danger {
+  background: var(--danger);
+}
+
+.ov-breath-dot.is-neutral {
+  background: var(--border-strong);
+}
+
+.ov-breath-dot.has-pulse::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: inherit;
+  animation: ov-pulse-ring 2.1s cubic-bezier(0.24, 0, 0.38, 1) infinite;
+  pointer-events: none;
+}
+
+.ov-qq-avatar .ov-breath-dot {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  width: 10px;
+  height: 10px;
+  box-shadow: 0 0 0 2px var(--surface);
+}
+
+/* KPI 2：群与私聊就绪度 */
+.ov-ready-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 19px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--text-3);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.ov-ready-pill.is-on {
+  background: var(--success-soft);
+  color: var(--success-text);
+}
+
+/* KPI 3：会话与内存容量双迷你进度条 */
+.ov-cap-bars {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.ov-cap-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ov-cap-line {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11.5px;
+  line-height: 1.25;
+}
+
+.ov-cap-key {
+  color: var(--text-3);
+}
+
+.ov-cap-val {
+  color: var(--text);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.ov-cap-val-muted {
+  color: var(--text-3);
+  font-weight: 400;
+}
+
+/* KPI 4：共享工作区分色图例 */
+.ov-ws-legend {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.ov-ws-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.ov-legend-dot {
+  flex-shrink: 0;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+
+.ov-legend-dot.tone-accent {
+  background: var(--accent);
+}
+
+.ov-legend-dot.tone-purple {
+  background: #7c5dfa;
+}
+
+:root.dark .ov-legend-dot.tone-purple {
+  background: #a78bfa;
+}
+
+.ov-legend-dot.tone-warning {
+  background: var(--warning);
+}
+
+/* KPI 5：MCP 状态点阵与微型胶囊 */
+.ov-mcp-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-height: 22px;
+}
+
+.ov-mcp-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 108px;
+  height: 20px;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 11px;
+  line-height: 1;
+}
+
+.ov-mcp-pill-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ov-mcp-pill.tone-danger {
+  border-color: color-mix(in srgb, var(--danger) 30%, transparent);
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}
+
+.ov-mcp-pill.tone-warning {
+  border-color: color-mix(in srgb, var(--warning) 30%, transparent);
+  background: var(--warning-soft);
+  color: var(--warning-text);
+}
+
+.ov-mcp-pill.tone-neutral {
+  opacity: 0.72;
+}
+
+.ov-mcp-matrix {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  min-height: 20px;
+}
+
+.ov-mcp-cell {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  height: 12px;
+  border-radius: 4px;
+  background: var(--surface-3);
+  transition: transform 100ms var(--ease);
+}
+
+.ov-mcp-cell:hover {
+  transform: scale(1.18);
+}
+
+.ov-mcp-cell.tone-success {
+  background: var(--success);
+}
+
+.ov-mcp-cell.tone-accent {
+  background: var(--accent);
+}
+
+.ov-mcp-cell.tone-warning {
+  background: var(--warning);
+}
+
+.ov-mcp-cell.tone-danger {
+  background: var(--danger);
+}
+
+.ov-mcp-cell.tone-neutral {
+  background: var(--border-strong);
+}
+
+.ov-mcp-dot {
+  flex-shrink: 0;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+
+.ov-mcp-dot.tone-success {
+  background: var(--success);
+}
+
+.ov-mcp-dot.tone-accent {
+  background: var(--accent);
+  animation: pulse-dot 1.4s ease-in-out infinite;
+}
+
+.ov-mcp-dot.tone-warning {
+  background: var(--warning);
+  animation: pulse-dot 1.6s ease-in-out infinite;
+}
+
+.ov-mcp-dot.tone-danger {
+  background: var(--danger);
+}
+
+.ov-mcp-dot.tone-neutral {
+  background: var(--text-3);
+  opacity: 0.65;
+}
+
+.ov-mcp-tooltip {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  text-align: left;
+}
+
+.ov-mcp-tooltip-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+}
+
+.ov-mcp-tooltip-sub {
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 400;
+}
+
+/* ---------- 主体 2 列 Bento 仪表盘 ---------- */
+.ov-bento {
+  display: grid;
+  grid-template-columns: minmax(0, 1.52fr) minmax(320px, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.ov-col-main,
+.ov-col-side {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+/* 卡片头紧凑化（零常驻原理副标题） */
+.ov-card-header {
+  min-height: 46px;
+  padding: 9px 18px;
+}
+
+.ov-card-title-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ov-card-right {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.ov-card-meta {
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  white-space: nowrap;
+}
+
+.ov-card-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  color: var(--accent-text);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.ov-card-link:hover {
+  text-decoration: underline;
+}
+
+/* 精炼卡片空态（≤10 字短语，低存在感不占位） */
+.ov-empty-inline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 13px 18px;
+  color: var(--text-3);
+  font-size: var(--fs-sm);
+}
+
+.ov-empty-inline svg {
+  flex-shrink: 0;
+  opacity: 0.65;
+}
+
+/* ---------- 升级版双段堆叠 ContextMeter ---------- */
+.ov-ctx {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.ov-ctx-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+  font-size: 11.5px;
+  line-height: 1.2;
+}
+
+.ov-ctx-reading {
+  color: var(--text-2);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.ov-ctx-reading.is-warn {
+  color: var(--warning-text);
+  font-weight: 600;
+}
+
+.ov-ctx-extras {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex-shrink: 0;
+}
+
+.ov-ctx-cache {
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+.ov-ctx-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--surface-3);
+  color: var(--text-3);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+/* ---------- 正在运行卡片行 ---------- */
+.ov-turn-row {
+  position: relative;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) minmax(220px, 280px) auto;
+  align-items: center;
+  gap: 10px 14px;
+  padding: 11px 18px;
+  transition: background-color var(--dur) var(--ease);
+}
+
+.ov-turn-row:hover {
+  background: var(--surface-hover);
+}
+
+.ov-turn-row .ov-row-link::after {
+  position: absolute;
+  inset: 0;
+  content: "";
+}
+
+.ov-turn-row .ov-row-link {
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ov-turn-row .ov-row-link:hover {
+  text-decoration: none;
+}
+
+.ov-turn-row .ov-row-link:focus-visible {
+  outline: none;
+}
+
+.ov-turn-row:has(.ov-row-link:focus-visible) {
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+
+.ov-turn-row .btn,
+.ov-turn-row .icon-btn,
+.ov-turn-row .segmented-bar {
+  position: relative;
+  z-index: 1;
+}
+
+/* ---------- 模型路由健康（并发槽位条 + 冷却倒计时条） ---------- */
+.ov-health-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(185px, 0.95fr) auto;
+  align-items: center;
+  gap: 10px 14px;
+  padding: 11px 18px;
+}
+
+.ov-health-id {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+}
+
+.ov-health-dot-wrap {
+  padding-top: 5px;
+  flex-shrink: 0;
+}
+
+.ov-health-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.ov-health-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ov-health-model {
+  overflow: hidden;
+  color: var(--text);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ov-provider-link {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  transition:
+    border-color var(--dur) var(--ease),
+    color var(--dur) var(--ease);
+}
+
+.ov-provider-link:hover {
+  border-color: var(--accent);
+  color: var(--accent-text);
+  text-decoration: none;
+}
+
+.ov-health-sub {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
+  color: var(--text-3);
+  font-size: 11.5px;
+}
+
+.ov-health-endpoint {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.ov-fail-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--danger-soft);
+  color: var(--danger-text);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.ov-queue-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--warning-soft);
+  color: var(--warning-text);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.ov-health-gauges {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ov-gauge {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.ov-gauge-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  line-height: 1.2;
+}
+
+.ov-gauge-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  color: var(--text-2);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.ov-gauge-right {
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+.ov-gauge-left.is-danger {
+  color: var(--danger-text);
+}
+
+.ov-gauge-left.is-warning {
+  color: var(--warning-text);
+}
+
+.ov-health-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+/* ---------- 最近活动（吸顶筛选栏） ---------- */
+.ov-activity-card > .card-header.sticky {
+  padding: 9px 18px;
+  min-height: 48px;
+}
+
+.ov-activity-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ov-activity-card .search-input {
+  flex: 0 1 180px;
+  min-width: 140px;
+  max-width: 220px;
+}
+
+.ov-page .activity-day {
+  padding: 5px 18px;
+}
+
+.ov-page .activity-row {
+  grid-template-columns: 56px 76px minmax(0, 1fr) minmax(0, max-content) auto;
+  gap: 4px 12px;
+  padding: 8px 18px;
+}
+
+.ov-page .activity-scope {
+  max-width: 150px;
+}
+
+/* ---------- 右侧副列：后台子代理 ---------- */
+.ov-sub-row {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 18px;
+  transition: background-color var(--dur) var(--ease);
+}
+
+.ov-sub-row:hover {
+  background: var(--surface-hover);
+}
+
+.ov-sub-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ov-sub-title-wrap {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.ov-sub-link {
+  overflow: hidden;
+  color: var(--text);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ov-sub-link::after {
+  position: absolute;
+  inset: 0;
+  content: "";
+}
+
+.ov-sub-link:hover {
+  text-decoration: none;
+}
+
+.ov-sub-link:focus-visible {
+  outline: none;
+}
+
+.ov-sub-row:has(.ov-sub-link:focus-visible) {
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+
+.ov-sub-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.ov-sub-row .btn,
+.ov-sub-row .icon-btn,
+.ov-sub-row .segmented-bar {
+  position: relative;
+  z-index: 1;
+}
+
+.ov-depth-tag {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--surface-3);
+  color: var(--text-3);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.ov-sub-bottom {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(96px, 128px);
+  align-items: center;
+  gap: 8px 12px;
+  padding-left: 16px;
+}
+
+.ov-sub-meta {
+  overflow: hidden;
+  color: var(--text-3);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ov-sub-step {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.ov-sub-step-label {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  color: var(--text-3);
+  font-size: 11px;
+  line-height: 1.1;
+  white-space: nowrap;
+}
+
+.ov-card-more {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 18px;
+  border-top: 1px solid var(--border);
+  border-radius: 0 0 var(--r-lg) var(--r-lg);
+  color: var(--accent-text);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  transition: background-color var(--dur) var(--ease);
+}
+
+.ov-card-more:hover {
+  background: var(--surface-hover);
+  text-decoration: none;
+}
+
+/* ---------- 右侧副列：定时提醒（第 3 列倒计时进度条 + 触发时刻） ---------- */
+.ov-timer-row {
+  position: relative;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) minmax(126px, 152px) auto;
+  align-items: center;
+  gap: 8px 11px;
+  padding: 10px 18px;
+  transition: background-color var(--dur) var(--ease);
+}
+
+.ov-timer-row:hover {
+  background: var(--surface-hover);
+}
+
+.ov-timer-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ov-timer-link {
+  overflow: hidden;
+  color: var(--text);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ov-timer-link::after {
+  position: absolute;
+  inset: 0;
+  content: "";
+}
+
+.ov-timer-link:hover {
+  text-decoration: none;
+}
+
+.ov-timer-link:focus-visible {
+  outline: none;
+}
+
+.ov-timer-row:has(.ov-timer-link:focus-visible) {
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+
+.ov-timer-note {
+  overflow: hidden;
+  color: var(--text-3);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ov-timer-progress {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.ov-timer-progress-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  line-height: 1.2;
+}
+
+.ov-timer-rem {
+  color: var(--text);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.ov-timer-rem.is-soon {
+  color: var(--warning-text);
+}
+
+.ov-timer-clock {
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+.ov-timer-row .icon-btn,
+.ov-timer-row .btn {
+  position: relative;
+  z-index: 1;
+}
+
+/* ---------- 右侧副列：已保留会话（Top 5 紧凑行） ---------- */
+.ov-session-row {
+  position: relative;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px 11px;
+  padding: 10px 18px;
+  transition: background-color var(--dur) var(--ease);
+}
+
+.ov-session-row:hover {
+  background: var(--surface-hover);
+}
+
+.ov-session-body {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.ov-session-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ov-session-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ov-session-link {
+  overflow: hidden;
+  color: var(--text);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ov-session-link::after {
+  position: absolute;
+  inset: 0;
+  content: "";
+}
+
+.ov-session-link:hover {
+  text-decoration: none;
+}
+
+.ov-session-link:focus-visible {
+  outline: none;
+}
+
+.ov-session-row:has(.ov-session-link:focus-visible) {
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+
+.ov-session-meta {
+  flex-shrink: 0;
+  color: var(--text-3);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.ov-session-row .segmented-bar {
+  position: relative;
+  z-index: 1;
+}
+
+/* ---------- 响应式适配 ---------- */
+@media (max-width: 1279px) {
+  .ov-kpi-strip {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .ov-bento {
+    grid-template-columns: minmax(0, 1.35fr) minmax(300px, 1fr);
+  }
+}
+
+@media (max-width: 1099px) and (min-width: 768px) {
+  .ov-page > .detail-sticky {
+    padding: 9px 18px;
+  }
+  .ov-body {
+    padding: 0 18px 36px;
+  }
+}
+
+@media (max-width: 979px) {
+  .ov-bento {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 767px) {
+  .ov-page > .detail-sticky {
+    padding: 9px 14px;
+  }
+  .ov-body {
+    gap: 12px;
+    padding: 12px 14px 36px;
+  }
+  .ov-body > :first-child {
+    margin-top: 0;
+  }
+  .ov-kpi-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .ov-kpi {
+    min-height: 108px;
+    padding: 11px 12px;
+  }
+  .ov-sync-chip {
+    display: none;
+  }
+  .ov-card-header {
+    padding: 9px 14px;
+  }
+  .ov-empty-inline {
+    padding: 12px 14px;
+  }
+  .ov-turn-row {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    padding: 10px 14px;
+  }
+  .ov-turn-row > .ov-ctx {
+    grid-column: 1 / -1;
+  }
+  .ov-health-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    padding: 10px 14px;
+  }
+  .ov-health-gauges {
+    grid-column: 1 / -1;
+  }
+  .ov-sub-row,
+  .ov-timer-row,
+  .ov-session-row,
+  .ov-card-more {
+    padding-right: 14px;
+    padding-left: 14px;
+  }
+  .ov-timer-row {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+  }
+  .ov-timer-progress {
+    grid-column: 1 / -1;
+    padding-left: 39px;
+  }
+  .ov-activity-card > .card-header.sticky {
+    --sticky-offset: 54px;
+    padding: 9px 14px;
+  }
+  .ov-activity-card .search-input {
+    max-width: none;
+  }
+  .ov-page .activity-day {
+    padding: 5px 14px;
+  }
+  .ov-page .activity-row {
+    grid-template-columns: 52px 72px minmax(0, 1fr) auto;
+    padding: 8px 14px;
+  }
+  .ov-page .activity-scope {
+    grid-column: 3 / -1;
+    max-width: none;
+  }
+}
+
+@media (max-width: 520px) {
+  .ov-kpi-strip {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ov-sub-bottom {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 5px;
+  }
+  .ov-sub-step-label {
+    justify-content: flex-start;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ov-breath-dot.has-pulse::after,
+  .ov-mcp-dot.tone-accent,
+  .ov-mcp-dot.tone-warning {
+    animation: none;
+  }
+  .ov-kpi,
+  .ov-kpi-arrow,
+  .ov-mcp-cell {
+    transition: none;
+  }
+}
