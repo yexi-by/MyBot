@@ -523,7 +523,7 @@ class MediaPart(Model):
     generated_id: str | None = Field(
         default=None,
         min_length=1,
-        description="会话内生成的媒体 ID（如 image__generate 返回的 ID）",
+        description="会话内生成的媒体 ID（如 image__generate 或 video__generate 返回的 ID）",
     )
     name: str | None = Field(
         default=None,

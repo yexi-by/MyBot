@@ -86,11 +86,12 @@ class SpillStore(Protocol):
 
 @dataclass(frozen=True)
 class GeneratedMedia:
-    """工具在会话内生成的图片或音频；发送时按 MIME 类型检查用途。"""
+    """工具在会话内生成的图片、音频或视频；发送时按 MIME 类型检查用途。"""
 
     id: str
     content: bytes
     mime_type: str
+    upstream_media_id: str | None = None
 
 
 # 每个会话只保留最近的生成物，数量和总字节任一超限时回收最早的项目。

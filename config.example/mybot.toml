@@ -128,3 +128,17 @@ timeout = 240.0
 max_retries = 3
 
 [image.headers]
+
+# 视频生成：支持多协议文生视频、图生视频与续写。
+# protocol 可选：flow_jobs（默认，POST /v1/jobs + SSE/轮询）/ chat_completions（SSE 流式）/ openai_videos（/v1/videos）
+[video]
+enabled = false
+protocol = "flow_jobs"
+base_url = ""
+api_key = ""
+model = ""
+timeout = 660.0
+poll_interval = 3.0
+max_retries = 0
+
+[video.headers]

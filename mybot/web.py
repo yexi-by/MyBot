@@ -4,10 +4,12 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import json
 import os
 import secrets
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path, PurePosixPath
@@ -17,7 +19,7 @@ import httpx
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field, ValidationError, field_validator
 
@@ -49,6 +51,9 @@ from .subagent import build_tools as subagent_tools
 from .timers import CATEGORY_LABELS as TIMER_CATEGORIES
 from .timers import TimerManager
 from .timers import build_tools as timer_tools
+from .video import CATEGORY_LABELS as VIDEO_CATEGORIES
+from .video import VideoProgress, preview_video
+from .video import build_tools as video_tools
 from .workspace import CATEGORY_LABELS as WORKSPACE_CATEGORIES
 from .workspace import CleanupMode, WorkspaceService, WorkspaceUnavailable
 from .workspace import build_tools as workspace_tools
@@ -143,6 +148,43 @@ class PreviewImageRequest(Model):
     aspect_ratio: str | None = Field(default=None, min_length=1, max_length=32)
 
 
+class PreviewVideoRequest(Model):
+    prompt: str = Field(
+        default="一只橘猫在阳光洒满的窗台伸懒腰，镜头缓慢推进，电影质感",
+        min_length=1,
+        max_length=500,
+    )
+    aspect_ratio: str | None = Field(default=None, min_length=1, max_length=32)
+    resolution: str | None = Field(default=None, min_length=1, max_length=32)
+    duration: int | None = Field(default=None, ge=1, le=30)
+
+
+def _parse_byte_range(header: str, total: int) -> tuple[int, int] | None:
+    """解析单个 HTTP Range 字节范围（如 bytes=0-1023、bytes=0-、bytes=-512）。"""
+    if total <= 0 or not header.lower().startswith("bytes="):
+        return None
+    spec = header[6:].strip()
+    if "," in spec or "-" not in spec:
+        return None
+    start_str, end_str = spec.split("-", 1)
+    start_str, end_str = start_str.strip(), end_str.strip()
+    if not start_str and not end_str:
+        return None
+    try:
+        if not start_str:
+            suffix = int(end_str)
+            if suffix <= 0:
+                return None
+            return max(0, total - suffix), total - 1
+        start = int(start_str)
+        end = total - 1 if not end_str else min(int(end_str), total - 1)
+    except ValueError:
+        return None
+    if start < 0 or start >= total or end < start:
+        return None
+    return start, end
+
+
 def create_app(config_path: Path, *, connect_mcp: bool = True) -> FastAPI:
     store = ConfigStore(config_path, allow_invalid=True)
     boot_id = uuid.uuid4().hex
@@ -152,6 +194,7 @@ def create_app(config_path: Path, *, connect_mcp: bool = True) -> FastAPI:
     registry = ToolRegistry(lambda: store.settings)
     registry.describe_categories(NAPCAT_CATEGORIES)
     registry.describe_categories(IMAGE_CATEGORIES)
+    registry.describe_categories(VIDEO_CATEGORIES)
     registry.describe_categories(WORKSPACE_CATEGORIES)
     registry.describe_categories(SKILLS_CATEGORIES)
     registry.describe_categories(SUBAGENT_CATEGORIES)
@@ -184,6 +227,8 @@ def create_app(config_path: Path, *, connect_mcp: bool = True) -> FastAPI:
     )
     runtime.subagents = subagents
     for tool in image_tools(lambda: store.settings.image, startup.napcat, reader=media):
+        registry.add(tool)
+    for tool in video_tools(lambda: store.settings.video, startup.napcat, reader=media):
         registry.add(tool)
     for tool in skills_tools(lambda: store):
         registry.add(tool)
@@ -893,6 +938,229 @@ def create_app(config_path: Path, *, connect_mcp: bool = True) -> FastAPI:
         if result.revised_prompt:
             body["revised_prompt"] = result.revised_prompt
         return JSONResponse(body, headers={"Cache-Control": "no-store"})
+
+    video_previews: OrderedDict[str, tuple[float, bytes, str]] = OrderedDict()
+    video_preview_ttl = 600.0
+    video_preview_limit = 2
+
+    def _prune_video_previews() -> None:
+        now = time.monotonic()
+        for key in list(video_previews):
+            if video_previews[key][0] <= now:
+                video_previews.pop(key, None)
+        while len(video_previews) > video_preview_limit:
+            video_previews.popitem(last=False)
+
+    @app.get("/api/video/models")
+    async def video_models(refresh: bool = False) -> JsonObject:
+        config = store.settings.video
+        if not config.base_url.strip():
+            raise HTTPException(400, "请先保存视频生成接口地址")
+        fingerprint = (
+            config.protocol,
+            config.base_url,
+            config.api_key,
+            tuple(sorted(config.headers.items())),
+            config.proxy,
+        )
+        cached = model_cache.get("__video__")
+        if cached and cached[0] > time.monotonic() and cached[1] == fingerprint and not refresh:
+            return {"models": [model for model in cached[2]]}
+        models_base = config.endpoint_base()
+        try:
+            async with httpx.AsyncClient(
+                timeout=min(config.timeout, 30.0), proxy=config.proxy, trust_env=False
+            ) as client:
+                response = await client.get(
+                    models_base + "/models",
+                    headers=config.request_headers(),
+                )
+        except httpx.HTTPError as error:
+            raise HTTPException(502, f"模型列表接口连接失败（{type(error).__name__}）") from None
+        if not response.is_success:
+            raise HTTPException(502, f"模型列表接口返回 HTTP {response.status_code}")
+        try:
+            payload = JSON_OBJECT.validate_json(response.content)
+        except ValueError:
+            raise HTTPException(502, "模型列表接口响应不是有效 JSON 对象") from None
+        ids: list[str] = []
+        if isinstance(entries := payload.get("data"), list):
+            dicts = [
+                entry
+                for entry in entries
+                if isinstance(entry, dict) and isinstance(entry.get("id"), str)
+            ]
+            # 上游（如 Google-Flow-2api）显式标注 kind=video 时优先只展示视频模型，避免混入生图模型。
+            video_only = [str(entry["id"]) for entry in dicts if entry.get("kind") == "video"]
+            ids = video_only if video_only else [str(entry["id"]) for entry in dicts]
+        elif isinstance(raw_models := payload.get("models"), list):
+            ids = [
+                str(entry["name"]).removeprefix("models/")
+                for entry in raw_models
+                if isinstance(entry, dict) and isinstance(entry.get("name"), str)
+            ]
+        model_cache["__video__"] = (time.monotonic() + 30, fingerprint, ids)
+        return {"models": [model for model in ids]}
+
+    @app.post("/api/video/preview", response_model=None)
+    async def video_preview(
+        request: Request, payload: PreviewVideoRequest
+    ) -> StreamingResponse:
+        # 按已保存的视频设置流式推送进度并生成测试视频，不要求先启用，不经 QQ、不写工作区。
+        config = store.settings.video
+        if not config.endpoint_base():
+            raise HTTPException(400, "请先填写有效的视频生成接口地址")
+        if not config.model.strip():
+            raise HTTPException(400, "请先选择或填写视频生成模型名称")
+
+        async def stream() -> AsyncIterator[str]:
+            queue: asyncio.Queue[tuple[str, JsonObject] | None] = asyncio.Queue()
+            cancelled = False
+            started = time.monotonic()
+
+            def on_progress(prog: VideoProgress) -> None:
+                elapsed_ms = max(1, int((time.monotonic() - started) * 1000))
+                event_data: JsonObject = {
+                    "stage": prog.stage,
+                    "status": prog.status,
+                    "message": prog.message,
+                    "elapsed_ms": elapsed_ms,
+                }
+                if prog.progress is not None:
+                    event_data["progress"] = prog.progress
+                if prog.job_id:
+                    event_data["job_id"] = prog.job_id
+                queue.put_nowait(("progress", event_data))
+
+            async def watch_disconnect() -> None:
+                nonlocal cancelled
+                while not cancelled:
+                    if await request.is_disconnected():
+                        cancelled = True
+                        return
+                    await asyncio.sleep(0.5)
+
+            async def run_job() -> None:
+                try:
+                    result = await preview_video(
+                        config,
+                        payload.prompt,
+                        aspect_ratio=payload.aspect_ratio,
+                        resolution=payload.resolution,
+                        duration=payload.duration,
+                        napcat_settings=startup.napcat,
+                        reader=media,
+                        cancel_check=lambda: cancelled,
+                        on_progress=on_progress,
+                    )
+                    if isinstance(result, ToolResult):
+                        if result.status != "cancelled":
+                            queue.put_nowait(("error", {"detail": result.message}))
+                    else:
+                        _prune_video_previews()
+                        preview_id = uuid.uuid4().hex[:16]
+                        video_previews[preview_id] = (
+                            time.monotonic() + video_preview_ttl,
+                            result.content,
+                            result.mime_type,
+                        )
+                        _prune_video_previews()
+                        done_data: JsonObject = {
+                            "preview_id": preview_id,
+                            "video_url": f"/api/video/preview/{preview_id}",
+                            "mime_type": result.mime_type,
+                            "size": len(result.content),
+                            "protocol": result.protocol,
+                            "endpoint": result.endpoint,
+                            "elapsed_ms": result.elapsed_ms,
+                            "resolved_model": result.resolved_model,
+                        }
+                        if result.job_id:
+                            done_data["job_id"] = result.job_id
+                        queue.put_nowait(("done", done_data))
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    queue.put_nowait(("error", {"detail": f"测试生视频发生异常：{type(exc).__name__}"}))
+                finally:
+                    queue.put_nowait(None)
+
+            watcher = asyncio.create_task(watch_disconnect())
+            worker = asyncio.create_task(run_job())
+            try:
+                while True:
+                    try:
+                        item = await asyncio.wait_for(queue.get(), timeout=15.0)
+                    except TimeoutError:
+                        if cancelled or await request.is_disconnected():
+                            cancelled = True
+                            break
+                        yield ": keepalive\n\n"
+                        continue
+                    if item is None:
+                        break
+                    event_name, data = item
+                    encoded = json.dumps(data, ensure_ascii=False)
+                    yield f"event: {event_name}\ndata: {encoded}\n\n"
+            finally:
+                cancelled = True
+                watcher.cancel()
+                worker.cancel()
+                with suppress(asyncio.CancelledError):
+                    await watcher
+                with suppress(asyncio.CancelledError):
+                    await worker
+
+        return StreamingResponse(
+            stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-store",
+                "X-Accel-Buffering": "no",
+                "Content-Encoding": "identity",
+            },
+        )
+
+    @app.get("/api/video/preview/{preview_id}", response_model=None)
+    async def video_preview_file(preview_id: str, request: Request) -> Response:
+        _prune_video_previews()
+        entry = video_previews.get(preview_id)
+        if entry is None:
+            raise HTTPException(404, "测试视频预览不存在或已过期")
+        _expires, content, mime_type = entry
+        total = len(content)
+        range_header = request.headers.get("range")
+        if range_header:
+            parsed = _parse_byte_range(range_header, total)
+            if parsed is None:
+                return Response(
+                    status_code=416,
+                    headers={"Content-Range": f"bytes */{total}", "Cache-Control": "no-store"},
+                )
+            start, end = parsed
+            chunk = content[start : end + 1]
+            return Response(
+                content=chunk,
+                status_code=206,
+                media_type=mime_type,
+                headers={
+                    "Content-Range": f"bytes {start}-{end}/{total}",
+                    "Accept-Ranges": "bytes",
+                    "Content-Length": str(len(chunk)),
+                    "Cache-Control": "no-store",
+                    "X-Content-Type-Options": "nosniff",
+                },
+            )
+        return Response(
+            content=content,
+            media_type=mime_type,
+            headers={
+                "Accept-Ranges": "bytes",
+                "Content-Length": str(total),
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
 
     @app.post("/api/system/{operation}")
     async def power(operation: Literal["restart", "shutdown"]) -> JsonObject:

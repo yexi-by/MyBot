@@ -6,6 +6,7 @@ export type Override = "inherit" | "allow" | "deny";
 export type AccessBlocker =
   | { kind: "workspace"; route: string; actionLabel: string }
   | { kind: "image"; route: string; actionLabel: string }
+  | { kind: "video"; route: string; actionLabel: string }
   | {
       kind: "requires";
       toolName: string;
@@ -69,6 +70,34 @@ function globalBlocker(
           kind: "image",
           route: "/tools/image",
           actionLabel: "前往生图设置",
+        },
+      };
+    }
+  }
+  if (tool.name.startsWith("video__")) {
+    const video = object(config.video);
+    if (video.enabled !== true) {
+      return {
+        reason: "尚未启用视频生成",
+        blocker: {
+          kind: "video",
+          route: "/tools/video",
+          actionLabel: "前往视频设置",
+        },
+      };
+    }
+    if (
+      typeof video.base_url !== "string" ||
+      !video.base_url.trim() ||
+      typeof video.model !== "string" ||
+      !video.model.trim()
+    ) {
+      return {
+        reason: "视频生成尚未配置接口地址或模型",
+        blocker: {
+          kind: "video",
+          route: "/tools/video",
+          actionLabel: "前往视频设置",
         },
       };
     }

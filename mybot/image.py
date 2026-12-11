@@ -14,7 +14,7 @@ from typing import Literal
 from uuid import uuid4
 
 import httpx
-from pydantic import Field, model_validator
+from pydantic import Field
 
 from .contracts import (
     JSON_OBJECT,
@@ -28,11 +28,18 @@ from .contracts import (
     model_binding,
     remember_generated,
 )
-from .diagnostics import remote_error_metadata, sanitize_error_message
-from .napcat.arguments import ReadMedia
+from .media_refs import (
+    ReferenceImage,
+    collect_secrets,
+    encode_data_url,
+    is_permanent_media_error,
+    load_reference_image,
+    media_error_metadata,
+    parse_error_response,
+    sanitize_media_error,
+)
 from .napcat.media import MediaReader, detect_image_format
-from .napcat.tools import media_segments
-from .providers import permanent_request_error, retry_after_seconds, retry_delay
+from .providers import retry_after_seconds, retry_delay
 from .settings import ImageProtocol, ImageSettings, NapCatSettings
 
 CATEGORY_LABELS = {"image": "生成图片"}
@@ -49,26 +56,11 @@ _ASPECT_RATIO = re.compile(r"^(\d{1,2})\s*:\s*(\d{1,2})$")
 _RESOLUTION_TIER = re.compile(r"^(512|1k|2k|4k)$", re.I)
 _GEMINI_MODEL_ID = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
 
-_SENSITIVE_HEADER_KEYS = ("auth", "key", "token", "secret", "cookie")
-_MAX_ERROR_BODY_BYTES = 65_536
-_MAX_ERROR_MESSAGE_CHARS = 300
-
 _KNOWN_RATIOS: tuple[tuple[int, int], ...] = (
     (1, 1), (16, 9), (9, 16), (4, 3), (3, 4), (3, 2), (2, 3),
     (21, 9), (9, 21), (5, 4), (4, 5), (20, 9), (9, 20),
 )
 _SINGLE_OUTPUT_PROTOCOLS = frozenset({"chat_completions", "responses", "gemini", "ark_images"})
-_PERMANENT_STATUS_CODES = frozenset({
-    "INVALID_ARGUMENT", "UNAUTHENTICATED", "PERMISSION_DENIED", "NOT_FOUND",
-    "FAILED_PRECONDITION", "OUT_OF_RANGE", "UNIMPLEMENTED",
-    "InvalidApiKey", "InvalidParameter", "AccessDenied", "ModelNotFound",
-    "DataInspectionFailed", "BadRequest.EmptyInput", "BadRequest.TooLarge",
-})
-_KNOWN_ERROR_CODES = _PERMANENT_STATUS_CODES | frozenset({
-    "RESOURCE_EXHAUSTED", "INTERNAL", "UNAVAILABLE", "DEADLINE_EXCEEDED",
-    "Throttling", "Throttling.RateQuota", "Throttling.AllocationQuota",
-    "InternalError", "ServiceUnavailable",
-})
 _GEMINI_BLOCK_REASONS = frozenset({
     "SAFETY", "IMAGE_SAFETY", "PROHIBITED_CONTENT", "RECITATION",
     "BLOCKLIST", "SPII", "OTHER", "NO_IMAGE",
@@ -120,8 +112,16 @@ def protocol_endpoint_label(protocol: ImageProtocol, *, has_references: bool = F
     return _ENDPOINT_LABELS[protocol]
 
 
-def _encode_data_url(content: bytes, mime: str) -> str:
-    return f"data:{mime};base64,{base64.b64encode(content).decode('ascii')}"
+_encode_data_url = encode_data_url
+_sanitize_error_message = sanitize_media_error
+_parse_error_response = parse_error_response
+_image_error_metadata = media_error_metadata
+_is_permanent_image_error = is_permanent_media_error
+_load_reference = load_reference_image
+
+
+def _collect_secrets(config: ImageSettings) -> tuple[str, ...]:
+    return collect_secrets(config.api_key, config.headers)
 
 
 def _decode_base64_image(raw_b64: str, max_bytes: int) -> bytes:
@@ -233,91 +233,6 @@ def _gemini_model_path(model: str) -> str:
     return cleaned
 
 
-def _collect_secrets(config: ImageSettings) -> tuple[str, ...]:
-    tokens: list[str] = [config.api_key.strip()] if config.api_key.strip() else []
-    for name, value in config.headers.items():
-        if any(marker in name.lower() for marker in _SENSITIVE_HEADER_KEYS):
-            if cleaned := value.strip():
-                tokens.append(cleaned)
-                stripped = re.sub(r"(?i)^bearer\s+", "", cleaned).strip()
-                if stripped and stripped != cleaned:
-                    tokens.append(stripped)
-    return tuple(sorted({item for item in tokens if len(item) >= 4}, key=len, reverse=True))
-
-
-def _sanitize_error_message(raw: str, secrets: Sequence[str] = ()) -> str:
-    text = raw
-    for secret in secrets:
-        text = text.replace(secret, "[REDACTED]")
-    return sanitize_error_message(text, max_chars=_MAX_ERROR_MESSAGE_CHARS)
-
-
-def _extract_error_codes(data: JsonObject) -> list[str]:
-    err = data.get("error")
-    out = data.get("output")
-    candidates = (
-        err.get("status") if isinstance(err, dict) else None,
-        data.get("code"),
-        out.get("code") if isinstance(out, dict) else None,
-    )
-    return [item for item in candidates if isinstance(item, str)]
-
-
-def _image_error_metadata(
-    data: JsonObject, *, secrets: Sequence[str] = (), fallback_text: str = ""
-) -> str:
-    parts: list[str] = []
-    if base := remote_error_metadata(data):
-        parts.append(_sanitize_error_message(base, secrets))
-    parts.extend(code for code in _extract_error_codes(data) if code in _KNOWN_ERROR_CODES)
-    raw_msg = next(
-        (
-            msg
-            for box in (data.get("error"), data, data.get("output"))
-            if isinstance(box, dict) and isinstance(msg := box.get("message"), str) and msg.strip()
-        ),
-        fallback_text,
-    )
-    if raw_msg:
-        clean_msg = _sanitize_error_message(raw_msg, secrets)
-        if clean_msg and not any(clean_msg in existing for existing in parts):
-            parts.append(clean_msg)
-    return "；".join(dict.fromkeys(parts))
-
-
-def _is_permanent_image_error(data: JsonObject) -> bool:
-    return permanent_request_error(data) or any(
-        code in _PERMANENT_STATUS_CODES for code in _extract_error_codes(data)
-    )
-
-
-class ReferenceImage(Model):
-    message_id: str | None = Field(default=None, min_length=1, description="当前会话消息 ID；引用消息或合并转发中的图片")
-    index: int = Field(default=0, ge=0, description="消息内媒体的零起点索引，仅配合 message_id 使用")
-    forward_path: list[str] = Field(default_factory=list, description="消息内嵌套转发路径，仅配合 message_id 使用")
-    include_forwards: bool = Field(default=True, description="是否展开消息内合并转发中的媒体，仅配合 message_id 使用")
-    user_id: str | None = Field(default=None, pattern=r"^[1-9][0-9]*$", description="引用指定 QQ 号的公开头像")
-    group_avatar: bool = Field(default=False, description="引用当前目标群的群头像")
-    media_url: str | None = Field(default=None, min_length=1, description="引用任意无凭据公网 HTTP/HTTPS 图片 URL")
-    workspace_path: str | None = Field(default=None, min_length=1, description="引用共享工作区内的图片相对路径")
-    generated_id: str | None = Field(default=None, min_length=1, description="引用当前会话已生成的图片 ID")
-
-    @model_validator(mode="after")
-    def validate_source(self) -> ReferenceImage:
-        sources = sum((
-            bool(self.message_id), bool(self.user_id), self.group_avatar,
-            bool(self.media_url), bool(self.workspace_path), bool(self.generated_id),
-        ))
-        if sources != 1:
-            raise ValueError(
-                "每张参考图必须且只能指定 message_id、user_id、group_avatar、"
-                "media_url、workspace_path 或 generated_id 一种来源"
-            )
-        if (self.index != 0 or self.forward_path) and self.message_id is None:
-            raise ValueError("index 与 forward_path 只能配合 message_id 使用")
-        return self
-
-
 class GenerateImageInput(Model):
     prompt: str = Field(min_length=1, description="生图画面描述或图生图修改指令")
     images: list[ReferenceImage] = Field(
@@ -358,49 +273,6 @@ async def _client_scope(
         yield created
     finally:
         await created.aclose()
-
-
-async def _load_reference(
-    context: ToolContext, ref: ReferenceImage, reader: MediaReader
-) -> tuple[bytes, str, str]:
-    if ref.generated_id is not None:
-        generated = context.generated_media.get(ref.generated_id)
-        if generated is None:
-            raise ValueError(f"参考图 generated_id ({ref.generated_id}) 不存在或已过期")
-        if not generated.mime_type.startswith("image/"):
-            raise ValueError(f"参考图 generated_id ({ref.generated_id}) 不是图片")
-        content = generated.content
-    elif ref.workspace_path is not None:
-        denied = context.check_tool(
-            "workspace__read_file", {"path": ref.workspace_path, "offset": 0, "limit": 65_536}
-        )
-        if denied is not None:
-            raise PermissionError(denied.message or "当前会话未开放共享工作区读取权限")
-        if context.read_workspace is None:
-            raise ValueError("共享工作区读取服务不可用")
-        content = await context.read_workspace(ref.workspace_path)
-        if len(content) > reader.settings.media_max_bytes:
-            raise ValueError("参考图超过媒体体积上限")
-    elif ref.media_url is not None:
-        content, _ = await reader.download(ref.media_url)
-    else:
-        read_req = ReadMedia(
-            message_id=ref.message_id,
-            user_id=ref.user_id,
-            group_avatar=ref.group_avatar,
-            forward_path=ref.forward_path,
-            include_forwards=ref.include_forwards,
-            indexes=[ref.index] if ref.message_id is not None else None,
-        )
-        denied = context.check_tool("qq__read_media", read_req.model_dump(mode="json"))
-        if denied is not None:
-            raise PermissionError(denied.message or "当前会话未开放读取参考图所需的媒体权限")
-        selection = await media_segments(context, read_req)
-        if len(selection.segments) != 1:
-            raise ValueError("未找到指定的参考图媒体段")
-        content = (await reader.read(selection.segments[0], context.napcat)).content
-    mime, ext = detect_image_format(content)
-    return content, mime, ext
 
 
 async def _send_protocol_request(
@@ -541,15 +413,6 @@ async def _send_protocol_request(
         endpoint = base if base.endswith(suffix) else f"{base}{suffix}"
 
     return await client.post(endpoint, headers=headers, json=body, timeout=config.timeout)
-
-
-def _parse_error_response(content: bytes) -> tuple[JsonObject, str]:
-    snippet = content[:_MAX_ERROR_BODY_BYTES]
-    try:
-        return JSON_OBJECT.validate_json(snippet), ""
-    except ValueError:
-        text = snippet[:4096].decode("utf-8", errors="replace").strip()
-        return {}, "" if text.startswith(("<html", "<!DOCTYPE", "<!doctype")) else text
 
 
 async def _post_image_request(

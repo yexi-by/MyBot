@@ -34,6 +34,21 @@ MediaKind = Literal["image", "record", "video", "file"]
 Resolver = Callable[[str], Awaitable[str | Sequence[str]]]
 
 
+_ISO_NON_VIDEO_BRANDS = frozenset({
+    b"avif",
+    b"avis",
+    b"heic",
+    b"heix",
+    b"hevc",
+    b"hevx",
+    b"mif1",
+    b"msf1",
+    b"M4A ",
+    b"M4B ",
+    b"M4P ",
+})
+
+
 def detect_image_format(content: bytes) -> tuple[str, str]:
     """按图片文件头识别 MIME 类型与扩展名，拒绝非图片数据。"""
     if content.startswith(b"\x89PNG\r\n\x1a\n"):
@@ -45,6 +60,31 @@ def detect_image_format(content: bytes) -> tuple[str, str]:
     if len(content) >= 12 and content.startswith(b"RIFF") and content[8:12] == b"WEBP":
         return "image/webp", "webp"
     raise ValueError("仅支持 PNG、JPEG、GIF 或 WebP 格式的有效图片")
+
+
+def detect_video_format(content: bytes) -> tuple[str, str]:
+    """按视频文件头识别 MIME 类型与扩展名，拒绝 HTML 错误页或非视频数据。"""
+    if len(content) >= 12 and content[4:8] == b"ftyp":
+        brand = content[8:12]
+        if brand in _ISO_NON_VIDEO_BRANDS:
+            raise ValueError("仅支持 MP4、MOV、WebM、MKV、AVI 或 FLV 格式的有效视频")
+        if brand == b"qt  ":
+            return "video/quicktime", "mov"
+        if brand.startswith(b"3g"):
+            return "video/3gpp", "3gp"
+        return "video/mp4", "mp4"
+    if len(content) >= 4 and content.startswith(b"\x1a\x45\xdf\xa3"):
+        head = content[:64].lower()
+        if b"webm" in head:
+            return "video/webm", "webm"
+        return "video/x-matroska", "mkv"
+    if len(content) >= 12 and content.startswith(b"RIFF") and content[8:12] == b"AVI ":
+        return "video/x-msvideo", "avi"
+    if len(content) >= 4 and content.startswith(b"FLV\x01"):
+        return "video/x-flv", "flv"
+    if len(content) >= 16 and content.startswith(b"OggS") and b"theora" in content[:128]:
+        return "video/ogg", "ogv"
+    raise ValueError("仅支持 MP4、MOV、WebM、MKV、AVI 或 FLV 格式的有效视频")
 
 
 def _try_image_format(content: bytes) -> tuple[str, str] | None:

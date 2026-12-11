@@ -508,7 +508,11 @@ function routeHasInlineSave(location: string): boolean {
   if (route.page === "conversations") return route.kind !== null;
   if (route.page === "providers") return Boolean(route.id);
   if (route.page === "tools")
-    return route.view === "image" || (route.view === "mcp" && Boolean(route.id));
+    return (
+      route.view === "image" ||
+      route.view === "video" ||
+      (route.view === "mcp" && Boolean(route.id))
+    );
   if (route.page === "settings")
     return route.section === "napcat" || route.section === "runtime" || route.section === "server";
   return false;

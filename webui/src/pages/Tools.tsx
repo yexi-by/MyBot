@@ -8,11 +8,13 @@ import {
   CircleAlert,
   CircleHelp,
   ExternalLink,
+  Film,
   Image as ImageIcon,
   ListChecks,
   Play,
   Plug,
   Plus,
+  Square,
   Star,
   Trash2,
   TriangleAlert,
@@ -72,6 +74,8 @@ import {
   imageRequestSection,
   mcpConnectionSection,
   mcpSecretsSection,
+  videoConnectionSection,
+  videoRequestSection,
 } from "../schema/fields";
 import "../styles/tools.css";
 
@@ -1776,6 +1780,473 @@ function ImageGeneration() {
   );
 }
 
+interface VideoProtocolMeta {
+  label: string;
+  defaultSuffix: string;
+  submitPath: string;
+  statusPath: string;
+  auth: string;
+}
+
+const VIDEO_PROTOCOL_META: Record<string, VideoProtocolMeta> = {
+  flow_jobs: {
+    label: "Flow Jobs",
+    defaultSuffix: "/v1",
+    submitPath: "/jobs",
+    statusPath: "/jobs/{id}/events（SSE / 轮询）",
+    auth: "Bearer",
+  },
+  chat_completions: {
+    label: "Chat Completions",
+    defaultSuffix: "/v1",
+    submitPath: "/chat/completions",
+    statusPath: "SSE 流式推送",
+    auth: "Bearer",
+  },
+  openai_videos: {
+    label: "OpenAI Videos",
+    defaultSuffix: "/v1",
+    submitPath: "/videos",
+    statusPath: "/videos/{id} → /content",
+    auth: "Bearer",
+  },
+};
+
+function resolveVideoBasePreview(baseUrl: string, protocol: string): string {
+  const stripped = baseUrl.trim().replace(/\/+$/, "");
+  if (!stripped) return "";
+  try {
+    const parsed = new URL(stripped);
+    if (parsed.pathname === "" || parsed.pathname === "/") {
+      const suffix = VIDEO_PROTOCOL_META[protocol]?.defaultSuffix ?? "/v1";
+      return stripped + suffix;
+    }
+  } catch {
+    return stripped;
+  }
+  return stripped;
+}
+
+interface VideoPreviewProgress {
+  stage: string;
+  status: string;
+  message: string;
+  progress?: number;
+  elapsed_ms: number;
+  job_id?: string;
+}
+
+interface VideoPreviewResponse {
+  preview_id: string;
+  video_url: string;
+  mime_type: string;
+  size: number;
+  protocol: string;
+  endpoint: string;
+  elapsed_ms: number;
+  resolved_model: string;
+  job_id?: string;
+}
+
+const VIDEO_ASPECT_PRESETS: readonly {
+  value: string;
+  label: string;
+  w?: number;
+  h?: number;
+}[] = [
+  { value: "", label: "默认" },
+  { value: "16:9", label: "16:9", w: 14, h: 8 },
+  { value: "9:16", label: "9:16", w: 8, h: 14 },
+];
+
+const VIDEO_DURATION_PRESETS: readonly { value: number | null; label: string }[] = [
+  { value: null, label: "默认" },
+  { value: 4, label: "4s" },
+  { value: 6, label: "6s" },
+  { value: 8, label: "8s" },
+];
+
+function formatPreviewDuration(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  if (totalSec < 60) return `${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)}s`;
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${mins}m ${String(secs).padStart(2, "0")}s`;
+}
+
+/** 按已保存的设置测试生视频接口；有未保存的视频生成修改时先保存。 */
+async function saveVideoSettings(): Promise<boolean> {
+  return !getConfig().changed.some((path) => path[0] === "video") || (await save());
+}
+
+function VideoPreviewCard({ ready }: { ready: boolean }) {
+  const [testPrompt, setTestPrompt] = useState(
+    "一只橘猫在阳光洒满的窗台伸懒腰，镜头缓慢推进，电影质感",
+  );
+  const [aspectRatio, setAspectRatio] = useState("");
+  const [duration, setDuration] = useState<number | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [elapsedMs, setElapsedMs] = useState(0);
+  const [progress, setProgress] = useState<VideoPreviewProgress | null>(null);
+  const [error, setError] = useState("");
+  const [result, setResult] = useState<VideoPreviewResponse | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!busy) return;
+    const started = Date.now();
+    setElapsedMs(0);
+    const timer = window.setInterval(() => {
+      setElapsedMs(Date.now() - started);
+    }, 500);
+    return () => window.clearInterval(timer);
+  }, [busy]);
+
+  const canRun = ready && !busy && Boolean(testPrompt.trim());
+
+  const stopPreview = () => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setBusy(false);
+    setProgress(null);
+  };
+
+  const runPreview = async () => {
+    if (!canRun) return;
+    setBusy(true);
+    setError("");
+    setResult(null);
+    setProgress({
+      stage: "submitting",
+      status: "queued",
+      message: "正在连接视频生成接口…",
+      elapsed_ms: 0,
+    });
+    const controller = new AbortController();
+    abortRef.current = controller;
+    try {
+      if (!(await saveVideoSettings())) {
+        setError("请先修正并保存视频生成设置");
+        return;
+      }
+      const payload: Record<string, string | number> = {
+        prompt: testPrompt.trim(),
+      };
+      if (aspectRatio.trim()) payload.aspect_ratio = aspectRatio.trim();
+      if (duration !== null) payload.duration = duration;
+
+      const response = await fetch("/api/video/preview", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+
+      if (!response.ok) {
+        const body = (await response.json().catch(() => ({}))) as Record<
+          string,
+          unknown
+        >;
+        const detail =
+          typeof body.detail === "string"
+            ? body.detail
+            : `测试请求失败（HTTP ${response.status}）`;
+        setError(detail);
+        return;
+      }
+
+      if (!response.body) {
+        setError("服务未返回流式响应体");
+        return;
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let finished = false;
+
+      const handleBlock = (rawBlock: string) => {
+        const lines = rawBlock.split(/\r?\n/);
+        let eventName = "message";
+        const dataLines: string[] = [];
+        for (const line of lines) {
+          if (!line || line.startsWith(":")) continue;
+          if (line.startsWith("event:")) {
+            eventName = line.slice(6).trim();
+          } else if (line.startsWith("data:")) {
+            dataLines.push(line.slice(5).trim());
+          }
+        }
+        if (!dataLines.length) return;
+        let parsed: Record<string, unknown>;
+        try {
+          parsed = JSON.parse(dataLines.join("\n")) as Record<string, unknown>;
+        } catch {
+          return;
+        }
+        if (eventName === "progress") {
+          setProgress(parsed as unknown as VideoPreviewProgress);
+        } else if (eventName === "done") {
+          finished = true;
+          setResult(parsed as unknown as VideoPreviewResponse);
+        } else if (eventName === "error") {
+          finished = true;
+          setError(
+            typeof parsed.detail === "string" ? parsed.detail : "测试生视频失败",
+          );
+        }
+      };
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const blocks = buffer.split(/\r?\n\r?\n/);
+        buffer = blocks.pop() ?? "";
+        for (const block of blocks) {
+          handleBlock(block);
+        }
+      }
+      if (buffer.trim()) {
+        handleBlock(buffer);
+      }
+      if (!finished && !controller.signal.aborted) {
+        setError("测试视频流意外中断，未收到最终结果");
+      }
+    } catch (failure) {
+      if (controller.signal.aborted) return;
+      setResult(null);
+      setError(errorMessage(failure));
+    } finally {
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+      }
+      setBusy(false);
+    }
+  };
+
+  const hasPct =
+    progress !== null &&
+    typeof progress.progress === "number" &&
+    Number.isFinite(progress.progress);
+  const clampedPct = hasPct
+    ? Math.max(0, Math.min(100, Math.round(progress.progress!)))
+    : null;
+
+  return (
+    <section className="card" id="section-video-preview">
+      <SectionHeader
+        title="测试生视频"
+        tooltip="按已保存的配置发起一次测试文生视频（不要求先启用，不发送到 QQ，不写入工作区），实时回传生成进度并在完成后直接播放预览。"
+      />
+      <div className="tools-img-test-body">
+        <div className="tools-img-prompt-row">
+          <input
+            id="video-preview-prompt"
+            className="input"
+            value={testPrompt}
+            maxLength={500}
+            disabled={busy}
+            placeholder="输入视频测试提示词（最多 500 字）"
+            aria-label="测试提示词"
+            onChange={(event) => setTestPrompt(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && canRun) {
+                event.preventDefault();
+                void runPreview();
+              }
+            }}
+          />
+          {busy ? (
+            <Button
+              variant="danger"
+              icon={Square}
+              onClick={stopPreview}
+            >
+              停止测试
+            </Button>
+          ) : (
+            <Button
+              variant="primary"
+              icon={Play}
+              disabled={!canRun}
+              onClick={() => void runPreview()}
+            >
+              测试生视频
+            </Button>
+          )}
+        </div>
+
+        <div className="tools-img-ratio-row">
+          <div className="tools-video-presets">
+            <div
+              className="tools-ratio-group"
+              role="radiogroup"
+              aria-label="画面比例预设"
+            >
+              {VIDEO_ASPECT_PRESETS.map((preset) => {
+                const active = aspectRatio === preset.value;
+                return (
+                  <button
+                    key={preset.value || "default"}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    disabled={busy}
+                    className={"tools-ratio-pill" + (active ? " active" : "")}
+                    onClick={() => setAspectRatio(preset.value)}
+                  >
+                    {preset.w && preset.h && (
+                      <span
+                        className="tools-ratio-glyph"
+                        style={{ width: preset.w, height: preset.h }}
+                        aria-hidden="true"
+                      />
+                    )}
+                    <span>{preset.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+            <div
+              className="tools-ratio-group"
+              role="radiogroup"
+              aria-label="视频时长预设"
+            >
+              {VIDEO_DURATION_PRESETS.map((preset) => {
+                const active = duration === preset.value;
+                return (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    disabled={busy}
+                    className={"tools-ratio-pill" + (active ? " active" : "")}
+                    onClick={() => setDuration(preset.value)}
+                  >
+                    <span>{preset.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+          {!ready && (
+            <span className="muted tiny">请先填写接口地址与模型名称</span>
+          )}
+        </div>
+
+        {busy && progress && (
+          <div className="tools-video-progress" role="status" aria-live="polite">
+            <div className="tools-video-progress-head">
+              <span className="tools-video-progress-msg">
+                <Spinner />
+                <span>{progress.message}</span>
+              </span>
+              <span className="tools-video-progress-meta num">
+                {clampedPct !== null ? `${clampedPct}% · ` : ""}
+                {formatPreviewDuration(Math.max(elapsedMs, progress.elapsed_ms))}
+              </span>
+            </div>
+            <div className="tools-video-progress-bar">
+              <span
+                className={
+                  "tools-video-progress-fill" +
+                  (clampedPct === null ? " is-indeterminate" : "")
+                }
+                style={
+                  clampedPct !== null ? { width: `${clampedPct}%` } : undefined
+                }
+              />
+            </div>
+          </div>
+        )}
+
+        {error && (
+          <Banner tone="danger" icon={CircleAlert}>
+            {error}
+          </Banner>
+        )}
+
+        {result && (
+          <div className="tools-img-result">
+            <div className="tools-img-result-bar">
+              <Badge tone="success">测试成功</Badge>
+              <MetricChip
+                label="耗时"
+                value={formatPreviewDuration(result.elapsed_ms)}
+              />
+              <MetricChip label="体积" value={formatBytes(result.size)} />
+              <MetricChip
+                value={result.mime_type.replace(/^video\//, "").toUpperCase()}
+              />
+              <MetricChip value={result.protocol} tone="muted" />
+              <MetricChip value={result.resolved_model} tone="muted" />
+            </div>
+            <div className="tools-img-result-frame">
+              <video
+                key={result.preview_id}
+                src={result.video_url}
+                controls
+                playsInline
+                preload="metadata"
+              />
+            </div>
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}
+
+function VideoGeneration() {
+  const state = useConfig();
+  const video = object(state.draft.video);
+  const enabled = video.enabled === true;
+  const protocol =
+    typeof video.protocol === "string" && video.protocol in VIDEO_PROTOCOL_META
+      ? video.protocol
+      : "flow_jobs";
+  const baseUrl =
+    typeof video.base_url === "string" ? video.base_url.trim() : "";
+  const model = typeof video.model === "string" ? video.model.trim() : "";
+  const hasEndpoint = baseUrl !== "" && model !== "";
+  const meta = VIDEO_PROTOCOL_META[protocol];
+  const resolvedBase = resolveVideoBasePreview(baseUrl, protocol);
+  const submitUrl = (resolvedBase || "<接口地址>") + meta.submitPath;
+
+  return (
+    <div className="stack">
+      {enabled && !hasEndpoint && (
+        <Banner tone="warning" icon={CircleAlert}>
+          请填写视频生成接口地址和模型名称，否则 Agent 无法调用视频生成工具。
+        </Banner>
+      )}
+      <ConfigSection def={videoConnectionSection} base={["video"]}>
+        <div className="tools-img-endpoint-bar" id="video-endpoint-preview">
+          <span className="tools-img-endpoint-label">请求预览</span>
+          <Badge tone="accent">POST</Badge>
+          <code className="tools-img-endpoint-url" title={submitUrl}>
+            {submitUrl}
+          </code>
+          <span className="tools-img-endpoint-meta">
+            <span>鉴权 {meta.auth}</span>
+            <span>· 进度 {meta.statusPath}</span>
+          </span>
+        </div>
+      </ConfigSection>
+      <ConfigSection def={videoRequestSection} base={["video"]} />
+      <VideoPreviewCard ready={hasEndpoint} />
+    </div>
+  );
+}
+
 export function ToolsPage({ route }: { route: ToolsRoute }) {
   const state = useConfig();
   const location = useLocation();
@@ -1796,6 +2267,18 @@ export function ToolsPage({ route }: { route: ToolsRoute }) {
       ? image.protocol
       : "openai_images";
   const imageProtocolLabel = IMAGE_PROTOCOL_META[imageProtocol].label;
+
+  const video = object(state.draft.video);
+  const videoEnabled = video.enabled === true;
+  const videoModel = typeof video.model === "string" ? video.model.trim() : "";
+  const videoBaseUrl =
+    typeof video.base_url === "string" ? video.base_url.trim() : "";
+  const videoReady = videoBaseUrl !== "" && videoModel !== "";
+  const videoProtocol =
+    typeof video.protocol === "string" && video.protocol in VIDEO_PROTOCOL_META
+      ? video.protocol
+      : "flow_jobs";
+  const videoProtocolLabel = VIDEO_PROTOCOL_META[videoProtocol].label;
 
   const shownMcp =
     route.view === "mcp" ? route.id || (wide ? (names[0] ?? "") : "") : "";
@@ -1865,6 +2348,18 @@ export function ToolsPage({ route }: { route: ToolsRoute }) {
         : ("neutral" as const),
     },
     {
+      id: "video" as const,
+      to: "/tools/video",
+      label: "视频生成",
+      sub: videoModel || "未配置",
+      icon: Film,
+      status: videoEnabled
+        ? videoReady
+          ? ("success" as const)
+          : ("warning" as const)
+        : ("neutral" as const),
+    },
+    {
       id: "napcat" as const,
       to: "/tools/napcat",
       label: "NapCat 覆盖",
@@ -1891,6 +2386,11 @@ export function ToolsPage({ route }: { route: ToolsRoute }) {
             id: "image",
             label: "图像生成",
             count: imageEnabled ? "已启用" : undefined,
+          },
+          {
+            id: "video",
+            label: "视频生成",
+            count: videoEnabled ? "已启用" : undefined,
           },
           { id: "mcp", label: "MCP 服务", count: names.length || undefined },
           { id: "napcat", label: "NapCat 覆盖" },
@@ -1928,6 +2428,20 @@ export function ToolsPage({ route }: { route: ToolsRoute }) {
           label="模型"
           value={imageModel || "未配置"}
           tone={imageModel ? "neutral" : "muted"}
+        />
+      </div>
+    ) : route.view === "video" ? (
+      <div className="tools-header-metrics">
+        <MetricChip
+          dot={videoEnabled ? (videoReady ? "ok" : "warn") : "idle"}
+          value={videoEnabled ? (videoReady ? "已启用" : "待补全") : "未启用"}
+          tone={videoEnabled ? (videoReady ? "success" : "warning") : "neutral"}
+        />
+        <MetricChip label="协议" value={videoProtocolLabel} />
+        <MetricChip
+          label="模型"
+          value={videoModel || "未配置"}
+          tone={videoModel ? "neutral" : "muted"}
         />
       </div>
     ) : (
@@ -1993,7 +2507,10 @@ export function ToolsPage({ route }: { route: ToolsRoute }) {
                         <span
                           className={
                             "md-item-sub" +
-                            (item.id === "image" && imageModel ? " mono" : "")
+                            ((item.id === "image" && imageModel) ||
+                            (item.id === "video" && videoModel)
+                              ? " mono"
+                              : "")
                           }
                         >
                           {item.sub}
@@ -2116,7 +2633,11 @@ export function ToolsPage({ route }: { route: ToolsRoute }) {
                   />
                 }
                 title={currentBuiltin?.label ?? "工具"}
-                save={route.view === "image" || route.view === "catalog"}
+                save={
+                  route.view === "image" ||
+                  route.view === "video" ||
+                  route.view === "catalog"
+                }
                 subtitle={builtinHeaderSubtitle}
               />
               {mobileTabs}
@@ -2143,6 +2664,8 @@ export function ToolsPage({ route }: { route: ToolsRoute }) {
             />
           ) : route.view === "image" ? (
             <ImageGeneration />
+          ) : route.view === "video" ? (
+            <VideoGeneration />
           ) : (
             <Coverage />
           )}

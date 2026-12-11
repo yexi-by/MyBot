@@ -1828,6 +1828,7 @@ export function ModelPicker({
   id,
   providerId,
   imageMode = false,
+  mediaMode,
   value,
   onChange,
   invalid = false,
@@ -1835,13 +1836,16 @@ export function ModelPicker({
   id: string;
   providerId: string;
   imageMode?: boolean;
+  mediaMode?: "image" | "video";
   value: string;
   onChange: (value: Json) => void;
   invalid?: boolean;
 }) {
   const saved = useConfig().base;
-  const canLoad = imageMode
-    ? Boolean(String(getAt(saved, ["image", "base_url"]) ?? "").trim())
+  const activeMediaMode: "image" | "video" | null =
+    mediaMode ?? (imageMode ? "image" : null);
+  const canLoad = activeMediaMode
+    ? Boolean(String(getAt(saved, [activeMediaMode, "base_url"]) ?? "").trim())
     : Boolean(providerId);
   const [models, setModels] = useState<string[]>([]);
   const [status, setStatus] = useState<{
@@ -1861,9 +1865,12 @@ export function ModelPicker({
     }
     setLoading(true);
     try {
-      const endpoint = imageMode
-        ? "/api/image/models"
-        : "/api/providers/" + encodeURIComponent(providerId) + "/models";
+      const endpoint =
+        activeMediaMode === "image"
+          ? "/api/image/models"
+          : activeMediaMode === "video"
+            ? "/api/video/models"
+            : "/api/providers/" + encodeURIComponent(providerId) + "/models";
       const result = await get<{ models: string[] }>(
         endpoint + (refresh ? "?refresh=true" : ""),
       );
@@ -1895,15 +1902,15 @@ export function ModelPicker({
   };
   // 接口地址、密钥等保存后重新读取（跳过服务端缓存），新建的服务商保存后也会自动读取。
   const savedKey = JSON.stringify(
-    imageMode
+    activeMediaMode
       ? ["protocol", "base_url", "api_key", "proxy", "timeout"].map((key) =>
-          getAt(saved, ["image", key]),
+          getAt(saved, [activeMediaMode, key]),
         )
       : ["protocol", "base_url", "api_key", "proxy", "timeout"].map((key) =>
           getAt(saved, ["providers", providerId, key]),
         ),
   );
-  const targetKey = imageMode ? "__image__" : providerId;
+  const targetKey = activeMediaMode ? `__${activeMediaMode}__` : providerId;
   const lastTarget = useRef<string | null>(null);
   useEffect(() => {
     const sameTarget = lastTarget.current === targetKey;
@@ -1937,7 +1944,7 @@ export function ModelPicker({
       />
       {!canLoad ? (
         <p className="field-status">
-          {imageMode
+          {activeMediaMode
             ? "保存接口地址后可读取模型列表，也可直接输入"
             : "先选择服务商，再从它的模型列表中选择"}
         </p>
@@ -2296,14 +2303,15 @@ export function ConfigField({
         />,
       );
     case "model": {
-      // 模型列表来自同一组设置里选中的服务商，或独立生图接口。
-      const isImage = base[0] === "image";
+      // 模型列表来自同一组设置里选中的服务商，或独立生图/生视频接口。
+      const mode =
+        base[0] === "image" ? "image" : base[0] === "video" ? "video" : undefined;
       const provider = getAt(state.draft, [...base, "provider"]);
       return shell(
         <ModelPicker
           id={id}
           providerId={typeof provider === "string" ? provider : ""}
-          imageMode={isImage}
+          mediaMode={mode}
           value={typeof value === "string" ? value : ""}
           onChange={update}
           invalid={!!error}

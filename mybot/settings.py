@@ -52,6 +52,11 @@ ImageProtocol = Literal[
     "ark_images",
     "dashscope",
 ]
+VideoProtocol = Literal[
+    "flow_jobs",
+    "chat_completions",
+    "openai_videos",
+]
 
 
 class ModelChoice(Model):
@@ -367,6 +372,47 @@ class ImageSettings(Model):
         return headers
 
 
+class VideoSettings(Model):
+    """独立于会话服务商的视频生成接口配置。"""
+
+    enabled: bool = False
+    protocol: VideoProtocol = "flow_jobs"
+    base_url: str = ""
+    api_key: str = ""
+    model: str = ""
+    headers: dict[str, str] = Field(default_factory=dict)
+    timeout: float = Field(default=660, gt=0)
+    poll_interval: float = Field(default=3.0, ge=0.5, le=60.0)
+    max_retries: int = Field(default=0, ge=0)
+    proxy: str | None = None
+
+    def endpoint_base(self) -> str:
+        stripped = self.base_url.strip().rstrip("/")
+        if not stripped:
+            return ""
+        parsed = urlsplit(stripped)
+        if parsed.scheme and parsed.netloc and parsed.path in ("", "/"):
+            return f"{stripped}/v1"
+        return stripped
+
+    def origin_base(self) -> str:
+        stripped = self.base_url.strip()
+        if not stripped:
+            return ""
+        parsed = urlsplit(stripped)
+        if not parsed.scheme or not parsed.netloc:
+            return ""
+        return f"{parsed.scheme}://{parsed.netloc}"
+
+    def request_headers(self) -> dict[str, str]:
+        headers = dict(self.headers)
+        lower_keys = {key.lower() for key in headers}
+        token = self.api_key.strip()
+        if token and "authorization" not in lower_keys:
+            headers["Authorization"] = f"Bearer {token}"
+        return headers
+
+
 class ServerSettings(Model):
     host: str = "0.0.0.0"
     port: int = Field(default=6055, ge=1, le=65535)
@@ -383,6 +429,7 @@ class MyBotSettings(Model):
     mcp: dict[str, MCPSettings] = Field(default_factory=dict)
     workspace: WorkspaceSettings = Field(default_factory=WorkspaceSettings)
     image: ImageSettings = Field(default_factory=ImageSettings)
+    video: VideoSettings = Field(default_factory=VideoSettings)
 
     def conversations(self) -> list[tuple[list[str], ConversationSettings]]:
         return [

@@ -1110,6 +1110,125 @@ export const imageRequestSection: SectionDef = {
   ],
 };
 
+export const videoConnectionSection: SectionDef = {
+  id: "video-connection",
+  title: "视频接口与模型",
+  tooltip: "配置多协议视频生成接口（支持文生视频、图生视频与视频续写），保存后立即生效。",
+  fields: [
+    {
+      key: "enabled",
+      label: "启用视频生成",
+      type: "toggle",
+      summary: "还需在会话开放生视频权限",
+      tooltip: "启用并选好模型后，在会话的「能力权限」中开放「生成视频」即可使用。",
+    },
+    {
+      key: "protocol",
+      label: "接口协议",
+      type: "select",
+      options: [
+        {
+          value: "flow_jobs",
+          label: "Flow Jobs 异步任务",
+          description: "POST /v1/jobs + SSE/轮询 · 适用 Google-Flow-2api（完整支持首尾帧与续写）",
+        },
+        {
+          value: "chat_completions",
+          label: "Chat Completions（流式）",
+          description: "POST /v1/chat/completions · 适用 Google-Flow-2api 及各类 2api 视频中转",
+        },
+        {
+          value: "openai_videos",
+          label: "OpenAI Videos 标准接口",
+          description: "POST /v1/videos + 轮询 /content · 适用 OpenAI Sora 及标准兼容代理",
+        },
+      ],
+      tooltip: "按视频上游或中转实际支持的协议选择；切换并保存后自动刷新模型列表。",
+    },
+    {
+      key: "base_url",
+      label: "接口地址",
+      type: "text",
+      placeholder: "http://127.0.0.1:38000/v1",
+      tooltip: "仅填域名或 IP:端口 时自动补齐 /v1；支持局域网自建同源视频服务。",
+    },
+    {
+      key: "api_key",
+      label: "API Key",
+      type: "secret",
+      tooltip: "使用 Bearer 鉴权发送给上游接口；留空时不发送 Authorization 头。",
+    },
+    {
+      key: "model",
+      label: "模型名称",
+      type: "model",
+    },
+    {
+      key: "proxy",
+      label: "HTTP 代理",
+      type: "text",
+      nullable: true,
+      placeholder: "http://127.0.0.1:7890",
+    },
+  ],
+};
+
+export const videoRequestSection: SectionDef = {
+  id: "video-request",
+  title: "超时、轮询与重试",
+  fields: [
+    {
+      key: "timeout",
+      label: "总超时时间",
+      type: "duration",
+      ...seconds,
+      defaultValue: 660,
+      presets: [
+        { label: "5m", value: 300 },
+        { label: "11m", value: 660 },
+        { label: "15m", value: 900 },
+        { label: "20m", value: 1200 },
+      ],
+      tooltip: "包含提交、等待渲染、超分与下载的完整时限；1080p/4K 视频建议不少于 10 分钟。",
+    },
+    {
+      key: "poll_interval",
+      label: "轮询间隔",
+      type: "duration",
+      min: 0.5,
+      max: 60,
+      unit: "秒",
+      defaultValue: 3,
+      presets: [
+        { label: "2s", value: 2 },
+        { label: "3s", value: 3 },
+        { label: "5s", value: 5 },
+        { label: "10s", value: 10 },
+      ],
+      tooltip: "openai_videos 轮询或 flow_jobs SSE 降级轮询时的状态查询间隔。",
+    },
+    {
+      key: "max_retries",
+      label: "提交重试次数",
+      type: "number",
+      min: 0,
+      integer: true,
+      unit: "次",
+      defaultValue: 0,
+      optionalZero: { offLabel: "不重试", defaultOn: 1 },
+      tooltip: "仅用于提交阶段明确可重试错误；建议保持 0 避免重复消耗上游积分。",
+    },
+    {
+      key: "headers",
+      label: "自定义请求头",
+      type: "map",
+      advanced: true,
+      defaultValue: {},
+      placeholder: "请求头名称",
+    },
+  ],
+};
+
 export const workspaceSection: SectionDef = {
   id: "workspace",
   title: "目录与限制",
@@ -1323,6 +1442,8 @@ export function fieldInstances(config: ObjectValue, includeHidden = false): Fiel
   add(workspaceSection, ["workspace"], "/workspace/settings");
   add(imageConnectionSection, ["image"], "/tools/image");
   add(imageRequestSection, ["image"], "/tools/image");
+  add(videoConnectionSection, ["video"], "/tools/video");
+  add(videoRequestSection, ["video"], "/tools/video");
   for (const id of Object.keys(object(config.providers))) {
     const route = "/providers/" + enc(id);
     add(providerApiSection, ["providers", id], route);
@@ -1358,6 +1479,7 @@ export function routeForPath(path: Path): string {
   if (head === "private") return "/conversations/private";
   if (head === "providers" && id !== undefined) return "/providers/" + enc(String(id));
   if (head === "image") return "/tools/image";
+  if (head === "video") return "/tools/video";
   if (head === "mcp" && id !== undefined) return "/tools/mcp/" + enc(String(id));
   if (head === "workspace") return "/workspace/settings";
   if (head === "napcat") return "/settings/napcat";
@@ -1435,6 +1557,7 @@ export function fieldLabel(config: ObjectValue, path: Path): string {
   if (head === "private") return scoped("私聊", path.slice(1), name);
   if (head === "providers") return scoped("服务商 " + id, path.slice(2), name);
   if (head === "image") return scoped("图像生成", path.slice(1), name);
+  if (head === "video") return scoped("视频生成", path.slice(1), name);
   if (head === "workspace") return name ? "工作区 · " + name : "工作区";
   if (head === "mcp") return scoped("MCP " + id, path.slice(2), name);
   if (name) return name;

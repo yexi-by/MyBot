@@ -30,7 +30,7 @@ from .connection import (
     scoped_history,
     scoped_message,
 )
-from .media import MEDIA_SEGMENT_TYPES, MediaReader, detect_image_format
+from .media import MEDIA_SEGMENT_TYPES, MediaReader, detect_image_format, detect_video_format
 from .media_sources import non_message_segment
 
 BASELINE_VERSION = "v4.18.41"
@@ -836,6 +836,10 @@ async def media_segments(context: ToolContext, request: a.ReadMedia) -> MediaSel
 def _media_ext(mime_type: str, content: bytes) -> str:
     try:
         return detect_image_format(content)[1]
+    except ValueError:
+        pass
+    try:
+        return detect_video_format(content)[1]
     except ValueError:
         pass
     guessed = mimetypes.guess_extension(mime_type.split(";")[0].strip()) or ""
