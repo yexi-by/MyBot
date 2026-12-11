@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 
 from .contracts import JsonObject, JsonValue
 from .diagnostics import remote_error_metadata
-from .settings import ModelEndpoint, ProviderSettings
+from .settings import DEFAULT_QUOTA_COOLDOWN_SECONDS, ModelEndpoint, ProviderSettings
 
 RequestKind = Literal["model", "subagent", "compaction"]
 ErrorClass = Literal["transient", "rate_limit_short", "quota_exhausted", "context_overflow", "permanent"]
@@ -24,7 +24,7 @@ RouteKey = tuple[str, str, str, str]
 COMPACTION_MAX_RETRIES = 2
 SHORT_RATE_LIMIT_MAX_SECONDS = 120.0
 RATE_LIMIT_COOLDOWN_CAP_SECONDS = 60.0
-QUOTA_DEFAULT_OPEN_SECONDS = 600.0
+QUOTA_DEFAULT_OPEN_SECONDS = float(DEFAULT_QUOTA_COOLDOWN_SECONDS)
 TRANSIENT_BREAKER_THRESHOLD = 5
 TRANSIENT_BREAKER_SECONDS = 30.0
 
@@ -221,6 +221,8 @@ def classify_provider_error(
     http_status: int,
     headers: Mapping[str, str] | None = None,
     payload: JsonValue | None = None,
+    *,
+    quota_default_open_seconds: float = QUOTA_DEFAULT_OPEN_SECONDS,
 ) -> ClassifiedError:
     """按 HTTP 状态码、结构化错误码与 Retry-After 分类错误，保留脱敏后的 error.message 摘要。"""
     norm_data, codes, _ = _extract_error_fields(payload)
@@ -238,7 +240,12 @@ def classify_provider_error(
     capped = min(RATE_LIMIT_COOLDOWN_CAP_SECONDS, raw_retry) if raw_retry and raw_retry > 0 else None
     is_rate = http_status == 429 or bool(codes & _RATE_LIMIT_CODES)
     if http_status == 402 or (codes & _QUOTA_CODES) or (is_rate and raw_retry is not None and raw_retry > SHORT_RATE_LIMIT_MAX_SECONDS):
-        reset = raw_retry if raw_retry and raw_retry > 0 else QUOTA_DEFAULT_OPEN_SECONDS
+        default_open = (
+            quota_default_open_seconds
+            if math.isfinite(quota_default_open_seconds) and quota_default_open_seconds > 0
+            else QUOTA_DEFAULT_OPEN_SECONDS
+        )
+        reset = raw_retry if raw_retry and raw_retry > 0 else default_open
         return ClassifiedError("quota_exhausted", f"模型配额已耗尽或处于长时限流（预计约 {_format_duration_cn(reset)} 后恢复）{suffix}", "quota_exhausted", False, http_status, reset_seconds=reset)
 
     http_prefix = f"模型接口返回 HTTP {http_status}" if http_status not in (0, 200) else ""
@@ -356,7 +363,17 @@ class ProviderCoordinator:
         self, endpoint: ProviderSettings | ModelEndpoint | str, reset_seconds: float | None = None,
         *, model: str = "", reason: str = "quota_exhausted",
     ) -> float:
-        effective = max(60.0, reset_seconds) if reset_seconds and math.isfinite(reset_seconds) and reset_seconds > 0 else QUOTA_DEFAULT_OPEN_SECONDS
+        default_open = (
+            endpoint.quota_cooldown_seconds
+            if isinstance(endpoint, ProviderSettings)
+            and math.isfinite(endpoint.quota_cooldown_seconds)
+            and endpoint.quota_cooldown_seconds > 0
+            else QUOTA_DEFAULT_OPEN_SECONDS
+        )
+        if reset_seconds and math.isfinite(reset_seconds) and reset_seconds > 0:
+            effective = max(min(60.0, default_open), reset_seconds)
+        else:
+            effective = default_open
         state = self._route(endpoint, model)
         state.consecutive_failures += 1
         return state.set_cooldown(effective, reason=reason, hard=True)

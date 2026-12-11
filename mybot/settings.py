@@ -181,6 +181,9 @@ class ConversationSettings(Model):
         return [self.persona_file, *self.knowledge_files]
 
 
+DEFAULT_QUOTA_COOLDOWN_SECONDS = 10_800.0
+
+
 class ProviderSettings(Model):
     """服务商连接；模型名称和能力由各会话选择。"""
 
@@ -192,6 +195,9 @@ class ProviderSettings(Model):
     idle_timeout: float = Field(default=300, gt=0)
     max_retries: int = Field(default=6, ge=0)
     max_concurrent_requests: int = Field(default=0, ge=0, le=256)
+    quota_cooldown_seconds: float = Field(
+        default=DEFAULT_QUOTA_COOLDOWN_SECONDS, gt=0, le=604_800
+    )
     proxy: str | None = None
     store_supported: bool = True
     stream: bool = True

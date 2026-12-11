@@ -37,6 +37,8 @@ idle_timeout = 300.0
 max_retries = 6
 # 单端点并发请求上限（默认 0 表示不限，按上游限流能力设置）。
 max_concurrent_requests = 0
+# 配额耗尽或 402 且上游未返回 Retry-After 时的默认路由冷却秒数（默认 10800 秒即 3 小时）。
+quota_cooldown_seconds = 10800.0
 stream = true
 store_supported = true
 

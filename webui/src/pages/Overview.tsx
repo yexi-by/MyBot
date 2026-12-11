@@ -1024,7 +1024,7 @@ function ActiveTurnsCard({ turns, nowMs }: { turns: Turn[]; nowMs: number }) {
 
 /* ---------- 左侧主宽列：模型路由健康 ---------- */
 
-const COOLDOWN_BUCKETS = [30, 60, 180, 300, 600, 1800, 3600];
+const COOLDOWN_BUCKETS = [30, 60, 180, 300, 600, 1800, 3600, 10800, 21600, 43200, 86400];
 
 function cooldownBarCeiling(remaining: number, peak: number): number {
   if (peak > remaining + 1) return peak;

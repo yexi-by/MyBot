@@ -1335,7 +1335,10 @@ class ModelSession:
                                 wire_body = body
                                 continue
                             classified = classify_provider_error(
-                                response.status_code, resp_headers, error_payload
+                                response.status_code,
+                                resp_headers,
+                                error_payload,
+                                quota_default_open_seconds=config.quota_cooldown_seconds,
                             )
                             _raise_classified(classified)
                         ctype = response.headers.get("content-type", "").lower()
@@ -1359,7 +1362,12 @@ class ModelSession:
                         "模型请求准备失败", reason="request_abort", error_class="permanent"
                     )
             if data.get("status") == "failed" or data.get("error"):
-                classified = classify_provider_error(200, resp_headers, data)
+                classified = classify_provider_error(
+                    200,
+                    resp_headers,
+                    data,
+                    quota_default_open_seconds=config.quota_cooldown_seconds,
+                )
                 _raise_classified(classified)
             if data.get("status") not in (None, "completed"):
                 inc_details = data.get("incomplete_details")

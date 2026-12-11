@@ -164,6 +164,100 @@ async def test_sse_http200_rate_limit_triggers_shared_cooldown_and_failover() ->
     assert tripped["reset_at"] is not None
 
 
+async def test_provider_custom_quota_cooldown_seconds(tmp_path: Path) -> None:
+    assert QUOTA_DEFAULT_OPEN_SECONDS == 10_800.0
+    assert ProviderSettings().quota_cooldown_seconds == 10_800.0
+
+    # 服务商自定义冷却时长（含小于 60 秒配置与大于 60 秒配置）与 Retry-After 优先级
+    coord = ProviderCoordinator()
+    short_ep = ModelEndpoint(
+        provider_name="fast",
+        protocol="chat_completions",
+        base_url="https://fast.example/v1",
+        model="fast-model",
+        max_retries=2,
+        quota_cooldown_seconds=30.0,
+        stream=False,
+    )
+    long_ep = ModelEndpoint(
+        provider_name="slow",
+        protocol="chat_completions",
+        base_url="https://slow.example/v1",
+        model="slow-model",
+        max_retries=2,
+        quota_cooldown_seconds=1800.0,
+        stream=False,
+    )
+    backup_ep = ModelEndpoint(
+        provider_name="backup",
+        protocol="chat_completions",
+        base_url="https://backup.example/v1",
+        model="backup-model",
+        stream=False,
+    )
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "fast.example" in url:
+            return httpx.Response(
+                429,
+                json={"error": {"code": "insufficient_quota", "message": "quota out"}},
+            )
+        if "slow.example" in url:
+            return httpx.Response(
+                402,
+                json={"error": {"message": "payment required"}},
+            )
+        return httpx.Response(200, json=answer("chat_completions", "OK"))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        session = ModelSession(short_ep, "sys", "hi", client=client, coordinator=coord)
+        session.fallback_endpoints = [long_ep, backup_ep]
+        reply = await session.step([])
+
+    assert reply.text == "OK"
+    short_rem = coord.cooldown_remaining(short_ep)
+    long_rem = coord.cooldown_remaining(long_ep)
+    assert 20.0 < short_rem <= 30.0
+    assert 1700.0 < long_rem <= 1800.0
+
+    # 上游显式返回 Retry-After 时优先遵循上游时间
+    hdr_classified = classify_provider_error(
+        429,
+        headers={"Retry-After": "7200"},
+        payload={"error": {"code": "insufficient_quota"}},
+        quota_default_open_seconds=30.0,
+    )
+    assert hdr_classified.reset_seconds == 7200.0
+
+    # 配置持久化与范围校验
+    store = make_store(tmp_path)
+    snap = store.snapshot()
+    cfg = snap["config"]
+    assert isinstance(cfg, dict)
+    providers = cfg["providers"]
+    assert isinstance(providers, dict)
+    test_provider = providers["test"]
+    assert isinstance(test_provider, dict)
+    test_provider["quota_cooldown_seconds"] = 3600.0
+    store.save(cfg, str(snap["sha"]))
+    assert store.settings.providers["test"].quota_cooldown_seconds == 3600.0
+
+    snap2 = store.snapshot()
+    bad_cfg = snap2["config"]
+    assert isinstance(bad_cfg, dict)
+    bad_providers = bad_cfg["providers"]
+    assert isinstance(bad_providers, dict)
+    bad_test = bad_providers["test"]
+    assert isinstance(bad_test, dict)
+    bad_test["quota_cooldown_seconds"] = 0
+    with pytest.raises(ConfigError):
+        store.save(bad_cfg, str(snap2["sha"]))
+    bad_test["quota_cooldown_seconds"] = 700_000
+    with pytest.raises(ConfigError):
+        store.save(bad_cfg, str(snap2["sha"]))
+
+
 # ---------------------------------------------------------------------------
 # 2. 全模型链耗尽：群内完全静默、WebUI/日志可观测
 # ---------------------------------------------------------------------------

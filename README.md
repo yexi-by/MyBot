@@ -14,7 +14,7 @@
 
 ### 模型路由与上下文管理
 
-- **连接与模型解耦**：`[providers.<id>]` 仅配置连接（`responses` 或 `chat_completions` 协议、`base_url`、密钥、代理、并发上限 `max_concurrent_requests`、SSE 流式及空闲超时 `idle_timeout`、自动重试 `max_retries`）；各会话独立配置主模型、备选回落模型链 `fallback_models`、输入模态与上下文策略 `[*.context]`。按 `(provider, endpoint, protocol, model)` 独立熔断，日配额耗尽或流式限流自动切换回落模型。
+- **连接与模型解耦**：`[providers.<id>]` 仅配置连接（`responses` 或 `chat_completions` 协议、`base_url`、密钥、代理、并发上限 `max_concurrent_requests`、配额冷却 `quota_cooldown_seconds`、SSE 流式及空闲超时 `idle_timeout`、自动重试 `max_retries`）；各会话独立配置主模型、备选回落模型链 `fallback_models`、输入模态与上下文策略 `[*.context]`。按 `(provider, endpoint, protocol, model)` 独立熔断，日配额耗尽或流式限流自动切换回落模型。
 - **三层上下文减压与压缩**：
   - **Tier 0 入库溢写**：超长工具输出在入库前截断为首尾预览并转存至会话级有界 LRU 缓冲（`qq__read_spill` 分段回读），热缓存期严格 Append-Only。
   - **Tier 1 冷缓存瘦身**：缓存变冷（默认 `cache_cold_seconds = 3600`）且上下文占比超过 40% 后，以零模型开销幂等折叠历史工具回执、卸载旧轮次内联媒体并清理纯明文推理负载。

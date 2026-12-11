@@ -183,6 +183,7 @@ class AgentRuntime:
                 (ep for ep in endpoints if ep.route_key() == model.settings.route_key()), None
             ):
                 updates["max_context_tokens"] = matched.max_context_tokens
+                updates["quota_cooldown_seconds"] = matched.quota_cooldown_seconds
             model.settings = model.settings.model_copy(update=updates)
             self._schedule_pre_expiry(key)
 

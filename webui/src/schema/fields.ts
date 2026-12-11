@@ -419,6 +419,23 @@ export const providerRequestSection: SectionDef = {
       tooltip: "首次失败后的最大重试次数（默认 6 次），用于临时错误、限流、断连与超时。",
     },
     {
+      key: "quota_cooldown_seconds",
+      label: "配额耗尽冷却时长",
+      type: "duration",
+      ...seconds,
+      max: 604800,
+      defaultValue: 10800,
+      presets: [
+        { label: "10m", value: 600 },
+        { label: "1h", value: 3600 },
+        { label: "3h", value: 10800 },
+        { label: "6h", value: 21600 },
+        { label: "24h", value: 86400 },
+      ],
+      tooltip:
+        "配额耗尽或 HTTP 402 且上游未返回 Retry-After 时的默认路由冷却时长（默认 3 小时）；仅冷却报错模型，期间自动切换备用模型。",
+    },
+    {
       key: "idle_timeout",
       label: "流式空闲超时",
       type: "duration",
@@ -1252,6 +1269,7 @@ export function defaultProvider(): ObjectValue {
     idle_timeout: 300,
     max_retries: 6,
     max_concurrent_requests: 0,
+    quota_cooldown_seconds: 10800,
     stream: true,
     proxy: null,
     store_supported: true,
