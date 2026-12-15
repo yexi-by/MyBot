@@ -35,7 +35,7 @@ from .media_refs import (
     is_permanent_media_error,
     load_reference_image,
     media_error_metadata,
-    parse_error_response,
+    media_http_error,
     sanitize_media_error,
 )
 from .napcat.media import MediaReader, detect_image_format
@@ -114,7 +114,6 @@ def protocol_endpoint_label(protocol: ImageProtocol, *, has_references: bool = F
 
 _encode_data_url = encode_data_url
 _sanitize_error_message = sanitize_media_error
-_parse_error_response = parse_error_response
 _image_error_metadata = media_error_metadata
 _is_permanent_image_error = is_permanent_media_error
 _load_reference = load_reference_image
@@ -434,10 +433,11 @@ async def _post_image_request(
     try:
         async with asyncio.timeout(config.timeout):
             response = await _send_protocol_request(client, config, request, references)
-        retry_after = retry_after_seconds(response.headers.get("retry-after"))
+        retry_header = response.headers.get("retry-after")
         if response.is_error:
-            error_obj, fallback_text = _parse_error_response(response.content)
-            details = _image_error_metadata(error_obj, secrets=secrets, fallback_text=fallback_text)
+            details, retryable, retry_after = media_http_error(
+                response.status_code, response.content, retry_header, secrets=secrets
+            )
             if response.status_code in (400, 404, 405, 422):
                 ep = protocol_endpoint_label(config.protocol, has_references=bool(references))
                 message = (
@@ -449,15 +449,10 @@ async def _post_image_request(
                 message = f"生图接口返回 HTTP {response.status_code}（协议 {config.protocol}）" + (
                     f"；{details}" if details else ""
                 )
-            raise _ImageRequestError(
-                message,
-                retryable=(response.status_code in (408, 409, 429) or response.status_code >= 500)
-                and not _is_permanent_image_error(error_obj),
-                retry_after=retry_after,
-            )
+            raise _ImageRequestError(message, retryable=retryable, retry_after=retry_after)
         payload = JSON_OBJECT.validate_json(response.content)
         if payload.get("error"):
-            raise_payload_error("生图接口返回错误", payload, retry_after)
+            raise_payload_error("生图接口返回错误", payload, retry_after_seconds(retry_header))
         if config.protocol == "responses" and payload.get("status") == "failed":
             raise_payload_error("生图响应执行失败", payload)
         if config.protocol == "dashscope":

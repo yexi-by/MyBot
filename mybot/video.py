@@ -36,11 +36,11 @@ from .media_refs import (
     is_permanent_media_error,
     load_reference_image,
     media_error_metadata,
-    parse_error_response,
+    media_http_error,
     sanitize_media_error,
 )
 from .napcat.media import MediaReader, detect_video_format
-from .providers import retry_after_seconds, retry_delay
+from .providers import retry_delay
 from .settings import NapCatSettings, VideoProtocol, VideoSettings
 
 CATEGORY_LABELS = {"video": "生成视频"}
@@ -436,9 +436,9 @@ def _http_error_from_response(
     has_source_video: bool,
     stage: str = "请求",
 ) -> _VideoRequestError:
-    error_obj, fallback_text = parse_error_response(body)
-    details = media_error_metadata(error_obj, secrets=secrets, fallback_text=fallback_text)
-    retry_after = retry_after_seconds(response.headers.get("retry-after"))
+    details, retryable, retry_after = media_http_error(
+        response.status_code, body, response.headers.get("retry-after"), secrets=secrets
+    )
     if response.status_code in (400, 404, 405, 422):
         ep = protocol_endpoint_label(config.protocol, has_source_video=has_source_video)
         message = (
@@ -451,9 +451,6 @@ def _http_error_from_response(
             f"视频接口{stage}返回 HTTP {response.status_code}（协议 {config.protocol}）"
             + (f"；{details}" if details else "")
         )
-    retryable = (
-        response.status_code in (408, 409, 429) or response.status_code >= 500
-    ) and not is_permanent_media_error(error_obj)
     return _VideoRequestError(message, retryable=retryable, retry_after=retry_after)
 
 

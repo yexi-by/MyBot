@@ -351,8 +351,35 @@ async def test_reference_and_workspace_permissions_are_enforced_before_upstream_
         assert denied_ws_write.error_type == "PermissionDenied" and not called
 
 
+@pytest.mark.parametrize("delay", [60, 960])
+async def test_image_reports_long_cooldown_without_retry(
+    delay: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attempts = 0
+
+    def serve(_: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(
+            429,
+            headers={"Retry-After": str(delay)},
+            json={"error": {"status": "RESOURCE_EXHAUSTED", "message": "上游限流"}},
+        )
+
+    async def no_sleep(_: float) -> None:
+        pytest.fail("长冷却不应阻塞会话")
+
+    monkeypatch.setattr("mybot.image.asyncio.sleep", no_sleep)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as client:
+        reg, context, _, _ = setup_image_test(client=client)
+        result = await reg.execute(context, "image__generate", {"prompt": "湖泊"})
+    assert result.status == "error" and attempts == 1
+    assert result.message and "上游限流" in result.message and f"{delay} 秒" in result.message
+
+
+@pytest.mark.parametrize(("headers", "wait"), [({}, 1), ({"Retry-After": "3"}, 3)])
 async def test_image_retry_and_error_sanitization_never_leak_api_key(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, headers: dict[str, str], wait: int,
 ) -> None:
     attempts = 0
 
@@ -360,14 +387,14 @@ async def test_image_retry_and_error_sanitization_never_leak_api_key(
         nonlocal attempts
         attempts += 1
         if attempts == 1:
-            return httpx.Response(429, text="rate limit sk-image-secret-token")
+            return httpx.Response(429, headers=headers, text="rate limit sk-image-secret-token")
         return httpx.Response(
             200,
             json={"data": [{"b64_json": base64.b64encode(PNG).decode("ascii")}]},
         )
 
-    async def fast_sleep(_: float) -> None:
-        return None
+    async def fast_sleep(seconds: float) -> None:
+        assert seconds == wait
 
     monkeypatch.setattr("mybot.image.asyncio.sleep", fast_sleep)
     async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as http_client:

@@ -1,6 +1,7 @@
 """生图与生视频共用的参考图加载、错误脱敏与辅助函数。"""
 
 import base64
+import math
 import re
 from collections.abc import Mapping, Sequence
 from typing import Literal
@@ -12,7 +13,11 @@ from .diagnostics import remote_error_metadata, sanitize_error_message
 from .napcat.arguments import ReadMedia
 from .napcat.media import MediaReader, detect_image_format
 from .napcat.tools import media_segments
-from .providers import permanent_request_error
+from .resilience import (
+    RATE_LIMIT_COOLDOWN_CAP_SECONDS,
+    parse_retry_after_raw,
+    permanent_request_error,
+)
 
 _SENSITIVE_HEADER_KEYS = ("auth", "key", "token", "secret", "cookie")
 _MAX_ERROR_BODY_BYTES = 65_536
@@ -126,6 +131,25 @@ def is_permanent_media_error(data: JsonObject) -> bool:
     return permanent_request_error(data) or any(
         code in _PERMANENT_STATUS_CODES for code in extract_error_codes(data)
     )
+
+
+def media_http_error(
+    status: int, body: bytes, retry_after_header: str | None, *, secrets: Sequence[str]
+) -> tuple[str, bool, float | None]:
+    """返回脱敏错误详情、是否在本次调用重试和等待秒数。"""
+    error, fallback = parse_error_response(body)
+    details = media_error_metadata(error, secrets=secrets, fallback_text=fallback)
+    retry_after = parse_retry_after_raw(retry_after_header) or None
+    retryable = (status in (408, 409, 429) or status >= 500) and not is_permanent_media_error(error)
+    if retry_after is not None and status == 429:
+        hint = f"至少等待 {math.ceil(retry_after)} 秒后再试"
+        details = f"{details}；{hint}" if details else hint
+        # 长冷却直接告知调用方，不能把服务端要求的最短等待时间截短后重试。
+        if retry_after >= RATE_LIMIT_COOLDOWN_CAP_SECONDS:
+            retryable = False
+    elif retry_after is not None:
+        retry_after = min(retry_after, RATE_LIMIT_COOLDOWN_CAP_SECONDS)
+    return details, retryable, retry_after
 
 
 class ReferenceImage(Model):

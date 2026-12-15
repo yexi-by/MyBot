@@ -141,6 +141,27 @@ async def test_video_tool_visibility_requires_enabled_service_and_policy() -> No
     assert "video__generate" not in reg.available(context.scope)
 
 
+async def test_flow_jobs_reports_remaining_cooldown_without_resubmission() -> None:
+    attempts = 0
+
+    def serve(_: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(
+            429,
+            headers={"Retry-After": "305"},
+            json={"error": {"code": "ACCOUNT_COOLING", "message": "账号冷却中"}},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as client:
+        reg, context, settings, _ = setup_video_test(client=client)
+        settings.video.max_retries = 3
+        settings.video.timeout = 2
+        result = await reg.execute(context, "video__generate", {"prompt": "湖面日出"})
+    assert result.status == "error" and attempts == 1
+    assert result.message and "账号冷却中" in result.message and "305 秒" in result.message
+
+
 async def test_flow_jobs_sse_role_ordering_extend_and_qq_send() -> None:
     submitted_bodies: list[JsonObject] = []
 
