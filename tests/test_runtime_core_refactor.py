@@ -584,6 +584,44 @@ async def test_invalid_media_unloads_only_unaccepted_media_and_recovers(
     assert media_entries[1].pruned and media_entries[1].media_bytes == 0
 
 
+@pytest.mark.parametrize("protocol", ["chat_completions", "responses"])
+async def test_rejected_inputs_leave_accepted_context_and_tool_receipts(protocol: str) -> None:
+    ep = ModelEndpoint(protocol=protocol, model="main")  # type: ignore[arg-type]
+    bodies: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.dumps(json.loads(req.content), ensure_ascii=False)
+        bodies.append(body)
+        if "拒绝样本" in body:
+            return httpx.Response(400, json={"error": {
+                "code": "invalid_prompt",
+                "message": "AI Studio rejected current input: prohibited_content",
+            }})
+        if len(bodies) == 1:
+            return httpx.Response(200, json=call_answer(protocol, "tool-id"))
+        return httpx.Response(200, json=answer(protocol, "已恢复"))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        session = ModelSession(ep, "sys", "已接受的唤醒", client=client)
+        session.fallback_endpoints = [ep.model_copy(update={"model": "backup"})]
+        call = (await session.step([])).calls[0]
+        session.result(call, ToolResult.success({"messages": ["拒绝样本"]}))
+        with pytest.raises(ProviderError, match="prohibited_content"):
+            await session.step([])
+        session.end_turn("error")
+        session.begin_turn("拒绝样本唤醒")
+        session.add_background("拒绝样本历史", "history")
+        with pytest.raises(ProviderError, match="prohibited_content"):
+            await session.step([])
+        session.end_turn("error")
+        session.begin_turn("继续")
+        assert (await session.step([])).text == "已恢复"
+    assert len(bodies) == 4
+    assert "拒绝样本" not in bodies[-1] and "已接受的唤醒" in bodies[-1]
+    assert "工具结果正文已移除" in bodies[-1] and bodies[-1].count("tool-id") >= 2
+    assert classify_provider_error(400, {}, {"error": {"code": "invalid_prompt"}}).reason != "input_rejected"
+
+
 async def test_invalid_media_classification_and_fallback_behavior() -> None:
     classified = classify_provider_error(400, {}, _GOOGLE_INVALID_MEDIA_400)
     assert classified.error_class == "permanent" and classified.reason == "invalid_media"

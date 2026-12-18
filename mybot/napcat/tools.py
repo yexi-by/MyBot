@@ -26,6 +26,7 @@ from .arguments import BEIJING, parse_history_time
 from .connection import (
     NapCatError,
     NapCatUnavailable,
+    message_view,
     object_value,
     scoped_history,
     scoped_message,
@@ -702,15 +703,14 @@ def forward_ids(value: JsonValue) -> list[str]:
     return found
 
 
-async def forward_bundle(
+async def _forward_bundle(
     context: ToolContext,
-    message_id: str,
+    message: JsonObject,
     *,
     forward_path: list[str] | None = None,
     offset: int = 0,
     limit: int | None = 100,
 ) -> JsonObject:
-    message = await scoped_message(context.napcat, context.target, message_id)
     current = message.get("message", [])
     errors: list[JsonValue] = []
 
@@ -744,6 +744,18 @@ async def forward_bundle(
     else:
         for identifier in forward_ids(current):
             bundles.append(([identifier], await load(identifier)))
+        # 部分消息只有内联节点，没有可供 get_forward_msg 使用的转发 ID。
+        if isinstance(current, list):
+            for segment in current:
+                if not isinstance(segment, dict) or segment.get("type") != "forward":
+                    continue
+                data = segment.get("data")
+                if (
+                    isinstance(data, dict)
+                    and not data.get("id")
+                    and isinstance(content := data.get("content"), list)
+                ):
+                    bundles.append(([], content))
     nodes: list[JsonValue] = []
     paths: list[JsonValue] = []
     for parent, values in bundles:
@@ -789,7 +801,7 @@ async def media_segments(context: ToolContext, request: a.ReadMedia) -> MediaSel
                 else:
                     if item.get("type") == "forward":
                         data = item.get("data")
-                        # 有原生 ID 的转发统一由 forward_bundle 展开，不能同时读取内联副本。
+                        # 有原生 ID 的转发通过路径展开，避免同时读取内联副本。
                         if (
                             not request.include_forwards
                             or isinstance(data, dict)
@@ -808,10 +820,10 @@ async def media_segments(context: ToolContext, request: a.ReadMedia) -> MediaSel
         assert request.message_id is not None
         message = await scoped_message(context.napcat, context.target, request.message_id)
         if not request.forward_path:
-            collect(message.get("message", []))
+            collect(message_view(message).get("message", []))
         if request.include_forwards or request.forward_path:
-            bundle = await forward_bundle(
-                context, request.message_id, forward_path=request.forward_path, limit=None
+            bundle = await _forward_bundle(
+                context, message, forward_path=request.forward_path, limit=None
             )
             collect(bundle.get("messages"))
             paths = bundle.get("forward_paths", [])
@@ -957,19 +969,22 @@ def build_tools(settings: NapCatSettings | None = None) -> list[ToolDefinition]:
 
     async def get_message(context: ToolContext, request: a.MessageId) -> ToolResult:
         return ToolResult.success(
-            await scoped_message(context.napcat, context.target, request.message_id)
+            message_view(await scoped_message(context.napcat, context.target, request.message_id))
         )
 
     async def get_forward(context: ToolContext, request: a.Forward) -> ToolResult:
-        return ToolResult.success(
-            await forward_bundle(
-                context,
-                request.message_id,
-                forward_path=request.forward_path,
-                offset=request.offset,
-                limit=request.limit,
-            )
+        message = await scoped_message(context.napcat, context.target, request.message_id)
+        bundle = await _forward_bundle(
+            context,
+            message,
+            forward_path=request.forward_path,
+            offset=request.offset,
+            limit=request.limit,
         )
+        nodes = bundle["messages"]
+        if isinstance(nodes, list):
+            bundle["messages"] = [message_view(n) if isinstance(n, dict) else n for n in nodes]
+        return ToolResult.success(bundle)
 
     async def read_media(context: ToolContext, request: a.ReadMedia) -> ToolResult:
         selection = await media_segments(context, request)
@@ -1124,7 +1139,7 @@ def build_tools(settings: NapCatSettings | None = None) -> list[ToolDefinition]:
         (
             "qq__get_forward_messages",
             "展开合并转发",
-            "展开当前会话消息中的合并转发内容（需传入外层消息的 message_id）。",
+            "传入外层消息的 message_id 按页读取合并转发正文，使用返回的 forward_paths 继续展开嵌套转发。",
             model_binding(a.Forward, get_forward),
             "messages",
         ),

@@ -1033,11 +1033,37 @@ class ContextLedger:
         entry.recompute_tokens()
         return True
 
-    def mark_media_accepted(self) -> None:
-        """标记当前账本中已成功通过模型请求校验的媒体条目。"""
+    def mark_inputs_accepted(self) -> None:
+        """以成功请求划分输入批次，一轮中每次工具回填都会形成新批次。"""
         for entry in self.entries:
-            if entry.kind == "media" and not entry.accepted:
-                entry.accepted = True
+            entry.accepted = True
+
+    def discard_rejected_inputs(self) -> None:
+        """上游未指出具体片段，移除本次新增输入，保留已执行动作的回执和调用配对。"""
+        kept: list[ContextEntry] = []
+        for entry in self.entries:
+            if entry.accepted or entry.pinned or entry.kind in ("output", "summary", "transfer"):
+                kept.append(entry)
+            elif entry.kind == "tool_result":
+                key = "output" if "output" in entry.payload else "content"
+                raw = entry.payload[key]
+                assert isinstance(raw, str)
+                result = JSON_OBJECT.validate_json(raw)
+                entry.payload[key] = json.dumps(
+                    {
+                        "status": result["status"],
+                        "error_type": result.get("error_type"),
+                        "message": "模型接口拒绝了本批输入，工具结果正文已移除。",
+                    },
+                    ensure_ascii=False,
+                )
+                entry.pruned = True
+                entry.spill_ref = None
+                entry.recompute_tokens()
+                kept.append(entry)
+        self.entries = kept
+        self.usage_anchor = None
+        self.version += 1
 
     def unload_unaccepted_media(self, *, protocol: str, reason: str) -> int:
         """卸载尚未被模型接受的媒体载荷并替换为错误说明，避免坏媒体永久阻塞后续对话。"""

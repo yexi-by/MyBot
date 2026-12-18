@@ -225,7 +225,7 @@ def classify_provider_error(
     quota_default_open_seconds: float = QUOTA_DEFAULT_OPEN_SECONDS,
 ) -> ClassifiedError:
     """按 HTTP 状态码、结构化错误码与 Retry-After 分类错误，保留脱敏后的 error.message 摘要。"""
-    norm_data, codes, _ = _extract_error_fields(payload)
+    norm_data, codes, message = _extract_error_fields(payload)
     suffix = f"；{details}" if (details := remote_error_metadata(norm_data)) else ""
     raw = payload[0] if isinstance(payload, list) and payload else payload
     raw_dict: JsonObject = raw if isinstance(raw, dict) else {}
@@ -249,6 +249,12 @@ def classify_provider_error(
         return ClassifiedError("quota_exhausted", f"模型配额已耗尽或处于长时限流（预计约 {_format_duration_cn(reset)} 后恢复）{suffix}", "quota_exhausted", False, http_status, reset_seconds=reset)
 
     http_prefix = f"模型接口返回 HTTP {http_status}" if http_status not in (0, 200) else ""
+    if "prohibited_content" in codes or (
+        "invalid_prompt" in codes and "prohibited_content" in message.lower()
+    ):
+        return ClassifiedError(
+            "permanent", f"{http_prefix or '模型接口拒绝输入'}{suffix}", "input_rejected", False, http_status
+        )
     if is_rate:
         return ClassifiedError("rate_limit_short", f"{http_prefix or '模型接口流式返回限流错误'}{suffix}", "rate_limit_exceeded", True, http_status, retry_after=capped)
     if (codes & _PERMANENT_CODES) or (400 <= http_status < 500 and http_status not in (408, 409, 429)):

@@ -1556,6 +1556,11 @@ class ModelSession:
                 except (ContextLimitError, CompactionError):
                     raise
                 except ProviderError as err:
+                    if isinstance(err, ModelRequestError) and err.reason == "input_rejected":
+                        # 路由切换失败时下方会恢复原账本，清理必须作用于最终保留的那份。
+                        retained = base_ledger if switched_route and base_ledger is not None else self.ledger
+                        retained.discard_rejected_inputs()
+                        raise
                     last_error = err
                     if idx + 1 < len(candidates):
                         continue
@@ -1589,7 +1594,7 @@ class ModelSession:
         if data is None:
             raise last_error or ProviderError("没有可用的模型端点")
 
-        self.ledger.mark_media_accepted()
+        self.ledger.mark_inputs_accepted()
         reply, output = data.reply, data.output
         call_ids = [call.id for call in reply.calls]
         if len(call_ids) != len(set(call_ids)):

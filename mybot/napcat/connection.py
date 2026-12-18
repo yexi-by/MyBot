@@ -96,6 +96,30 @@ def object_value(value: JsonValue) -> JsonObject:
     return value
 
 
+def message_segment(segment: JsonObject) -> JsonObject:
+    """合并转发按外层消息 ID 展开，历史和唤醒只携带引用。"""
+    data = segment.get("data")
+    if segment.get("type") != "forward" or not isinstance(data, dict):
+        return segment
+    ref: JsonObject = {"id": data["id"]} if data.get("id") else {}
+    content = data.get("content")
+    if isinstance(content, list):
+        ref["count"] = len(content)
+    return {"type": "forward", "data": ref}
+
+
+def message_view(node: JsonObject) -> JsonObject:
+    """单条查询与显式展开共用结构化消息段，避免重复输出 raw_message。"""
+    result = node.copy()
+    for key in ("message", "content"):
+        parts = node.get(key)
+        if isinstance(parts, list):
+            result[key] = [message_segment(p) if isinstance(p, dict) else p for p in parts]
+        if parts:
+            result.pop("raw_message", None)
+    return result
+
+
 def parse_message(
     payload: JsonObject, bound_scope: ConversationScope | None = None
 ) -> Message | None:
@@ -137,7 +161,7 @@ def parse_message(
     elif isinstance(raw_segments, list):
         for segment in raw_segments:
             if isinstance(segment, dict):
-                segments.append(segment)
+                segments.append(message_segment(segment))
     raw_time = payload.get("time", 0)
     if not isinstance(raw_time, (str, int, float)) or isinstance(raw_time, bool):
         return None

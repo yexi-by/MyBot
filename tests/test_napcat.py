@@ -481,6 +481,40 @@ async def test_download_stream_waits_for_complete_and_rejects_corrupt_frames(inv
         assert await task == {"file_name": "a.bin", "file_size": "3", "base64": "YWJj"}
 
 
+@pytest.mark.parametrize("native_id", [True, False])
+async def test_forward_body_is_loaded_once_only_on_explicit_read(native_id: bool) -> None:
+    text = "转发里的正文"
+    nodes: list[JsonValue] = [
+        {"raw_message": text, "message": [{"type": "text", "data": {"text": text}}]}
+    ]
+    data: JsonObject = {"content": nodes}
+    if native_id:
+        data["id"] = "outer"
+    raw = message()
+    raw["message"] = [{"type": "forward", "data": data}]
+    raw["raw_message"] = text
+
+    async def remote(action: str, _: JsonObject) -> JsonValue:
+        if action == "get_msg":
+            return raw
+        if action == "get_group_msg_history":
+            return {"messages": [raw]}
+        assert action == "get_forward_msg" and native_id
+        return {"messages": nodes}
+
+    bot = Bot(remote)
+    tools, context, _ = registry(bot)
+    wake = parse_message(raw)
+    assert wake and wake.message_id == "30" and text not in wake.model_dump_json()
+    assert wake.segments[0]["type"] == "forward"
+    assert await scoped_history(bot, GROUP, 10) == [wake]
+    detail = await tools.execute(context, "qq__get_message", {"message_id": "30"})
+    assert detail.status == "ok" and text not in str(detail.data)
+    assert all(action != "get_forward_msg" for action, _ in bot.calls)
+    result = await tools.execute(context, "qq__get_forward_messages", {"message_id": "30"})
+    assert result.status == "ok" and str(result.data).count(text) == 1
+
+
 async def test_nested_forward_paths_preserve_tree_and_reject_cycles_or_other_scope() -> None:
     async def remote(action: str, params: JsonObject) -> JsonValue:
         if action == "get_msg":
