@@ -1377,7 +1377,13 @@ class ModelSession:
                 if inc_reason == "max_output_tokens":
                     return data
                 if inc_reason == "content_filter":
-                    raise ProviderError("模型输出触发内容过滤，已中止本步")
+                    raise ModelRequestError(
+                        "模型输出触发内容过滤，已中止本步",
+                        reason="content_filter",
+                        error_class="permanent",
+                        retryable=False,
+                        http_status=200,
+                    )
                 raise ModelRequestError(
                     "模型接口未返回完整成功结果",
                     reason="incomplete_response",
@@ -1561,6 +1567,8 @@ class ModelSession:
                         retained = base_ledger if switched_route and base_ledger is not None else self.ledger
                         retained.discard_rejected_inputs()
                         raise
+                    if isinstance(err, ModelRequestError) and err.reason == "content_filter":
+                        raise
                     last_error = err
                     if idx + 1 < len(candidates):
                         continue
@@ -1634,7 +1642,13 @@ class ModelSession:
                 )
             finish_reason = choices[0].get("finish_reason")
             if finish_reason == "content_filter":
-                raise ProviderError("模型输出触发内容过滤，已中止本步")
+                raise ModelRequestError(
+                    "模型输出触发内容过滤，已中止本步",
+                    reason="content_filter",
+                    error_class="permanent",
+                    retryable=False,
+                    http_status=200,
+                )
             truncated = finish_reason == "length"
             message = choices[0].get("message")
             if not isinstance(message, dict):
@@ -1706,7 +1720,13 @@ class ModelSession:
         inc_details = data.get("incomplete_details")
         inc_reason = inc_details.get("reason") if isinstance(inc_details, dict) else None
         if data.get("status") == "incomplete" and inc_reason == "content_filter":
-            raise ProviderError("模型输出触发内容过滤，已中止本步")
+            raise ModelRequestError(
+                "模型输出触发内容过滤，已中止本步",
+                reason="content_filter",
+                error_class="permanent",
+                retryable=False,
+                http_status=200,
+            )
         truncated = data.get("status") == "incomplete" and inc_reason == "max_output_tokens"
         reply = ModelReply(truncated=truncated)
         output_items: list[JsonObject] = []
@@ -1826,6 +1846,13 @@ class ModelSession:
                         break
                     except ProviderError as err:
                         last_err = err
+                        if isinstance(err, ModelRequestError) and err.reason in (
+                            "input_rejected",
+                            "content_filter",
+                        ):
+                            raise CompactionError(
+                                f"上下文摘要请求被内容策略中止，原上下文已保留：{err}"
+                            ) from None
                         failed = True
                         break
                     summaries.append(resp.summary)

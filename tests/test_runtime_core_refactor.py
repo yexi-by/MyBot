@@ -30,6 +30,7 @@ from mybot.engine import LoopGuard
 from mybot.prompts import SYSTEM_RULES
 from mybot.providers import (
     DEFAULT_MEDIA_LIMIT,
+    CompactionError,
     ModelSession,
     ProviderError,
     _has_mp3_audio_frames,
@@ -39,6 +40,7 @@ from mybot.resilience import (
     CircuitOpenError,
     ProviderCoordinator,
     classify_provider_error,
+    permanent_request_error,
 )
 from mybot.runtime import ConversationSession
 from mybot.settings import (
@@ -620,6 +622,154 @@ async def test_rejected_inputs_leave_accepted_context_and_tool_receipts(protocol
     assert "拒绝样本" not in bodies[-1] and "已接受的唤醒" in bodies[-1]
     assert "工具结果正文已移除" in bodies[-1] and bodies[-1].count("tool-id") >= 2
     assert classify_provider_error(400, {}, {"error": {"code": "invalid_prompt"}}).reason != "input_rejected"
+
+
+async def test_stream_wrapped_content_policy_aborts_without_retry_fallback_or_breaker_trip() -> None:
+    policy_payload: JsonObject = {
+        "error": {
+            "code": "upstream_error",
+            "type": "server_error",
+            "message": (
+                "Internal server error: AI Studio ended generation for content policy: "
+                "OTHER: This request was blocked by Gemini's filters."
+            ),
+        }
+    }
+    for status in (200, 502):
+        classified = classify_provider_error(status, {}, policy_payload)
+        assert classified.error_class == "permanent"
+        assert classified.reason == "input_rejected"
+        assert classified.retryable is False
+    assert permanent_request_error(policy_payload) is True
+
+    plain_upstream: JsonObject = {
+        "error": {
+            "code": "upstream_error",
+            "type": "server_error",
+            "message": "Internal server error: upstream connection reset",
+        }
+    }
+    transient = classify_provider_error(200, {}, plain_upstream)
+    assert transient.error_class == "transient" and transient.retryable is True
+    assert permanent_request_error(plain_upstream) is False
+
+    ep = ModelEndpoint(
+        provider_name="aistudio2api",
+        protocol="chat_completions",
+        model="gemini-4-neon",
+        stream=True,
+        max_retries=2,
+    )
+    coordinator = ProviderCoordinator()
+    seen_models: list[str] = []
+    seen_bodies: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        parsed = json.loads(req.content)
+        seen_models.append(str(parsed["model"]))
+        dumped = json.dumps(parsed, ensure_ascii=False)
+        seen_bodies.append(dumped)
+        if "触发拦截样本" in dumped:
+            sse = f"data: {json.dumps(policy_payload, ensure_ascii=False)}\n\n"
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=sse.encode("utf-8"),
+            )
+        chunk = {
+            "choices": [
+                {"delta": {"content": "正常回复"}, "finish_reason": "stop"},
+            ]
+        }
+        sse = f"data: {json.dumps(chunk, ensure_ascii=False)}\n\ndata: [DONE]\n\n"
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=sse.encode("utf-8"),
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        session = ModelSession(ep, "sys", "已接受的对话", client=client, coordinator=coordinator)
+        session.fallback_endpoints = [
+            ep.model_copy(update={"model": "gemini-4-carbon"}),
+            ep.model_copy(update={"model": "gemini-4-hydrogen"}),
+        ]
+        assert (await session.step([])).text == "正常回复"
+        session.end_turn("completed")
+
+        session.begin_turn("触发拦截样本唤醒")
+        session.add_background("触发拦截样本历史", "history")
+        with pytest.raises(ProviderError, match="ended generation for content policy"):
+            await session.step([])
+        session.end_turn("error")
+
+        # 单次拦截不触发同模型重试、不切备选模型、不污染健康状态
+        assert seen_models == ["gemini-4-neon", "gemini-4-neon"]
+        models_health = coordinator.status()["models"]
+        assert isinstance(models_health, list)
+        assert all(
+            isinstance(item, dict) and item["consecutive_failures"] == 0 and item["state"] == "closed"
+            for item in models_health
+        )
+
+        # 未接受的拦截批次已清理，后续轮次立即恢复
+        session.begin_turn("下一轮正常问题")
+        assert (await session.step([])).text == "正常回复"
+
+    assert seen_models == ["gemini-4-neon", "gemini-4-neon", "gemini-4-neon"]
+    assert "触发拦截样本" not in seen_bodies[-1]
+    assert "已接受的对话" in seen_bodies[-1]
+
+
+async def test_content_filter_and_compaction_policy_stop_without_fallback() -> None:
+    calls: list[str] = []
+
+    def filter_handler(req: httpx.Request) -> httpx.Response:
+        parsed = json.loads(req.content)
+        calls.append(str(parsed["model"]))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {"finish_reason": "content_filter", "message": {"role": "assistant", "content": ""}}
+                ]
+            },
+        )
+
+    ep = ModelEndpoint(protocol="chat_completions", model="primary", max_retries=2)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(filter_handler)) as client:
+        session = ModelSession(ep, "sys", "wake", client=client)
+        session.fallback_endpoints = [ep.model_copy(update={"model": "backup"})]
+        before = copy.deepcopy(session.items)
+        with pytest.raises(ProviderError, match="内容过滤"):
+            await session.step([])
+        assert calls == ["primary"]
+        assert session.items == before
+
+    compaction_calls: list[str] = []
+
+    def compaction_policy_handler(req: httpx.Request) -> httpx.Response:
+        parsed = json.loads(req.content)
+        compaction_calls.append(str(parsed["model"]))
+        return httpx.Response(
+            502,
+            json={
+                "error": {
+                    "code": "upstream_error",
+                    "type": "server_error",
+                    "message": "AI Studio ended generation for content policy: SAFETY: blocked",
+                }
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(compaction_policy_handler)) as client:
+        session = ModelSession(ep, "sys", "第一轮历史", client=client)
+        with pytest.raises(CompactionError, match="内容策略中止"):
+            await session._summarize_entries(
+                list(session.entries[1:]),
+                [ep, ep.model_copy(update={"model": "backup-1"}), ep.model_copy(update={"model": "backup-2"})],
+            )
+    assert compaction_calls == ["primary"]
 
 
 async def test_invalid_media_classification_and_fallback_behavior() -> None:

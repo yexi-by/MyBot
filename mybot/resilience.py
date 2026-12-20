@@ -31,8 +31,24 @@ TRANSIENT_BREAKER_SECONDS = 30.0
 _PERMANENT_CODES = frozenset({
     "invalid_request_error", "invalid_request", "invalid_argument", "invalid_value",
     "authentication_error", "unauthenticated", "permission_error", "permission_denied",
-    "model_not_found", "unsupported_parameter", "content_filter", "content_policy_violation",
+    "model_not_found", "unsupported_parameter",
 })
+_CONTENT_POLICY_CODES = frozenset({
+    "prohibited_content",
+    "content_filter",
+    "content_policy_violation",
+    "policy_violation",
+    "safety_blocked",
+    "datainspectionfailed",
+    "data_inspection_failed",
+})
+_CONTENT_POLICY_PHRASES = (
+    "prohibited_content",
+    "ended generation for content policy",
+    "blocked by gemini's filters",
+    "content_policy_violation",
+    "output blocked by content filtering policy",
+)
 _QUOTA_CODES = frozenset({
     "insufficient_quota", "quota_exceeded", "daily_limit_exceeded", "billing_hard_limit_reached",
 })
@@ -205,8 +221,20 @@ def is_invalid_media(data: JsonValue) -> bool:
     )
 
 
+def is_content_policy_rejected(data: JsonValue) -> bool:
+    """识别上游明确的内容策略拦截（含流式/网关包装为 upstream_error 或 502 的情形）。"""
+    norm_data, codes, msg = _extract_error_fields(data)
+    all_codes = codes | _extract_error_detail_reasons(norm_data)
+    return bool(all_codes & _CONTENT_POLICY_CODES) or any(
+        p in msg[:4096].lower() for p in _CONTENT_POLICY_PHRASES
+    )
+
+
 def permanent_request_error(data: JsonValue) -> bool:
-    return bool(_extract_error_fields(data)[1] & (_PERMANENT_CODES | _QUOTA_CODES))
+    return (
+        bool(_extract_error_fields(data)[1] & (_PERMANENT_CODES | _QUOTA_CODES))
+        or is_content_policy_rejected(data)
+    )
 
 
 def _format_duration_cn(seconds: float) -> str:
@@ -225,7 +253,7 @@ def classify_provider_error(
     quota_default_open_seconds: float = QUOTA_DEFAULT_OPEN_SECONDS,
 ) -> ClassifiedError:
     """按 HTTP 状态码、结构化错误码与 Retry-After 分类错误，保留脱敏后的 error.message 摘要。"""
-    norm_data, codes, message = _extract_error_fields(payload)
+    norm_data, codes, _ = _extract_error_fields(payload)
     suffix = f"；{details}" if (details := remote_error_metadata(norm_data)) else ""
     raw = payload[0] if isinstance(payload, list) and payload else payload
     raw_dict: JsonObject = raw if isinstance(raw, dict) else {}
@@ -249,11 +277,13 @@ def classify_provider_error(
         return ClassifiedError("quota_exhausted", f"模型配额已耗尽或处于长时限流（预计约 {_format_duration_cn(reset)} 后恢复）{suffix}", "quota_exhausted", False, http_status, reset_seconds=reset)
 
     http_prefix = f"模型接口返回 HTTP {http_status}" if http_status not in (0, 200) else ""
-    if "prohibited_content" in codes or (
-        "invalid_prompt" in codes and "prohibited_content" in message.lower()
-    ):
+    if is_content_policy_rejected(payload):
         return ClassifiedError(
-            "permanent", f"{http_prefix or '模型接口拒绝输入'}{suffix}", "input_rejected", False, http_status
+            "permanent",
+            f"{http_prefix or '模型接口因内容策略拒绝请求'}{suffix}",
+            "input_rejected",
+            False,
+            http_status,
         )
     if is_rate:
         return ClassifiedError("rate_limit_short", f"{http_prefix or '模型接口流式返回限流错误'}{suffix}", "rate_limit_exceeded", True, http_status, retry_after=capped)
