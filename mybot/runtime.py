@@ -766,20 +766,26 @@ class AgentRuntime:
                 if not context.cancelled() and self.pending.get(key):
                     mid_batch = self.pending.pop(key, [])
                     if mid_batch:
-                        retained.remember([m.message_id for m in mid_batch], wake=True)
-                        session.append_mid_turn_wake(
-                            json.dumps(
-                                {
-                                    "来源会话": scope.model_dump(),
-                                    "说明": "本轮处理期间收到的新消息，请结合当前进展一并处理。",
-                                    "当前唤醒消息": [
-                                        m.model_dump(mode="json", exclude={"scope"})
-                                        for m in mid_batch
-                                    ],
-                                },
-                                ensure_ascii=False,
-                            )
+                        mid_history, mid_history_error = await self._load_history(
+                            scope, self.store.settings
                         )
+                        new_mid_history = self._new_history(retained, mid_batch, mid_history)
+                        if new_mid_history:
+                            session.append_history(
+                                self._format_history_payload(scope, new_mid_history)
+                            )
+                            retained.remember([m.message_id for m in new_mid_history])
+                        retained.remember([m.message_id for m in mid_batch], wake=True)
+                        mid_payload: JsonObject = {
+                            "来源会话": scope.model_dump(),
+                            "说明": "本轮处理期间收到的新消息，请结合上下文与当前进展处理。",
+                            "当前唤醒消息": [
+                                m.model_dump(mode="json", exclude={"scope"}) for m in mid_batch
+                            ],
+                        }
+                        if mid_history_error:
+                            mid_payload["历史限制"] = mid_history_error
+                        session.append_mid_turn_wake(json.dumps(mid_payload, ensure_ascii=False))
                         await self._add_media(session, context, mid_batch, self.store.settings)
                         loop_guard.reset()
                         self.record(
@@ -820,8 +826,6 @@ class AgentRuntime:
                         session.add_notice(
                             "上一条输出达到单次长度上限而被截断且无可见正文，请精简回复后继续。"
                         )
-                        continue
-                    if not context.cancelled() and self.pending.get(key):
                         continue
                     outcome = "completed" if context.sent_messages else "silent"
                     trimmed = reply.text.strip()
@@ -1017,6 +1021,34 @@ class AgentRuntime:
             deferred_mcp=deferred_mcp,
         )
 
+    def _new_history(
+        self,
+        retained: ConversationSession,
+        batch: list[Message],
+        history: list[Message],
+    ) -> list[Message]:
+        current_ids = {message.message_id for message in batch}
+        waiting_ids = {message.message_id for message in self.pending.get(retained.scope.key, [])}
+        known_ids = current_ids | waiting_ids | retained.message_ids.keys()
+        return [
+            message
+            for message in {message.message_id: message for message in history}.values()
+            if message.message_id not in known_ids
+        ]
+
+    @staticmethod
+    def _format_history_payload(scope: ConversationScope, messages: list[Message]) -> str:
+        return json.dumps(
+            {
+                "来源会话": scope.model_dump(mode="json"),
+                "历史消息": [
+                    message.model_dump(mode="json", exclude={"scope"}) for message in messages
+                ],
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+
     def _add_background(
         self,
         session: ModelSession,
@@ -1026,7 +1058,6 @@ class AgentRuntime:
         config: MyBotSettings,
     ) -> None:
         scope = retained.scope
-        key = scope.key
         knowledge = [
             (path, self.store.resolve_file(path).read_text(encoding="utf-8"))
             for path in config.conversation(scope).knowledge_files
@@ -1044,27 +1075,10 @@ class AgentRuntime:
             )
             retained.knowledge = knowledge
 
-        current_ids = {message.message_id for message in batch}
-        waiting_ids = {message.message_id for message in self.pending.get(key, [])}
-        known_ids = current_ids | waiting_ids | retained.message_ids.keys()
-        new_history = [
-            message
-            for message in {message.message_id: message for message in history}.values()
-            if message.message_id not in known_ids
-        ]
+        new_history = self._new_history(retained, batch, history)
         if new_history:
             session.add_background(
-                json.dumps(
-                    {
-                        "来源会话": scope.model_dump(mode="json"),
-                        "历史消息": [
-                            message.model_dump(mode="json", exclude={"scope"})
-                            for message in new_history
-                        ],
-                    },
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                ),
+                self._format_history_payload(scope, new_history),
                 "history",
             )
             retained.remember([message.message_id for message in new_history])

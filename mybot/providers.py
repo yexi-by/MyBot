@@ -775,6 +775,10 @@ class ModelSession:
         """在步骤边界追加本轮中途到达的唤醒消息，严格保持前缀 Append-Only。"""
         self.ledger.append("wake", {"role": "user", "content": conversation})
 
+    def append_history(self, text: str) -> None:
+        """在账本末尾追加增量历史消息，保持热前缀 Append-Only 与真实时间线。"""
+        self.ledger.append("history", {"role": "user", "content": text})
+
     def end_turn(self, outcome: str, interrupted_call: str | None = None) -> None:
         """闭合所有未完成工具调用并冲刷待发媒体，不再向账本永久写入冗余的本轮结束记录。"""
         _ = outcome

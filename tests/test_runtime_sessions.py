@@ -805,3 +805,262 @@ async def test_long_running_turn_exceeds_twenty_rounds_without_limit(tmp_path):
             )
         finally:
             await runtime.close()
+
+
+@pytest.mark.parametrize("protocol", ["chat_completions", "responses"])
+async def test_mid_turn_wake_appends_incremental_history_preserving_prefix_cache(
+    tmp_path, protocol
+):
+    store = make_store(tmp_path)
+    store.settings.providers["test"].protocol = protocol
+    store.settings.runtime.history_count = 60
+    registry = ToolRegistry(lambda: store.settings)
+
+    async def read_history(_context, _arguments):
+        return ToolResult.success([])
+
+    registry.add(
+        ToolDefinition("qq__get_history", "历史", "messages", json_binding({}, read_history))
+    )
+
+    def chat_msg(identifier: str, sender: str = "u2") -> Message:
+        return Message(
+            scope=ConversationScope(bot_id="bot", kind="group", peer_id="a"),
+            message_id=identifier,
+            sender_id=sender,
+            segments=[{"type": "text", "data": {"text": "CHAT_" + identifier}}],
+        )
+
+    class Hub(FakeHub):
+        def __init__(self) -> None:
+            super().__init__()
+            self.history: list[Message] = [
+                chat_msg("before-1"),
+                message("first-wake", "a", "group", "u1"),
+            ]
+
+        async def get_history(self, scope, count):
+            return list(self.history)
+
+    hub = Hub()
+    runtime_ref: list[AgentRuntime] = []
+
+    async def lookup(_context, _arguments):
+        # 工具执行期间群里先出现非唤醒新话题，随后触发新的 @ 唤醒进入 pending。
+        mid_wake = message("mid-wake", "a", "group", "u1")
+        hub.history.extend([chat_msg("mid-chat-1"), chat_msg("mid-chat-2"), mid_wake])
+        await runtime_ref[0].receive(mid_wake)
+        return ToolResult.success({"done": True})
+
+    registry.add(
+        ToolDefinition("qq__lookup", "查询", "messages", json_binding(schema(Empty), lookup))
+    )
+
+    bodies: list[JsonObject] = []
+
+    def respond(request):
+        bodies.append(json.loads(request.content))
+        if len(bodies) == 1:
+            payload = tool_response(protocol, "call-lookup")
+            if protocol == "responses":
+                payload["output"][0]["name"] = "qq__lookup"
+            else:
+                payload["choices"][0]["message"]["tool_calls"][0]["function"]["name"] = (
+                    "qq__lookup"
+                )
+            return httpx.Response(200, json=payload)
+        return httpx.Response(200, json=answer(protocol, "REPLY_OK"))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        runtime = AgentRuntime(
+            store, registry, hub, session_factory=lambda *args: ModelSession(*args, client=client)
+        )
+        runtime_ref.append(runtime)
+        try:
+            first_wake = message("first-wake", "a", "group", "u1")
+            await wake(runtime, first_wake)
+            field = "messages" if protocol == "chat_completions" else "input"
+            first_items = bodies[0][field]
+            second_items = bodies[1][field]
+            assert isinstance(first_items, list) and isinstance(second_items, list)
+            # 严格保持热前缀 Append-Only，历史不能倒插回首条唤醒之前。
+            assert second_items[: len(first_items) - 1] == first_items[:-1]
+            tail = second_items[len(first_items) - 1 : -1]
+            idx_hist = next(i for i, item in enumerate(tail) if "CHAT_mid-chat-1" in str(item))
+            idx_wake = next(i for i, item in enumerate(tail) if "INPUT_mid-wake" in str(item))
+            assert idx_hist < idx_wake
+            hist_item = tail[idx_hist]
+            assert isinstance(hist_item, dict) and isinstance(raw := hist_item.get("content"), str)
+            hist_ids = [item["message_id"] for item in json.loads(raw)["历史消息"]]
+            assert hist_ids == ["mid-chat-1", "mid-chat-2"]
+
+            detail = runtime.inspect(first_wake.scope.key, since=None, session_id="")
+            assert detail is not None and isinstance(entries := detail["entries"], list)
+            history_ids = [
+                msg["message_id"]
+                for entry in entries
+                if isinstance(entry, dict)
+                and entry.get("kind") == "history"
+                and isinstance(msg := entry.get("message"), dict)
+            ]
+            assert history_ids == ["before-1", "mid-chat-1", "mid-chat-2"]
+
+            # 下一轮不再重复注入已拉取过的轮中增量历史。
+            after_wake = message("after-wake", "a", "group", "u1")
+            hub.history.append(after_wake)
+            await wake(runtime, after_wake)
+            serialized = json.dumps(bodies[-1], ensure_ascii=False)
+            assert serialized.count("CHAT_mid-chat-1") == 1
+            assert serialized.count("CHAT_mid-chat-2") == 1
+            assert serialized.count("INPUT_mid-wake") == 1
+        finally:
+            await runtime.close()
+
+
+@pytest.mark.parametrize("protocol", ["chat_completions", "responses"])
+async def test_pending_message_during_final_step_starts_fresh_turn_with_history(
+    tmp_path, protocol
+):
+    store = make_store(tmp_path)
+    store.settings.providers["test"].protocol = protocol
+    store.settings.runtime.history_count = 60
+    registry = ToolRegistry(lambda: store.settings)
+
+    async def read_history(_context, _arguments):
+        return ToolResult.success([])
+
+    async def send(context, _arguments):
+        receipt: JsonObject = {
+            "action": "send_group_msg",
+            "status": "ok",
+            "data": {"message_id": "bot-reply-1"},
+        }
+        context.sent_messages.append(receipt)
+        return ToolResult.success(receipt)
+
+    registry.add(
+        ToolDefinition("qq__get_history", "历史", "messages", json_binding({}, read_history))
+    )
+    registry.add(
+        ToolDefinition("qq__send_message", "发送", "messages", json_binding(schema(Empty), send))
+    )
+
+    def chat_msg(identifier: str) -> Message:
+        return Message(
+            scope=ConversationScope(bot_id="bot", kind="group", peer_id="a"),
+            message_id=identifier,
+            sender_id="u2",
+            segments=[{"type": "text", "data": {"text": "SIDE_" + identifier}}],
+        )
+
+    first_wake = message("wake-1", "a", "group", "u1")
+    side_chat = chat_msg("side-topic")
+    followup = message("wake-2", "a", "group", "u1")
+
+    class Hub(FakeHub):
+        def __init__(self) -> None:
+            super().__init__()
+            self.history: list[Message] = [first_wake]
+
+        async def get_history(self, scope, count):
+            return list(self.history)
+
+    hub = Hub()
+    runtime_ref: list[AgentRuntime] = []
+    bodies: list[JsonObject] = []
+
+    async def respond(request):
+        bodies.append(json.loads(request.content))
+        step = len(bodies)
+        if step == 1:
+            return httpx.Response(200, json=tool_response(protocol, "send-1"))
+        if step == 2:
+            # 发完消息后的收尾推理期间，群里切入新话题并再次 @Bot。
+            hub.history.extend([side_chat, followup])
+            await runtime_ref[0].receive(followup)
+            return httpx.Response(200, json=answer(protocol, "第一轮已完成"))
+        return httpx.Response(200, json=answer(protocol, "第二轮已完成"))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        runtime = AgentRuntime(
+            store, registry, hub, session_factory=lambda *args: ModelSession(*args, client=client)
+        )
+        runtime_ref.append(runtime)
+        try:
+            await wake(runtime, first_wake)
+            assert len(bodies) == 3
+            assert sessions(runtime)[0]["turns"] == 2
+            assert not any("轮中实时并入" in str(item.get("message")) for item in runtime.activity)
+
+            field = "messages" if protocol == "chat_completions" else "input"
+            turn1_final = bodies[1][field]
+            turn2_body = bodies[2][field]
+            assert isinstance(turn1_final, list) and isinstance(turn2_body, list)
+            # 新轮次完整保留上一轮热前缀，并按时间顺序追加增量群聊与新唤醒。
+            assert turn2_body[: len(turn1_final) - 1] == turn1_final[:-1]
+            turn2_tail = turn2_body[len(turn1_final) - 1 :]
+            idx_side = next(i for i, item in enumerate(turn2_tail) if "SIDE_side-topic" in str(item))
+            idx_wake2 = next(i for i, item in enumerate(turn2_tail) if "INPUT_wake-2" in str(item))
+            assert idx_side < idx_wake2
+            assert "本轮处理期间收到的新消息" not in json.dumps(turn2_tail, ensure_ascii=False)
+            assert "send_attempts" not in str(turn2_tail[-1])
+        finally:
+            await runtime.close()
+
+
+async def test_mid_turn_history_load_failure_records_notice_without_blocking(tmp_path):
+    store = make_store(tmp_path)
+    store.settings.providers["test"].protocol = "responses"
+    store.settings.runtime.history_count = 20
+    registry = ToolRegistry(lambda: store.settings)
+
+    async def read_history(_context, _arguments):
+        return ToolResult.success([])
+
+    registry.add(
+        ToolDefinition("qq__get_history", "历史", "messages", json_binding({}, read_history))
+    )
+
+    class FlakyHub(FakeHub):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = 0
+
+        async def get_history(self, scope, count):
+            self.calls += 1
+            if self.calls >= 2:
+                raise ConnectionError("napcat disconnected")
+            return []
+
+    hub = FlakyHub()
+    runtime_ref: list[AgentRuntime] = []
+
+    async def lookup(_context, _arguments):
+        await runtime_ref[0].receive(message("mid-fail", "a", "group", "u1"))
+        return ToolResult.success({"ok": True})
+
+    registry.add(
+        ToolDefinition("qq__lookup", "查询", "messages", json_binding(schema(Empty), lookup))
+    )
+    bodies: list[JsonObject] = []
+
+    def respond(request):
+        bodies.append(json.loads(request.content))
+        if len(bodies) == 1:
+            payload = tool_response("responses", "call-1")
+            payload["output"][0]["name"] = "qq__lookup"
+            return httpx.Response(200, json=payload)
+        return httpx.Response(200, json=answer("responses", "DONE"))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        runtime = AgentRuntime(
+            store, registry, hub, session_factory=lambda *args: ModelSession(*args, client=client)
+        )
+        runtime_ref.append(runtime)
+        try:
+            await wake(runtime, message("first", "a", "group", "u1"))
+            second = json.dumps(bodies[1], ensure_ascii=False)
+            assert "INPUT_mid-fail" in second
+            assert "历史消息读取失败" in second
+        finally:
+            await runtime.close()
