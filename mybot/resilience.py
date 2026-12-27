@@ -324,24 +324,51 @@ class _EndpointLimiter:
 @dataclass
 class _RouteState:
     cooldown_until: float = 0.0
+    rate_limit_until: float = 0.0
     cooldown_set_at: float = 0.0
     hard_open: bool = False
     reason: str = ""
+    rate_limit_reason: str = ""
     reset_at_wall: float | None = None
     consecutive_failures: int = 0
     provider_name: str = ""
 
-    def set_cooldown(self, seconds: float, *, reason: str, hard: bool, extend_only: bool = False) -> float:
+    def hard_remaining(self, now: float) -> float:
+        return max(0.0, self.cooldown_until - now) if self.hard_open else 0.0
+
+    def soft_remaining(self, now: float) -> float:
+        return max(0.0, self.rate_limit_until - now)
+
+    def total_remaining(self, now: float) -> float:
+        return max(self.hard_remaining(now), self.soft_remaining(now))
+
+    def effective_reason(self, now: float) -> str:
+        if self.hard_remaining(now) > 0.0:
+            return self.reason
+        if self.soft_remaining(now) > 0.0:
+            return self.rate_limit_reason or "rate_limit_short"
+        return ""
+
+    def set_hard_cooldown(self, seconds: float, *, reason: str, extend_only: bool = True) -> float:
         now = time.monotonic()
-        self.cooldown_set_at = now
-        self.cooldown_until = max(self.cooldown_until, now + seconds) if extend_only else now + seconds
+        prev_rem = self.hard_remaining(now)
+        new_until = now + seconds
+        if extend_only and prev_rem > 0.0 and self.cooldown_until >= new_until:
+            return prev_rem
+        self.cooldown_set_at = max(self.cooldown_set_at, now)
+        self.cooldown_until = new_until
+        self.hard_open = True
+        self.reason = reason
         rem = max(0.0, self.cooldown_until - now)
         self.reset_at_wall = time.time() + rem
-        if hard or not self.hard_open:
-            self.reason = reason
-        if hard:
-            self.hard_open = True
         return rem
+
+    def set_soft_rate_limit(self, seconds: float, *, reason: str = "rate_limit_short") -> float:
+        now = time.monotonic()
+        self.cooldown_set_at = max(self.cooldown_set_at, now)
+        self.rate_limit_until = max(self.rate_limit_until, now + seconds)
+        self.rate_limit_reason = reason
+        return max(0.0, self.rate_limit_until - now)
 
 
 class ProviderCoordinator:
@@ -372,16 +399,44 @@ class ProviderCoordinator:
             state.provider_name = endpoint.provider_name
         return state
 
+    def _route_label(
+        self, endpoint: ProviderSettings | ModelEndpoint | str, model: str = ""
+    ) -> str:
+        key = self.model_key(endpoint, model)
+        state = self._routes.get(key)
+        prefix = (state.provider_name if state and state.provider_name else "") or key[1]
+        return f"{prefix}/{key[3] or '*'}"
+
+    @staticmethod
+    def _make_circuit_error(state: _RouteState, label: str, rem: float) -> CircuitOpenError:
+        return CircuitOpenError(
+            f"模型 {label} 处于冷却中（{state.reason or 'cooldown'}，预计约 {_format_duration_cn(rem)} 后恢复）",
+            reason=state.reason or "cooldown",
+            error_class="quota_exhausted" if state.reason == "quota_exhausted" else "transient",
+            remaining_seconds=rem,
+        )
+
     def cooldown_remaining(self, endpoint: ProviderSettings | ModelEndpoint | str, model: str = "") -> float:
         state = self._routes.get(self.model_key(endpoint, model))
-        return max(0.0, state.cooldown_until - time.monotonic()) if state else 0.0
+        return state.total_remaining(time.monotonic()) if state else 0.0
 
     def is_cooling_down(self, endpoint: ProviderSettings | ModelEndpoint | str, model: str = "") -> bool:
         return self.cooldown_remaining(endpoint, model) > 0.0
 
     def is_circuit_open(self, endpoint: ProviderSettings | ModelEndpoint | str, model: str = "") -> bool:
         state = self._routes.get(self.model_key(endpoint, model))
-        return bool(state and state.hard_open and time.monotonic() < state.cooldown_until)
+        return bool(state and state.hard_remaining(time.monotonic()) > 0.0)
+
+    def circuit_open_error(
+        self, endpoint: ProviderSettings | ModelEndpoint | str, model: str = ""
+    ) -> CircuitOpenError | None:
+        state = self._routes.get(self.model_key(endpoint, model))
+        if state is None:
+            return None
+        rem = state.hard_remaining(time.monotonic())
+        if rem <= 0.0:
+            return None
+        return self._make_circuit_error(state, self._route_label(endpoint, model), rem)
 
     def is_available(self, endpoint: ProviderSettings | ModelEndpoint | str, model: str = "") -> bool:
         return self.cooldown_remaining(endpoint, model) <= 0.0
@@ -393,7 +448,10 @@ class ProviderCoordinator:
         if delay_seconds <= 0.0 or not math.isfinite(delay_seconds):
             return 0.0
         capped = min(RATE_LIMIT_COOLDOWN_CAP_SECONDS, delay_seconds)
-        return self._route(endpoint, model).set_cooldown(capped, reason="rate_limit_short", hard=trip_breaker, extend_only=True)
+        state = self._route(endpoint, model)
+        if trip_breaker:
+            return state.set_hard_cooldown(capped, reason="rate_limit_short", extend_only=True)
+        return state.set_soft_rate_limit(capped, reason="rate_limit_short")
 
     def record_quota_exhausted(
         self, endpoint: ProviderSettings | ModelEndpoint | str, reset_seconds: float | None = None,
@@ -412,7 +470,7 @@ class ProviderCoordinator:
             effective = default_open
         state = self._route(endpoint, model)
         state.consecutive_failures += 1
-        return state.set_cooldown(effective, reason=reason, hard=True)
+        return state.set_hard_cooldown(effective, reason=reason, extend_only=True)
 
     def record_transient_failure(
         self, endpoint: ProviderSettings | ModelEndpoint | str, *,
@@ -421,7 +479,7 @@ class ProviderCoordinator:
         state = self._route(endpoint, model)
         state.consecutive_failures += 1
         if trip_breaker and state.consecutive_failures >= TRANSIENT_BREAKER_THRESHOLD:
-            state.set_cooldown(TRANSIENT_BREAKER_SECONDS, reason=reason, hard=True)
+            state.set_hard_cooldown(TRANSIENT_BREAKER_SECONDS, reason=reason, extend_only=True)
             return True
         return False
 
@@ -477,43 +535,48 @@ class ProviderCoordinator:
 
     def status(self) -> JsonObject:
         now = time.monotonic()
+        wall_now = time.time()
         endpoints_view: JsonObject = {
             key: {
                 "active": lim.active, "limit": lim.limit, "queued": lim.queued,
-                "cooldown_remaining": round(max(0.0, max((st.cooldown_until - now for (_, b, _, _), st in self._routes.items() if b == key), default=0.0)), 2),
+                "cooldown_remaining": round(max((st.total_remaining(now) for (_, b, _, _), st in self._routes.items() if b == key), default=0.0), 2),
             }
             for key, lim in self._endpoints.items()
         }
-        models_view: list[JsonValue] = [
-            {
-                "endpoint": base, "provider": st.provider_name or (scope if scope != base else ""),
-                "protocol": protocol, "model": model,
-                "state": "open" if (st.hard_open and rem > 0.0) else "closed",
-                "reason": st.reason if rem > 0.0 else "",
-                "cooldown_remaining": round(rem, 2),
-                "reset_at": st.reset_at_wall if rem > 0.0 else None,
-                "consecutive_failures": st.consecutive_failures,
-            }
-            for (scope, base, protocol, model), st in sorted(self._routes.items())
-            for rem in (max(0.0, st.cooldown_until - now),)
-        ]
+        models_view: list[JsonValue] = []
+        for (scope, base, protocol, model), st in sorted(self._routes.items()):
+            hard_rem = st.hard_remaining(now)
+            soft_rem = st.soft_remaining(now)
+            rem = max(hard_rem, soft_rem)
+            reset_at = (
+                st.reset_at_wall
+                if hard_rem > 0.0 and hard_rem >= soft_rem
+                else (wall_now + soft_rem if rem > 0.0 else None)
+            )
+            models_view.append(
+                {
+                    "endpoint": base, "provider": st.provider_name or (scope if scope != base else ""),
+                    "protocol": protocol, "model": model,
+                    "state": "open" if hard_rem > 0.0 else "closed",
+                    "reason": st.effective_reason(now),
+                    "cooldown_remaining": round(rem, 2),
+                    "reset_at": reset_at,
+                    "consecutive_failures": st.consecutive_failures,
+                }
+            )
         return {"endpoints": endpoints_view, "models": models_view}
 
-    @staticmethod
-    def _check_cooldown(state: _RouteState, label: str) -> float:
-        rem = state.cooldown_until - time.monotonic()
-        if rem <= 0.0:
-            if state.hard_open:
-                state.hard_open, state.consecutive_failures = False, 0
-            return 0.0
-        if state.hard_open:
-            raise CircuitOpenError(
-                f"模型 {label} 处于冷却中（{state.reason or 'cooldown'}，预计约 {_format_duration_cn(rem)} 后恢复）",
-                reason=state.reason or "cooldown",
-                error_class="quota_exhausted" if state.reason == "quota_exhausted" else "transient",
-                remaining_seconds=rem,
-            )
-        return rem
+    @classmethod
+    def _check_cooldown(cls, state: _RouteState, label: str) -> float:
+        now = time.monotonic()
+        hard_rem = state.hard_remaining(now)
+        if state.hard_open and hard_rem <= 0.0:
+            state.hard_open, state.consecutive_failures = False, 0
+            state.reason = ""
+            state.reset_at_wall = None
+        if hard_rem > 0.0:
+            raise cls._make_circuit_error(state, label, hard_rem)
+        return state.soft_remaining(now)
 
     @asynccontextmanager
     async def acquire(self, config: ProviderSettings | ModelEndpoint, kind: RequestKind = "model") -> AsyncIterator[float]:

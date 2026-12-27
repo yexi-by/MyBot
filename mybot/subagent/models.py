@@ -172,19 +172,6 @@ def _compact_entry(entry: JsonObject, limit: int) -> JsonObject:
     return out
 
 
-class _LiveNapCat:
-    """按 bot_id 实时解析活跃 NapCat 连接，避免后台任务持有重连前旧连接。"""
-
-    def __init__(
-        self, get_napcat: Callable[[str], NapCatConnection] | None, bot_id: str, fallback: NapCatConnection
-    ) -> None:
-        self._get, self._bot_id, self._fallback = get_napcat, bot_id, fallback
-
-    async def call(self, action: str, params: JsonObject, *, timeout: float | None = None) -> JsonValue:
-        conn = self._get(self._bot_id) if self._get is not None else self._fallback
-        return await conn.call(action, params, timeout=timeout)
-
-
 class WorkspaceInspector(Protocol):
     def inspect_active(self, owner: str = "", *, tail_bytes: int = 1500) -> list[JsonObject]: ...
 

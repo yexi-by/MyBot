@@ -33,6 +33,7 @@ from .engine import (
     resolve_call_target,
 )
 from .napcat.arguments import ReadMedia
+from .napcat.connection import LiveNapCatConnection
 from .napcat.media import MediaBatch
 from .prompts import SILENT_RESPONSE, append_static_catalogs, compose_prompt
 from .providers import (
@@ -57,6 +58,7 @@ MAX_MESSAGE_IDS = 2048
 MAX_PARALLEL_READ_TOOLS = 16
 REPEAT_ERROR_BLOCK_THRESHOLD = 10
 MAX_EMPTY_TRUNCATION_CONTINUES = 1
+WAKE_REPLY_LOOKUP_TIMEOUT = 10.0
 
 
 class SessionBusy(RuntimeError):
@@ -409,27 +411,34 @@ class AgentRuntime:
             return True
         if any(word and word in message.text for word in config.keywords):
             return True
+        reply_ids: list[str] = []
         for segment in message.segments:
             data = segment.get("data")
             if not isinstance(data, dict):
                 continue
-            if segment.get("type") == "at" and str(data.get("qq")) == message.scope.bot_id:
+            seg_type = segment.get("type")
+            if seg_type == "at" and str(data.get("qq")) == message.scope.bot_id:
                 return True
-            if segment.get("type") == "reply":
-                try:
-                    response = await self.hub.bot_connection(message.scope.bot_id).call(
-                        "get_msg", {"message_id": str(data.get("id", ""))}
-                    )
-                    if isinstance(response, dict):
-                        sender = response.get("sender")
-                        if (
-                            str(response.get("group_id")) == message.scope.peer_id
-                            and isinstance(sender, dict)
-                            and str(sender.get("user_id")) == message.scope.bot_id
-                        ):
-                            return True
-                except TimeoutError, ConnectionError, ValueError, OSError:
-                    self.record(message.scope.key, "wake", "无法验证被引用消息的归属")
+            if seg_type == "reply":
+                reply_id = str(data.get("id", ""))
+                if reply_id:
+                    reply_ids.append(reply_id)
+        lookup_timeout = min(WAKE_REPLY_LOOKUP_TIMEOUT, self.store.settings.napcat.action_timeout)
+        for reply_id in reply_ids:
+            try:
+                response = await self.hub.bot_connection(message.scope.bot_id).call(
+                    "get_msg", {"message_id": reply_id}, timeout=lookup_timeout
+                )
+                if isinstance(response, dict):
+                    sender = response.get("sender")
+                    if (
+                        str(response.get("group_id")) == message.scope.peer_id
+                        and isinstance(sender, dict)
+                        and str(sender.get("user_id")) == message.scope.bot_id
+                    ):
+                        return True
+            except TimeoutError, ConnectionError, ValueError, OSError:
+                self.record(message.scope.key, "wake", "无法验证被引用消息的归属")
         return False
 
     def _enqueue_message(self, message: Message) -> bool:
@@ -671,6 +680,7 @@ class AgentRuntime:
             context.spill_store = retained.spill_store
         executed: ExecutedCalls = {}
         outcome = "error"
+        send_failed = False
         interrupted_call: str | None = None
         loop_guard = LoopGuard(
             reminder_thresholds=(),
@@ -680,9 +690,12 @@ class AgentRuntime:
         )
 
         def record_completed(call: ToolCall, result: ToolResult, duration_ms: int) -> str | None:
+            nonlocal send_failed
             assert session is not None
             session.result(call, result)
             eff_name, _ = resolve_call_target(call)
+            if eff_name == "qq__send_message" and result.status == "error":
+                send_failed = True
             # 保留同轮 call_id 幂等映射；不覆写 DuplicateCall，也不记录未执行的 cancelled 调用。
             if (
                 call.id not in executed
@@ -827,17 +840,31 @@ class AgentRuntime:
                             "上一条输出达到单次长度上限而被截断且无可见正文，请精简回复后继续。"
                         )
                         continue
-                    outcome = "completed" if context.sent_messages else "silent"
-                    trimmed = reply.text.strip()
-                    ending = (
-                        "本轮结束"
-                        if context.sent_messages
-                        else "模型明确选择本轮不发言"
-                        if trimmed == SILENT_RESPONSE
-                        else "模型选择本轮不发言"
-                        if not trimmed
-                        else "本轮结束（未发送消息）"
+                    has_sent = any(
+                        receipt.get("status") == "ok" for receipt in context.sent_messages
                     )
+                    has_unknown_send = any(
+                        receipt.get("status") == "unknown" for receipt in context.sent_messages
+                    )
+                    trimmed = reply.text.strip()
+                    if has_sent:
+                        outcome = "completed"
+                        ending = "本轮结束"
+                    elif has_unknown_send:
+                        outcome = "unknown"
+                        ending = "本轮结束（发送结果未确认）"
+                    elif send_failed:
+                        outcome = "error"
+                        ending = "本轮结束（发送消息失败）"
+                    else:
+                        outcome = "silent"
+                        ending = (
+                            "模型明确选择本轮不发言"
+                            if trimmed == SILENT_RESPONSE
+                            else "模型选择本轮不发言"
+                            if not trimmed
+                            else "本轮结束（未发送消息）"
+                        )
                     if reply.truncated:
                         ending += "（输出达长度上限已截断）"
                     self.record(key, "turn", ending, status=outcome)
@@ -923,7 +950,7 @@ class AgentRuntime:
         return ToolContext(
             scope,
             turn_id,
-            self.hub.bot_connection(scope.bot_id),
+            LiveNapCatConnection(self.hub.bot_connection, scope.bot_id),
             cancelled=lambda: key in self.stopping,
             read_workspace=read_workspace,
             write_workspace=write_workspace,

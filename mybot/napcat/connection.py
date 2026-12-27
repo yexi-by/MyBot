@@ -4,6 +4,7 @@ import asyncio
 import base64
 import logging
 import secrets
+from collections import deque
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -13,7 +14,7 @@ from uuid import uuid4
 from fastapi import WebSocket, WebSocketDisconnect
 from pydantic import JsonValue
 
-from ..contracts import JSON_OBJECT, ConversationScope, JsonObject, Message
+from ..contracts import JSON_OBJECT, ConversationScope, JsonObject, Message, NapCatConnection
 from ..settings import NapCatSettings
 
 logger = logging.getLogger(__name__)
@@ -30,6 +31,38 @@ class NapCatUnavailable(ConnectionError):
     def __init__(self, message: str, *, submitted: bool = False):
         super().__init__(message)
         self.submitted = submitted
+
+
+class LiveNapCatConnection:
+    """每次调用按 bot_id 实时解析活跃 NapCat 连接，避免在途轮次与子代理持有重连前旧连接。"""
+
+    def __init__(
+        self,
+        resolver: Callable[[str], NapCatConnection] | None,
+        bot_id: str,
+        *,
+        fallback: NapCatConnection | None = None,
+    ) -> None:
+        if resolver is None and fallback is None:
+            raise ValueError("resolver 与 fallback 不能同时为空")
+        self._resolver = resolver
+        self._bot_id = bot_id
+        self._fallback = fallback
+
+    async def call(
+        self, action: str, params: JsonObject, *, timeout: float | None = None
+    ) -> JsonValue:
+        if self._resolver is not None:
+            try:
+                connection = self._resolver(self._bot_id)
+            except NapCatUnavailable:
+                raise
+            except ConnectionError as exc:
+                raise NapCatUnavailable(str(exc), submitted=False) from exc
+        else:
+            assert self._fallback is not None
+            connection = self._fallback
+        return await connection.call(action, params, timeout=timeout)
 
 
 @dataclass
@@ -296,24 +329,34 @@ class NapCatHub:
             return
         await websocket.accept()
         connection: WebSocketConnection | None = None
-        consumer: asyncio.Task[None] | None = None
-        queue: asyncio.Queue[Message] = asyncio.Queue(maxsize=self.settings.event_queue_size)
+        scope_queues: dict[str, deque[Message]] = {}
+        scope_tasks: dict[str, asyncio.Task[None]] = {}
+        queued_total = 0
 
-        async def consume() -> None:
-            while True:
-                message = await queue.get()
-                try:
-                    await on_message(message)
-                except Exception:
-                    # 回调代码缺陷记录堆栈，但不会阻塞协议回执读取。
-                    logger.exception(
-                        "napcat_message_dispatch_failed", extra={"bot_id": message.scope.bot_id}
-                    )
-                finally:
-                    queue.task_done()
+        async def consume_scope(scope_key: str) -> None:
+            nonlocal queued_total
+            try:
+                while True:
+                    bucket = scope_queues.get(scope_key)
+                    if not bucket:
+                        return
+                    message = bucket.popleft()
+                    queued_total -= 1
+                    try:
+                        await on_message(message)
+                    except Exception:
+                        # 回调代码缺陷记录堆栈，但不会阻塞协议回执读取。
+                        logger.exception(
+                            "napcat_message_dispatch_failed",
+                            extra={"bot_id": message.scope.bot_id, "scope_key": scope_key},
+                        )
+            finally:
+                if not scope_queues.get(scope_key):
+                    scope_queues.pop(scope_key, None)
+                if scope_tasks.get(scope_key) is asyncio.current_task():
+                    scope_tasks.pop(scope_key, None)
 
         try:
-            consumer = asyncio.create_task(consume())
             while True:
                 payload = JSON_OBJECT.validate_python(await websocket.receive_json())
                 if connection and connection.receive(payload):
@@ -346,11 +389,15 @@ class NapCatHub:
                 message = parse_message(object_value(normalize_ids(payload)))
                 if message is None or message.sender_id == bot_id:
                     continue
-                try:
-                    queue.put_nowait(message)
-                except asyncio.QueueFull:
+                if queued_total >= self.settings.event_queue_size:
                     self.dropped_events += 1
                     logger.warning("napcat_event_queue_full", extra={"bot_id": bot_id})
+                    continue
+                scope_key = message.scope.key
+                scope_queues.setdefault(scope_key, deque()).append(message)
+                queued_total += 1
+                if scope_key not in scope_tasks:
+                    scope_tasks[scope_key] = asyncio.create_task(consume_scope(scope_key))
         except WebSocketDisconnect:
             pass
         finally:
@@ -358,10 +405,11 @@ class NapCatHub:
                 connection.disconnect()
                 if self.connections.get(connection.bot_id) is connection:
                     del self.connections[connection.bot_id]
-            if consumer:
-                consumer.cancel()
-                with suppress(asyncio.CancelledError):
-                    await consumer
+            tasks = list(scope_tasks.values())
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
 
     async def close(self) -> None:
         for connection in list(self.connections.values()):

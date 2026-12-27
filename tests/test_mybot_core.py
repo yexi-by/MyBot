@@ -526,9 +526,37 @@ async def test_inflight_message_replay_and_disconnect_are_visible(tmp_path):
         def bot_connection(self, bot_id: str):
             raise ConnectionError("gone")
 
-    disconnected = AgentRuntime(store, ToolRegistry(lambda: store.settings), Gone())
+    from mybot.napcat import build_tools as napcat_tools
+    from mybot.providers import ToolCall
+
+    disconnected_registry = ToolRegistry(lambda: store.settings)
+    for tool in napcat_tools(store.settings.napcat):
+        disconnected_registry.add(tool)
+    store.settings.private.policy.categories["messages"] = True
+
+    class SendOnceSession(ModelSession):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._called = False
+
+        async def step(self, tools):
+            if not self._called:
+                self._called = True
+                call = ToolCall("send-1", "qq__send_message", {"parts": [{"type": "text", "text": "hi"}]})
+                self.ledger.register_group([call])
+                return ModelReply(calls=[call])
+            return ModelReply(text="")
+
+    disconnected = AgentRuntime(
+        store, disconnected_registry, Gone(), session_factory=SendOnceSession
+    )
     await disconnected.receive(message)
     await asyncio.gather(*list(disconnected.workers.values()))
+    assert any(
+        item.get("kind") == "tool" and item.get("status") == "error"
+        for item in disconnected.activity
+    )
+    assert disconnected.activity[-1]["kind"] == "turn"
     assert disconnected.activity[-1]["status"] == "error"
     assert not disconnected.turns
 
@@ -872,7 +900,7 @@ async def test_compaction_keeps_action_receipts_and_does_not_replay_unknown_send
     assert any(
         item["kind"] == "compaction" and item["status"] == "completed" for item in runtime.activity
     )
-    assert runtime.activity[-1]["status"] == "completed"
+    assert runtime.activity[-1]["status"] == "unknown"
 
 
 @pytest.mark.asyncio

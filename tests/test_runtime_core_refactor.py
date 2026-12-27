@@ -1157,3 +1157,95 @@ def test_prompts_remove_orchestrate_hard_push_and_empty_ban() -> None:
     assert "subagent__orchestrate" not in SYSTEM_RULES
     assert "subagent__spawn" in SYSTEM_RULES
     assert "不返回空内容" not in SYSTEM_RULES
+
+
+async def test_concurrent_quota_exhausted_and_short_rate_limit_fails_over_without_long_sleep() -> None:
+    coord = ProviderCoordinator()
+    primary = ModelEndpoint(
+        provider_name="p1",
+        protocol="responses",
+        base_url="https://concurrent-quota.example/v1",
+        model="m-primary",
+        max_retries=2,
+        quota_cooldown_seconds=10_800.0,
+    )
+    fallback = ModelEndpoint(
+        provider_name="p2",
+        protocol="responses",
+        base_url="https://concurrent-fallback.example/v1",
+        model="m-fallback",
+        max_retries=1,
+    )
+    both_in_flight = asyncio.Event()
+    quota_recorded = asyncio.Event()
+    in_flight = 0
+    fallback_models: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal in_flight
+        body = json.loads(request.content)
+        model = str(body["model"])
+        if model == "m-fallback":
+            fallback_models.append(model)
+            return httpx.Response(200, json=answer("responses", "OK_FROM_FALLBACK"))
+        in_flight += 1
+        my_order = in_flight
+        if in_flight >= 2:
+            both_in_flight.set()
+        await asyncio.wait_for(both_in_flight.wait(), 2.0)
+        if my_order == 1:
+            return httpx.Response(
+                402,
+                json={"error": {"code": "insufficient_quota", "message": "quota exhausted"}},
+            )
+        await asyncio.wait_for(quota_recorded.wait(), 2.0)
+        return httpx.Response(
+            429,
+            headers={"Retry-After": "2"},
+            json={"error": {"code": "rate_limit_exceeded", "message": "try again soon"}},
+        )
+
+    orig_record_quota = coord.record_quota_exhausted
+
+    def spy_record_quota(*args, **kwargs):
+        rem = orig_record_quota(*args, **kwargs)
+        quota_recorded.set()
+        return rem
+
+    coord.record_quota_exhausted = spy_record_quota  # type: ignore[method-assign]
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        sess_a = ModelSession(primary, "sys", "req-a", client=client, coordinator=coord)
+        sess_b = ModelSession(primary, "sys", "req-b", client=client, coordinator=coord)
+        sess_a.fallback_endpoints = [primary, fallback]
+        sess_b.fallback_endpoints = [primary, fallback]
+        t0 = time.monotonic()
+        reply_a, reply_b = await asyncio.wait_for(
+            asyncio.gather(sess_a.step([]), sess_b.step([])),
+            timeout=2.0,
+        )
+        elapsed = time.monotonic() - t0
+
+    assert reply_a.text == "OK_FROM_FALLBACK"
+    assert reply_b.text == "OK_FROM_FALLBACK"
+    assert elapsed < 1.5
+    assert len(fallback_models) == 2
+
+    # 并发瞬态错误跨阈值不会把 3 小时配额冷却缩短为 30 秒，短限流也不会把 30 秒硬熔断拉长或污染状态
+    for _ in range(6):
+        coord.record_transient_failure(primary, reason="http_error")
+    assert coord.cooldown_remaining(primary) > 10_000.0
+    assert coord.is_circuit_open(primary)
+
+    short_ep = ModelEndpoint(
+        provider_name="p3",
+        protocol="responses",
+        base_url="https://short-hard.example/v1",
+        model="m-short",
+    )
+    for _ in range(5):
+        coord.record_transient_failure(short_ep, reason="http_error")
+    coord._routes[coord.model_key(short_ep)].cooldown_until = time.monotonic() + 5.0
+    soft_rem = coord.record_rate_limit(short_ep, 20.0)
+    assert soft_rem <= 20.1
+    assert coord._routes[coord.model_key(short_ep)].hard_remaining(time.monotonic()) <= 5.5

@@ -27,6 +27,7 @@ from ..engine import (
     execute_tool_calls,
     resolve_call_target,
 )
+from ..napcat.connection import LiveNapCatConnection
 from ..prompts import append_static_catalogs
 from ..providers import (
     CompactionError,
@@ -562,7 +563,9 @@ class SubagentManager:
         assert session is not None and record.fallback_napcat is not None
         child_ctx = ToolContext(
             scope=record.scope, turn_id=record.id,
-            napcat=m._LiveNapCat(self.get_napcat, record.scope.bot_id, record.fallback_napcat),
+            napcat=LiveNapCatConnection(
+                self.get_napcat, record.scope.bot_id, fallback=record.fallback_napcat
+            ),
             cancelled=lambda: record.cancel_requested or self.closed,
             spill_store=record.spill_store,
             read_workspace=record.read_workspace, write_workspace=record.write_workspace,

@@ -1328,3 +1328,44 @@ def test_napcat_and_image_wire_schemas_have_zero_hazards() -> None:
         params = JSON_OBJECT.validate_python(reg.definition(td, GROUP)["parameters"])
         Draft202012Validator.check_schema(params)
         assert not find_hazards(params), td.name
+
+
+async def test_reverse_websocket_slow_scope_does_not_block_other_groups() -> None:
+    hub = NapCatHub(NapCatSettings(token="test-token", expected_bot_id="1"))
+    socket = Socket()
+    group_a_entered = asyncio.Event()
+    release_group_a = asyncio.Event()
+    group_b_done = asyncio.Event()
+    order: list[str] = []
+
+    async def callback(event: Message) -> None:
+        if event.message_id == "a1":
+            order.append("a1-start")
+            group_a_entered.set()
+            await release_group_a.wait()
+            order.append("a1-end")
+        elif event.message_id == "b1":
+            order.append("b1")
+            group_b_done.set()
+        elif event.message_id == "a2":
+            order.append("a2")
+            await socket.incoming.put(None)
+
+    await socket.incoming.put(message("a1", group="10"))
+    await socket.incoming.put(message("a2", group="10"))
+    await socket.incoming.put(message("b1", group="20"))
+
+    serve_task = asyncio.create_task(hub.serve(cast(WebSocket, socket), callback))
+    try:
+        await asyncio.wait_for(group_a_entered.wait(), 1.0)
+        # 群 10 仍在阻塞等待，群 20 应立即完成分发；群 10 的第二条消息保持同群有序。
+        await asyncio.wait_for(group_b_done.wait(), 1.0)
+        assert order == ["a1-start", "b1"]
+        release_group_a.set()
+        await asyncio.wait_for(serve_task, 1.0)
+        assert order == ["a1-start", "b1", "a1-end", "a2"]
+    finally:
+        release_group_a.set()
+        if not serve_task.done():
+            serve_task.cancel()
+            await asyncio.gather(serve_task, return_exceptions=True)

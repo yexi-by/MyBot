@@ -1064,3 +1064,355 @@ async def test_mid_turn_history_load_failure_records_notice_without_blocking(tmp
             assert "历史消息读取失败" in second
         finally:
             await runtime.close()
+
+
+async def test_mid_turn_napcat_reconnect_uses_live_connection_and_preserves_unknown_guard(
+    tmp_path,
+):
+    from mybot.napcat import NapCatUnavailable
+    from mybot.napcat import build_tools as napcat_tools
+
+    store = make_store(tmp_path)
+    store.settings.providers["test"].protocol = "responses"
+    store.settings.groups["a"].policy.categories["messages"] = True
+    registry = ToolRegistry(lambda: store.settings)
+    for tool in napcat_tools(store.settings.napcat):
+        registry.add(tool)
+
+    class SwitchingConn:
+        def __init__(self, name: str, *, disconnect_on_send: bool = False) -> None:
+            self.name = name
+            self.disconnect_on_send = disconnect_on_send
+            self.closed = False
+            self.calls: list[tuple[str, JsonObject]] = []
+
+        async def call(
+            self, action: str, params: JsonObject, *, timeout: float | None = None
+        ) -> JsonObject:
+            _ = timeout
+            if self.closed:
+                raise NapCatUnavailable("NapCat 连接已断开，动作未提交")
+            self.calls.append((action, params))
+            if self.disconnect_on_send and action == "send_group_msg":
+                self.closed = True
+                raise NapCatUnavailable("NapCat 在等待回执时断开，已提交动作的结果未知", submitted=True)
+            if action == "get_msg":
+                return {
+                    "message_type": "group",
+                    "group_id": "a",
+                    "user_id": "u1",
+                    "message_id": str(params.get("message_id", "m1")),
+                    "message": [{"type": "text", "data": {"text": "已核实"}}],
+                }
+            return {"message_id": f"{self.name}-msg"}
+
+    old_conn = SwitchingConn("old", disconnect_on_send=True)
+    new_conn = SwitchingConn("new")
+
+    class ReconnectHub:
+        def __init__(self) -> None:
+            self.active: SwitchingConn | None = old_conn
+
+        def bot_connection(self, bot_id: str) -> SwitchingConn:
+            _ = bot_id
+            if self.active is None or self.active.closed:
+                raise NapCatUnavailable("机器人尚未连接 NapCat")
+            return self.active
+
+        async def get_history(self, scope: ConversationScope, count: int) -> list[Message]:
+            _ = (scope, count)
+            return []
+
+    hub = ReconnectHub()
+    step = 0
+
+    def fn_call(call_id: str, name: str, arguments: JsonObject) -> JsonObject:
+        return {
+            "status": "completed",
+            "output": [
+                {
+                    "type": "function_call",
+                    "call_id": call_id,
+                    "name": name,
+                    "arguments": json.dumps(arguments, ensure_ascii=False),
+                }
+            ],
+        }
+
+    def respond(_request):
+        nonlocal step
+        step += 1
+        if step == 1:
+            return httpx.Response(
+                200,
+                json=fn_call(
+                    "c1", "qq__send_message", {"parts": [{"type": "text", "text": "首次发送"}]}
+                ),
+            )
+        if step == 2:
+            # 模拟同轮内 NapCat 完成重连
+            hub.active = new_conn
+            # 先尝试重发同一内容，仍须被未知状态保护拦截
+            return httpx.Response(
+                200,
+                json=fn_call(
+                    "c2", "qq__send_message", {"parts": [{"type": "text", "text": "首次发送"}]}
+                ),
+            )
+        if step == 3:
+            # 核实消息并发送新内容，均须直接走到重连后的新连接
+            return httpx.Response(
+                200,
+                json=fn_call("c3", "qq__get_message", {"message_id": "m1"}),
+            )
+        if step == 4:
+            return httpx.Response(
+                200,
+                json=fn_call(
+                    "c4", "qq__send_message", {"parts": [{"type": "text", "text": "重连后新消息"}]}
+                ),
+            )
+        return httpx.Response(200, json=answer("responses", "完成"))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        runtime = AgentRuntime(
+            store, registry, hub, session_factory=lambda *args: ModelSession(*args, client=client)
+        )
+        try:
+            await wake(runtime, message("reconn", "a", "group", "u1"))
+            assert [action for action, _ in old_conn.calls] == ["send_group_msg"]
+            assert [action for action, _ in new_conn.calls] == ["get_msg", "send_group_msg"]
+            assert sessions(runtime)[0]["last_outcome"] == "completed"
+        finally:
+            await runtime.close()
+
+
+async def test_offline_timer_wake_survives_disconnect_and_uses_reconnected_connection(tmp_path):
+    from mybot.napcat import NapCatUnavailable
+    from mybot.napcat import build_tools as napcat_tools
+
+    store = make_store(tmp_path)
+    store.settings.providers["test"].protocol = "responses"
+    store.settings.groups["a"].policy.categories["messages"] = True
+    registry = ToolRegistry(lambda: store.settings)
+    for tool in napcat_tools(store.settings.napcat):
+        registry.add(tool)
+
+    class LiveConn:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, JsonObject]] = []
+
+        async def call(
+            self, action: str, params: JsonObject, *, timeout: float | None = None
+        ) -> JsonObject:
+            _ = timeout
+            self.calls.append((action, params))
+            return {"message_id": "timer-sent"}
+
+    live_conn = LiveConn()
+
+    class OfflineThenOnlineHub:
+        def __init__(self) -> None:
+            self.online = False
+
+        def bot_connection(self, bot_id: str) -> LiveConn:
+            _ = bot_id
+            if not self.online:
+                raise NapCatUnavailable("机器人尚未连接 NapCat")
+            return live_conn
+
+        async def get_history(self, scope: ConversationScope, count: int) -> list[Message]:
+            _ = (scope, count)
+            if not self.online:
+                raise NapCatUnavailable("机器人尚未连接 NapCat")
+            return []
+
+    hub = OfflineThenOnlineHub()
+    step = 0
+
+    def respond(_request):
+        nonlocal step
+        step += 1
+        if step == 1:
+            hub.online = True
+            return httpx.Response(
+                200,
+                json={
+                    "status": "completed",
+                    "output": [
+                        {
+                            "type": "function_call",
+                            "call_id": "tmr-send",
+                            "name": "qq__send_message",
+                            "arguments": json.dumps(
+                                {"parts": [{"type": "text", "text": "定时提醒到点"}]},
+                                ensure_ascii=False,
+                            ),
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(200, json=answer("responses", "已发送"))
+
+    scope = ConversationScope(bot_id="bot", kind="group", peer_id="a")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        runtime = AgentRuntime(
+            store, registry, hub, session_factory=lambda *args: ModelSession(*args, client=client)
+        )
+        try:
+            await runtime.wake_timer(scope, "tmr_offline", "提醒发早报")
+            await asyncio.gather(*list(runtime.workers.values()))
+            assert [action for action, _ in live_conn.calls] == ["send_group_msg"]
+            assert sessions(runtime)[0]["last_outcome"] == "completed"
+        finally:
+            await runtime.close()
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_outcome"),
+    [
+        ("unknown_only", "unknown"),
+        ("offline_error", "error"),
+        ("retry_then_ok", "completed"),
+    ],
+)
+async def test_turn_outcome_distinguishes_unknown_and_failed_sends(
+    tmp_path, mode: str, expected_outcome: str
+):
+    from mybot.napcat import NapCatUnavailable
+    from mybot.napcat import build_tools as napcat_tools
+
+    store = make_store(tmp_path)
+    store.settings.providers["test"].protocol = "responses"
+    store.settings.groups["a"].policy.categories["messages"] = True
+    registry = ToolRegistry(lambda: store.settings)
+    for tool in napcat_tools(store.settings.napcat):
+        registry.add(tool)
+
+    class OutcomeConn:
+        def __init__(self) -> None:
+            self.attempts = 0
+
+        async def call(
+            self, action: str, params: JsonObject, *, timeout: float | None = None
+        ) -> JsonObject:
+            _ = (action, params, timeout)
+            self.attempts += 1
+            if mode == "unknown_only":
+                raise NapCatUnavailable("等待回执时断开", submitted=True)
+            if mode == "offline_error":
+                raise NapCatUnavailable("NapCat 连接已断开，动作未提交", submitted=False)
+            if self.attempts == 1:
+                raise NapCatUnavailable("NapCat 连接已断开，动作未提交", submitted=False)
+            return {"message_id": "ok-2"}
+
+    conn = OutcomeConn()
+
+    class StaticHub:
+        def bot_connection(self, bot_id: str) -> OutcomeConn:
+            _ = bot_id
+            return conn
+
+        async def get_history(self, scope: ConversationScope, count: int) -> list[Message]:
+            _ = (scope, count)
+            return []
+
+    step = 0
+
+    def send_call(call_id: str, text: str) -> JsonObject:
+        return {
+            "status": "completed",
+            "output": [
+                {
+                    "type": "function_call",
+                    "call_id": call_id,
+                    "name": "qq__send_message",
+                    "arguments": json.dumps(
+                        {"parts": [{"type": "text", "text": text}]}, ensure_ascii=False
+                    ),
+                }
+            ],
+        }
+
+    def respond(_request):
+        nonlocal step
+        step += 1
+        if step == 1:
+            return httpx.Response(200, json=send_call("s1", "尝试发送"))
+        if mode == "retry_then_ok" and step == 2:
+            return httpx.Response(200, json=send_call("s2", "重试发送"))
+        return httpx.Response(200, json=answer("responses", ""))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        runtime = AgentRuntime(
+            store,
+            registry,
+            StaticHub(),
+            session_factory=lambda *args: ModelSession(*args, client=client),
+        )
+        try:
+            await wake(runtime, message(f"m-{mode}", "a", "group", "u1"))
+            assert sessions(runtime)[0]["last_outcome"] == expected_outcome
+            turn_events = [item for item in runtime.activity if item.get("kind") == "turn"]
+            assert turn_events and turn_events[-1]["status"] == expected_outcome
+        finally:
+            await runtime.close()
+
+
+async def test_should_wake_checks_at_before_reply_and_uses_short_timeout(tmp_path):
+    from mybot.runtime import WAKE_REPLY_LOOKUP_TIMEOUT
+
+    store = make_store(tmp_path)
+    recorded_calls: list[tuple[str, JsonObject, float | None]] = []
+
+    class ProbeConn:
+        async def call(
+            self, action: str, params: JsonObject, *, timeout: float | None = None
+        ) -> JsonObject:
+            recorded_calls.append((action, params, timeout))
+            return {
+                "message_type": "group",
+                "group_id": "a",
+                "sender": {"user_id": "bot"},
+            }
+
+    class ProbeHub:
+        def bot_connection(self, bot_id: str) -> ProbeConn:
+            _ = bot_id
+            return ProbeConn()
+
+        async def get_history(self, scope: ConversationScope, count: int) -> list[Message]:
+            _ = (scope, count)
+            return []
+
+    runtime = AgentRuntime(store, ToolRegistry(lambda: store.settings), ProbeHub())
+    scope = ConversationScope(bot_id="bot", kind="group", peer_id="a")
+
+    # reply 段位于 at 段之前时，直接命中 @bot，不再多余调用 get_msg
+    msg_reply_and_at = Message(
+        scope=scope,
+        message_id="m-at",
+        sender_id="u1",
+        segments=[
+            {"type": "reply", "data": {"id": "orig-1"}},
+            {"type": "at", "data": {"qq": "bot"}},
+            {"type": "text", "data": {"text": "你好"}},
+        ],
+    )
+    assert await runtime.should_wake(msg_reply_and_at) is True
+    assert recorded_calls == []
+
+    # 仅引用回复无 @bot 时调用 get_msg，并传入短超时而非 180s 默认 action_timeout
+    msg_reply_only = Message(
+        scope=scope,
+        message_id="m-reply",
+        sender_id="u1",
+        segments=[
+            {"type": "reply", "data": {"id": "orig-2"}},
+            {"type": "text", "data": {"text": "回应一下"}},
+        ],
+    )
+    assert await runtime.should_wake(msg_reply_only) is True
+    assert len(recorded_calls) == 1
+    assert recorded_calls[0][0] == "get_msg"
+    assert recorded_calls[0][2] == WAKE_REPLY_LOOKUP_TIMEOUT

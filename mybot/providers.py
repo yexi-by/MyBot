@@ -1262,6 +1262,13 @@ class ModelSession:
                         reset_seconds=retry_error.reset_seconds,
                     ) from None
                 raise retry_error
+            if self.coordinator is not None and (
+                circuit_error := self.coordinator.circuit_open_error(config)
+            ) is not None:
+                self._request_event(
+                    kind, "failed", retry, max_retries, config=config, error=circuit_error
+                )
+                raise circuit_error
             delay = round(shared_delay, 3) if shared_delay > base_delay else base_delay
             self._request_event(
                 kind,
