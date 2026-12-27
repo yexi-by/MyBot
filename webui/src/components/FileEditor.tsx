@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import {
   Check,
@@ -15,40 +15,11 @@ import { pollConfig, recordSave } from "../lib/config";
 import { formatClock, formatNumber } from "../lib/format";
 import { setNavigationGuard } from "../lib/navigation";
 import type { FileEnvelope } from "../lib/types";
-import {
-  confirm,
-  isMacPlatform,
-  modKeyLabel,
-  setActiveSaver,
-  toast,
-  useMediaQuery,
-} from "../lib/ui";
+import { confirm, isMacPlatform, modKeyLabel, setActiveSaver, toast } from "../lib/ui";
 import { Dialog } from "./Dialog";
-import { Banner, Button, EmptyState, Segmented, Spinner, Tooltip } from "./primitives";
+import { EditorPanes, useEditorLayout } from "./EditorPanes";
+import { Banner, Button, EmptyState, Spinner, Tooltip } from "./primitives";
 import { CopyButton, copyText } from "./shell";
-
-const CodeEditor = lazy(() => import("./CodeEditor"));
-const MarkdownPreview = lazy(() => import("./MarkdownPreview"));
-
-type Mode = "edit" | "split" | "preview";
-const allModes: { value: Mode; label: string }[] = [
-  { value: "edit", label: "编辑" },
-  { value: "split", label: "分栏" },
-  { value: "preview", label: "预览" },
-];
-const narrowModes: { value: Mode; label: string }[] = [
-  { value: "edit", label: "编辑" },
-  { value: "preview", label: "预览" },
-];
-
-function readMode(): Mode {
-  try {
-    const value = localStorage.getItem("editor-mode");
-    return value === "split" || value === "preview" ? value : "edit";
-  } catch {
-    return "edit";
-  }
-}
 
 const fileUrl = (path: string) => "/api/files?path=" + encodeURIComponent(path);
 
@@ -286,7 +257,8 @@ export function FileEditor({
   const [conflict, setConflict] = useState<FileEnvelope | null>(null);
   const [conflictOpen, setConflictOpen] = useState(false);
   const [savedAt, setSavedAt] = useState(0);
-  const [mode, setMode] = useState<Mode>(readMode);
+  const markdownMode = kind === "markdown";
+  const { mode, selector } = useEditorLayout(markdownMode, true);
   const [copied, setCopied] = useState(false);
   const copyTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const failed = useRef<{ content: string; retryable: boolean } | null>(null);
@@ -294,7 +266,6 @@ export function FileEditor({
   const latest = useRef({ remote, content, conflict, saving });
   latest.current = { remote, content, conflict, saving };
   const dirty = remote !== null && content !== remote.content;
-  const canSplit = useMediaQuery("(min-width: 960px)");
 
   useEffect(() => () => clearTimeout(copyTimer.current), []);
 
@@ -456,15 +427,9 @@ export function FileEditor({
         danger: true,
       });
     });
-    const unload = (event: BeforeUnloadEvent) => {
-      const current = latest.current;
-      if (current.remote && current.content !== current.remote.content) event.preventDefault();
-    };
-    window.addEventListener("beforeunload", unload);
     return () => {
       setActiveSaver(null);
       setNavigationGuard(null);
-      window.removeEventListener("beforeunload", unload);
     };
   }, [path, saveNow]);
 
@@ -553,9 +518,6 @@ export function FileEditor({
               };
 
   const StatusIcon = status.icon;
-  const markdownMode = kind === "markdown";
-  const effectiveMode: Mode = !canSplit && mode === "split" ? "edit" : mode;
-  const view: Mode = markdownMode ? effectiveMode : "edit";
   const lines = content ? content.split("\n").length : 0;
 
   const statusPill = status.action ? (
@@ -609,22 +571,7 @@ export function FileEditor({
         </div>
         <div className="editor-toolbar-right">
           {statusPill}
-          {markdownMode && (
-            <Segmented
-              size="sm"
-              label="编辑器布局"
-              value={effectiveMode}
-              options={canSplit ? allModes : narrowModes}
-              onChange={(next) => {
-                setMode(next);
-                try {
-                  localStorage.setItem("editor-mode", next);
-                } catch {
-                  /* 忽略 */
-                }
-              }}
-            />
-          )}
+          {selector}
         </div>
       </div>
       {conflict && !conflictOpen && (
@@ -655,41 +602,23 @@ export function FileEditor({
           {saveError}
         </Banner>
       )}
-      <div className={"editor-body mode-" + view}>
-        {!remote ? (
+      {remote ? (
+        <EditorPanes
+          key={path}
+          mode={mode}
+          dirty={dirty || saving}
+          value={content}
+          onChange={setContent}
+          markdownMode={markdownMode}
+          label={path + " 的内容"}
+        />
+      ) : (
+        <div className="editor-body">
           <div className="editor-loading">
             <Spinner label="正在读取文件" />
           </div>
-        ) : (
-          <>
-            <div
-              className={
-                "editor-pane editor-pane-code" + (view === "preview" ? " is-hidden" : "")
-              }
-              aria-hidden={view === "preview" || undefined}
-              inert={view === "preview" ? true : undefined}
-            >
-              <Suspense fallback={<Spinner label="正在加载编辑器" />}>
-                <CodeEditor
-                  key={path}
-                  value={content}
-                  onChange={setContent}
-                  markdownMode={markdownMode}
-                  label={path + " 的内容"}
-                  visible={view !== "preview"}
-                />
-              </Suspense>
-            </div>
-            {view !== "edit" && (
-              <div className="editor-pane editor-pane-preview">
-                <Suspense fallback={<Spinner label="正在加载预览" />}>
-                  <MarkdownPreview content={content} />
-                </Suspense>
-              </div>
-            )}
-          </>
-        )}
-      </div>
+        </div>
+      )}
       {(showPath || note) && (
         <div className="editor-footer">
           {showPath ? (

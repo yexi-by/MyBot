@@ -426,6 +426,13 @@
   place-items: center;
   min-height: 50vh;
 }
+.content-error {
+  display: grid;
+  align-items: safe center;
+  height: 100%;
+  min-height: 0;
+  overflow: auto;
+}
 .toolbar {
   display: flex;
   flex-wrap: wrap;

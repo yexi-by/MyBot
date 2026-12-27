@@ -1,12 +1,13 @@
 import { Suspense, lazy, useEffect, useState } from "react";
 import { CircleAlert, KeyRound, LogOut, Menu, Monitor, Moon, Search, Settings, Sun, X } from "lucide-react";
 import { CommandPalette } from "./components/CommandPalette";
+import { ContentBoundary } from "./components/ContentBoundary";
 import { GlobalDialog, Toasts } from "./components/Overlays";
 import { ConflictDialog, GlobalBanners, PowerOverlay, QQAvatar } from "./components/shell";
 import { Button, EmptyState, IconButton, Popover, Spinner, StatusDot, Tooltip } from "./components/primitives";
 import { errorMessage, loginConsole, logoutConsole, refreshAuthGate, useAuthGate } from "./lib/api";
 import { getConfig, loadConfig, pollConfig, save, useConfig } from "./lib/config";
-import { linkHandler, navigate, useLocation } from "./lib/navigation";
+import { linkHandler, navigate, useLocation, useUnsavedChanges } from "./lib/navigation";
 import { accountResource, runtimeResource, useResource } from "./lib/resource";
 import { isSubagentActive } from "./lib/sessions";
 import { setSkin, setTheme, skinLabels, themeLabels, useSkin, useTheme } from "./lib/theme";
@@ -498,6 +499,7 @@ export default function App() {
   const state = useConfig();
   const ui = useUi();
   const route = parseRoute(location);
+  useUnsavedChanges(state.saving || state.changed.length > 0);
 
   useEffect(() => {
     void refreshAuthGate().then((gate) => {
@@ -581,7 +583,9 @@ export default function App() {
         <TopBar />
         <GlobalBanners />
         <main id="main" className="content" tabIndex={-1}>
-          <Page route={route} />
+          <ContentBoundary key={route.page} label="页面">
+            <Page route={route} />
+          </ContentBoundary>
         </main>
       </div>
       <CommandPalette />

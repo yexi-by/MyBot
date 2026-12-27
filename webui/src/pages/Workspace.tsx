@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDown,
   ArrowUp,
@@ -31,6 +31,7 @@ import {
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { Dialog } from "../components/Dialog";
+import { PreviewPane } from "../components/EditorPanes";
 import { ConfigSection } from "../components/form";
 import { Menu } from "../components/Menu";
 import {
@@ -70,8 +71,6 @@ import type {
 } from "../lib/types";
 import { confirm, toast } from "../lib/ui";
 import { fieldId, workspaceSection } from "../schema/fields";
-
-const MarkdownPreview = lazy(() => import("../components/MarkdownPreview"));
 
 type CleanupMode = "temp" | "cache" | "selected" | "all";
 type FileKind = "dir" | "code" | "data" | "text" | "image" | "audio" | "video" | "archive" | "other";
@@ -474,9 +473,7 @@ function FilePreviewDrawer({
             </EmptyState>
           ) : renderMd ? (
             <div className="ws-preview-md-box">
-              <Suspense fallback={<Spinner label="正在渲染 Markdown" />}>
-                <MarkdownPreview content={preview.content} />
-              </Suspense>
+              <PreviewPane content={preview.content} />
             </div>
           ) : (
             <pre className={"ws-preview-code mono" + (wrapLines ? " is-wrap" : "")}>

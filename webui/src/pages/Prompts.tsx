@@ -19,8 +19,9 @@ import {
   UserRound,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Dialog } from "../components/Dialog";
+import { EditorPanes, useEditorLayout } from "../components/EditorPanes";
 import { ConflictCompare, FileEditor } from "../components/FileEditor";
 import {
   Badge,
@@ -58,25 +59,11 @@ import type {
 import { confirm, setActiveSaver, toast, useMediaQuery } from "../lib/ui";
 import { conversationEntries } from "../schema/fields";
 
-const CodeEditor = lazy(() => import("../components/CodeEditor"));
-const MarkdownPreview = lazy(() => import("../components/MarkdownPreview"));
-
 const enc = encodeURIComponent;
 const isText = (path: string) => /\.(md|txt)$/i.test(path);
 const isSkillFile = (path: string) => /^skills\/([^/]+\.md|[^/]+\/SKILL\.md)$/i.test(path);
 
 type NewFileKind = "persona" | "knowledge" | "skill" | "learned_skill";
-type EditorMode = "edit" | "split" | "preview";
-
-const editorModesAll: { value: EditorMode; label: string }[] = [
-  { value: "edit", label: "编辑" },
-  { value: "split", label: "分栏" },
-  { value: "preview", label: "预览" },
-];
-const editorModesNarrow: { value: EditorMode; label: string }[] = [
-  { value: "edit", label: "编辑" },
-  { value: "preview", label: "预览" },
-];
 
 const versionActionLabels: Record<string, string> = {
   update: "修订前快照",
@@ -598,8 +585,8 @@ function LearnedSkillWorkspace({
   const [versionsOpen, setVersionsOpen] = useState(false);
   const [newSubOpen, setNewSubOpen] = useState(false);
   const [newSubPath, setNewSubPath] = useState("");
-  const [mode, setMode] = useState<EditorMode>("edit");
-  const canSplit = useMediaQuery("(min-width: 960px)");
+  const isMarkdown = !activeFile || activeFile.toLowerCase().endsWith(".md");
+  const { mode, selector } = useEditorLayout(isMarkdown);
 
   const latest = useRef({ detail, content, loading, saving, conflict, activeFile });
   latest.current = { detail, content, loading, saving, conflict, activeFile };
@@ -773,13 +760,6 @@ function LearnedSkillWorkspace({
     );
   }
 
-  const isMarkdown = !activeFile || activeFile.toLowerCase().endsWith(".md");
-  const effectiveMode: EditorMode = !isMarkdown
-    ? "edit"
-    : !canSplit && mode === "split"
-      ? "edit"
-      : mode;
-
   return (
     <>
       <DetailPane
@@ -904,15 +884,7 @@ function LearnedSkillWorkspace({
                   <span>{savedAt ? "已保存 " + formatClock(savedAt / 1000) : "已同步"}</span>
                 </span>
               )}
-              {isMarkdown && (
-                <Segmented
-                  size="sm"
-                  label="编辑器布局"
-                  value={effectiveMode}
-                  options={canSplit ? editorModesAll : editorModesNarrow}
-                  onChange={setMode}
-                />
-              )}
+              {selector}
             </div>
           </div>
           {saveError && (
@@ -920,32 +892,15 @@ function LearnedSkillWorkspace({
               {saveError}
             </Banner>
           )}
-          <div className={"editor-body mode-" + effectiveMode}>
-            <div
-              className={
-                "editor-pane editor-pane-code" +
-                (effectiveMode === "preview" ? " is-hidden" : "")
-              }
-            >
-              <Suspense fallback={<Spinner label="正在加载编辑器" />}>
-                <CodeEditor
-                  key={`${skillName}:${activeFile}`}
-                  value={content}
-                  onChange={setContent}
-                  markdownMode={isMarkdown}
-                  label={`${skillName} ${activeFile || "SKILL.md"}`}
-                  visible={effectiveMode !== "preview"}
-                />
-              </Suspense>
-            </div>
-            {isMarkdown && effectiveMode !== "edit" && (
-              <div className="editor-pane editor-pane-preview">
-                <Suspense fallback={<Spinner label="正在加载预览" />}>
-                  <MarkdownPreview content={content} />
-                </Suspense>
-              </div>
-            )}
-          </div>
+          <EditorPanes
+            key={`${skillName}:${activeFile}`}
+            mode={mode}
+            dirty={dirty || saving}
+            value={content}
+            onChange={setContent}
+            markdownMode={isMarkdown}
+            label={`${skillName} ${activeFile || "SKILL.md"}`}
+          />
         </div>
       </DetailPane>
 

@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 import type { MouseEvent } from "react";
 
 const subscribers = new Set<() => void>();
@@ -9,6 +9,17 @@ let guard: (() => Promise<boolean>) | null = null;
 export function setNavigationGuard(next: (() => Promise<boolean>) | null) {
   guard = next;
 }
+
+/** 刷新或关闭标签页前，由浏览器确认是否放弃未保存的修改。 */
+export function useUnsavedChanges(dirty: boolean) {
+  useEffect(() => {
+    if (!dirty) return;
+    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [dirty]);
+}
+
 function sync(keepScroll = false) {
   const previousPath = current.split("?")[0];
   current = window.location.pathname + window.location.search;

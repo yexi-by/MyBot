@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Brain,
   Check,
@@ -16,6 +16,7 @@ import {
   Users,
 } from "lucide-react";
 import { Dialog } from "../components/Dialog";
+import { EditorPanes, useEditorLayout } from "../components/EditorPanes";
 import { ConflictCompare } from "../components/FileEditor";
 import {
   Badge,
@@ -48,12 +49,7 @@ import type {
 } from "../lib/types";
 import { confirm, setActiveSaver, toast, useMediaQuery } from "../lib/ui";
 
-const CodeEditor = lazy(() => import("../components/CodeEditor"));
-const MarkdownPreview = lazy(() => import("../components/MarkdownPreview"));
-
 const enc = encodeURIComponent;
-
-type EditorMode = "edit" | "split" | "preview";
 
 const categoryLabels: Record<MemoryCategory, string> = {
   fact: "事实",
@@ -71,16 +67,6 @@ const categoryOptions: { value: MemoryCategory; label: string }[] = [
   { value: "project", label: "项目" },
   { value: "person", label: "人物" },
   { value: "general", label: "通用" },
-];
-
-const editorModesAll: { value: EditorMode; label: string }[] = [
-  { value: "edit", label: "编辑" },
-  { value: "split", label: "分栏" },
-  { value: "preview", label: "预览" },
-];
-const editorModesNarrow: { value: EditorMode; label: string }[] = [
-  { value: "edit", label: "编辑" },
-  { value: "preview", label: "预览" },
 ];
 
 function memoryRoute(kind: "group" | "private", peer: string, id = "") {
@@ -319,8 +305,7 @@ function MemoryEditorPane({
   const [savedAt, setSavedAt] = useState(0);
   const [conflict, setConflict] = useState<MemoryEntryDetail | null>(null);
   const [conflictOpen, setConflictOpen] = useState(false);
-  const [mode, setMode] = useState<EditorMode>("edit");
-  const canSplit = useMediaQuery("(min-width: 960px)");
+  const { mode, selector } = useEditorLayout(true);
 
   const latest = useRef({ detail, rawText, saving, conflict });
   latest.current = { detail, rawText, saving, conflict };
@@ -455,8 +440,6 @@ function MemoryEditorPane({
     );
   }
 
-  const effectiveMode: EditorMode = !canSplit && mode === "split" ? "edit" : mode;
-
   return (
     <DetailPane
       className="detail-editor"
@@ -564,13 +547,7 @@ function MemoryEditorPane({
                 <span>{savedAt ? "已保存 " + formatClock(savedAt / 1000) : "已同步"}</span>
               </span>
             )}
-            <Segmented
-              size="sm"
-              label="编辑器布局"
-              value={effectiveMode}
-              options={canSplit ? editorModesAll : editorModesNarrow}
-              onChange={setMode}
-            />
+            {selector}
           </div>
         </div>
         {saveError && (
@@ -578,32 +555,15 @@ function MemoryEditorPane({
             {saveError}
           </Banner>
         )}
-        <div className={"editor-body mode-" + effectiveMode}>
-          <div
-            className={
-              "editor-pane editor-pane-code" +
-              (effectiveMode === "preview" ? " is-hidden" : "")
-            }
-          >
-            <Suspense fallback={<Spinner label="正在加载编辑器" />}>
-              <CodeEditor
-                key={`${scopeKind}:${peerId}:${entryId}`}
-                value={rawText}
-                onChange={setRawText}
-                markdownMode
-                label={detail.title + " 记忆内容"}
-                visible={effectiveMode !== "preview"}
-              />
-            </Suspense>
-          </div>
-          {effectiveMode !== "edit" && (
-            <div className="editor-pane editor-pane-preview">
-              <Suspense fallback={<Spinner label="正在加载预览" />}>
-                <MarkdownPreview content={rawText} />
-              </Suspense>
-            </div>
-          )}
-        </div>
+        <EditorPanes
+          key={`${scopeKind}:${peerId}:${entryId}`}
+          mode={mode}
+          dirty={dirty || saving}
+          value={rawText}
+          onChange={setRawText}
+          markdownMode
+          label={detail.title + " 记忆内容"}
+        />
       </div>
 
       <Dialog

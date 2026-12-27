@@ -130,3 +130,28 @@ def test_large_api_response_is_gzip_compressed(tmp_path):
         assert health_resp.status_code == 200
         assert "content-encoding" not in health_resp.headers
         assert health_resp.json()["ok"] is True
+
+
+def test_webui_revalidates_entry_and_caches_versioned_assets(tmp_path, monkeypatch):
+    store = make_store(tmp_path)
+    dist = tmp_path / "dist"
+    assets = dist / "assets"
+    assets.mkdir(parents=True)
+    entry = '<script type="module" src="/assets/index-12345678.js"></script>'
+    (dist / "index.html").write_text(entry, encoding="utf-8")
+    (assets / "index-12345678.js").write_text("export {}", encoding="utf-8")
+    monkeypatch.setenv("MYBOT_WEBUI_DIST", str(dist))
+
+    with TestClient(create_app(store.path, connect_mcp=False)) as client:
+        for route in ("/", "/index.html", "/prompts?path=persona.md", "/settings/config-file"):
+            response = client.get(route)
+            assert response.status_code == 200
+            assert response.text == entry
+            assert response.headers["cache-control"] == "no-cache"
+
+        script = client.get("/assets/index-12345678.js")
+        assert script.status_code == 200
+        assert "immutable" in script.headers["cache-control"]
+        missing = client.get("/assets/CodeEditor-old.js")
+        assert missing.status_code == 404
+        assert "immutable" not in missing.headers.get("cache-control", "")

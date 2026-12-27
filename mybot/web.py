@@ -22,6 +22,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field, ValidationError, field_validator
+from starlette.types import Scope
 
 from .configuration import ConfigError, ConfigStore, ConflictError
 from .contracts import JSON_OBJECT, ConversationScope, JsonObject, JsonValue, Model, ToolResult
@@ -88,6 +89,15 @@ _WORKSPACE_FILE_HEADERS = {
     "X-Content-Type-Options": "nosniff",
     "Cache-Control": "no-store",
 }
+
+
+class _WebAssets(StaticFiles):
+    """Vite 的构建资源带内容哈希，发布新版时地址随内容一起变更。"""
+
+    async def get_response(self, path: str, scope: Scope) -> Response:
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        return response
 
 
 class SaveConfig(Model):
@@ -1470,18 +1480,18 @@ def create_app(config_path: Path, *, connect_mcp: bool = True) -> FastAPI:
     ).resolve()
     assets = distribution / "assets"
     if assets.is_dir():
-        app.mount("/assets", StaticFiles(directory=assets), name="assets")
+        app.mount("/assets", _WebAssets(directory=assets), name="assets")
 
     @app.get("/{route:path}", response_model=None)
     async def spa(route: str) -> FileResponse:
         if route.startswith("api/") or route.startswith("napcat/"):
             raise HTTPException(404, "接口不存在")
         requested = (distribution / route).resolve()
-        if requested.is_relative_to(distribution) and requested.is_file():
-            return FileResponse(requested)
-        index = distribution / "index.html"
-        if not index.is_file():
-            raise HTTPException(404, "WebUI 尚未构建；开发时请使用 Vite")
-        return FileResponse(index)
+        if not requested.is_relative_to(distribution) or not requested.is_file():
+            requested = distribution / "index.html"
+            if not requested.is_file():
+                raise HTTPException(404, "WebUI 尚未构建；开发时请使用 Vite")
+        # 所有入口共用当前版本的资源地址，包含直接打开的 index.html 和前端深链接。
+        return FileResponse(requested, headers={"Cache-Control": "no-cache"})
 
     return app
