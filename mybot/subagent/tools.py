@@ -1,4 +1,4 @@
-"""面向主会话与子代理暴露的 5 个核心 `subagent__*` 工具。"""
+"""面向主会话与子代理暴露的 `subagent__*` 协作工具集。"""
 
 from ..contracts import ToolContext, ToolDefinition, ToolResult, model_binding
 from ..session_view import scrub
@@ -8,6 +8,7 @@ from .models import (
     CancelSubagentInput,
     InspectSubagentInput,
     ListSubagentsInput,
+    NotifyParentInput,
     SendSubagentInput,
     SpawnSubagentInput,
     SubagentBusyError,
@@ -22,7 +23,7 @@ def build_tools(manager: SubagentManager) -> list[ToolDefinition]:
         if denied := ctx.recheck():
             return denied
         try:
-            rec = manager.spawn(ctx, req)
+            rec = await manager.spawn_async(ctx, req)
         except SubagentBusyError as exc:
             return ToolResult.failure(str(exc), "SubagentBusy")
         except ValueError as exc:
@@ -30,6 +31,10 @@ def build_tools(manager: SubagentManager) -> list[ToolDefinition]:
         return ToolResult.success({
             "subagent_id": rec.id, "parent_subagent_id": rec.parent_subagent_id,
             "depth": rec.depth, "title": rec.title, "state": rec.state,
+            "work_dir": rec.work_dir,
+            "handed_off_messages": len(rec.handoff_messages),
+            "handed_off_workspace_paths": [p for p in rec.handoff_workspace_paths],
+            "handed_off_generated_ids": [g.id for g in rec.handoff_generated],
             "max_steps": rec.max_steps, "timeout_seconds": rec.timeout_seconds,
         })
 
@@ -64,6 +69,33 @@ def build_tools(manager: SubagentManager) -> list[ToolDefinition]:
                 source="subagent" if ctx.is_subagent else "main_agent",
                 sender_id=ctx.subagent_id if ctx.is_subagent else "",
                 scope=ctx.scope, extra_steps=req.extra_steps, timeout_seconds=req.timeout_seconds,
+                context=ctx,
+                message_ids=req.message_ids,
+                include_reply_chain=req.include_reply_chain,
+                workspace_paths=req.workspace_paths,
+                generated_ids=req.generated_ids,
+            )
+        except SubagentNotFound as exc:
+            return ToolResult.failure(str(exc), "SubagentNotFound")
+        except SubagentBusyError as exc:
+            return ToolResult.failure(str(exc), "SubagentBusy")
+        except ValueError as exc:
+            return ToolResult.failure(str(exc), "InvalidArguments")
+        return ToolResult.success(data)
+
+    async def notify_parent_tool(ctx: ToolContext, req: NotifyParentInput) -> ToolResult:
+        if ctx.cancelled():
+            return ToolResult(status="cancelled", message="当前轮次已停止")
+        if not ctx.is_subagent or not ctx.subagent_id:
+            return ToolResult.failure("仅后台子代理可调用 subagent__notify_parent", "InvalidOperation")
+        if denied := ctx.recheck():
+            return denied
+        try:
+            data = await manager.notify_parent(
+                ctx.subagent_id,
+                req.message,
+                wait_for_reply=req.wait_for_reply,
+                artifacts=req.artifacts,
             )
         except SubagentNotFound as exc:
             return ToolResult.failure(str(exc), "SubagentNotFound")
@@ -94,11 +126,11 @@ def build_tools(manager: SubagentManager) -> list[ToolDefinition]:
     return [
         ToolDefinition(
             "subagent__spawn",
-            "在后台启动独立上下文的子代理，立即返回 subagent_id；完成后自动回传结果。到达步数或超时阈值时仅提醒主控而不强制终止。",
+            "在后台启动独立上下文的子代理，立即返回 subagent_id；支持通过 message_ids/workspace_paths/generated_ids/work_dir 无损交接上下文与附件。完成后自动回传结果。",
             "subagent", model_binding(SpawnSubagentInput, spawn_tool), title="启动后台子代理",
         ),
         ToolDefinition(
-            "subagent__list", "查看当前会话活跃及近期结束的子代理列表。",
+            "subagent__list", "查看当前会话活跃及近期结束的子代理列表（含工作目录、产物与待澄清状态）。",
             "subagent", model_binding(ListSubagentsInput, list_tool), concurrency_safe=True, title="查看子代理列表",
         ),
         ToolDefinition(
@@ -107,11 +139,16 @@ def build_tools(manager: SubagentManager) -> list[ToolDefinition]:
         ),
         ToolDefinition(
             "subagent__send",
-            "向同会话子代理发消息：运行中在当前工具批结束后注入（并可重设提醒阈值）；已结束时在原上下文续跑。",
+            "向同会话子代理发消息：等待回复（waiting_input）时回复并在原上下文无缝续跑；运行中在工具批结束后注入；已结束时在原上下文续跑。可附带 message_ids/workspace_paths/generated_ids。",
             "subagent", model_binding(SendSubagentInput, send_tool), title="发送消息或续跑子代理",
         ),
         ToolDefinition(
-            "subagent__cancel", "停止运行或排队中的子代理（子代理仅可取消自己派生的子任务）。",
+            "subagent__notify_parent",
+            "子代理主动向父代理汇报阶段进展或请求澄清：wait_for_reply=false 异步汇报并继续执行；wait_for_reply=true 暂停并释放并发槽位，等待父代理用 subagent__send 回复后原上下文续跑。",
+            "subagent", model_binding(NotifyParentInput, notify_parent_tool), title="向父代理汇报或请求澄清",
+        ),
+        ToolDefinition(
+            "subagent__cancel", "停止运行、等待回复或排队中的子代理（子代理仅可取消自己派生的子任务）。",
             "subagent", model_binding(CancelSubagentInput, cancel_tool), title="停止子代理",
         ),
     ]

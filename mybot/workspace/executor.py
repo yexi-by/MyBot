@@ -21,6 +21,8 @@ from .storage import (
     CleanupMode,
     Workspace,
     WorkspaceUnavailable,
+    is_protected_internal,
+    reject_protected_internal,
 )
 from .storage import (
     trim_utf8_end as _trim_utf8_end,
@@ -837,7 +839,13 @@ class WorkspaceService:
                 )
             if cancel_event.is_set():
                 return _cancelled_result()
+            reject_protected_internal(request.cwd)
             cwd = ws.path(request.cwd, allow_root=True)
+            resolved_cwd = cwd.resolve()
+            if resolved_cwd != ws.root and is_protected_internal(
+                resolved_cwd.relative_to(ws.root).as_posix()
+            ):
+                raise ValueError("长期记忆与技能快照内部目录受保护，不能作为命令执行目录")
             if not cwd.is_dir():
                 raise ValueError("执行目录不存在")
 

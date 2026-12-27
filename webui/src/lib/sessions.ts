@@ -28,7 +28,8 @@ export const isSubagentActive = (state: string | undefined) =>
   state === "queued" ||
   state === "running" ||
   state === "retrying" ||
-  state === "compacting";
+  state === "compacting" ||
+  state === "waiting_input";
 
 export const isSubagentExecuting = (state: string | undefined) =>
   state === "running" || state === "retrying" || state === "compacting";
@@ -807,12 +808,12 @@ export async function stopSubagent(
   }
 }
 
-/** 管理员向子代理发送纠偏指令（运行中）或续跑指令（已结束）。 */
+/** 管理员向子代理发送回复（等待回复）、纠偏指令（运行中）或续跑指令（已结束）。 */
 export async function sendSubagentInstruction(
   subagentId: string,
   message: string,
   options?: { extraSteps?: number; isResume?: boolean },
-): Promise<{ mode: "steered" | "resumed"; state: string } | null> {
+): Promise<{ mode: "steered" | "resumed" | "replied"; state: string } | null> {
   try {
     const payload: ObjectValue = {
       subagent_id: subagentId,
@@ -821,11 +822,16 @@ export async function sendSubagentInstruction(
     if (options?.isResume && options.extraSteps !== undefined) {
       payload.extra_steps = options.extraSteps;
     }
-    const result = await post<{ mode: "steered" | "resumed"; state: string }>("/api/subagents/send", payload);
+    const result = await post<{ mode: "steered" | "resumed" | "replied"; state: string }>(
+      "/api/subagents/send",
+      payload,
+    );
     toast(
-      result.mode === "steered"
-        ? "纠偏指令已入队，将在子代理下一步生效"
-        : "子代理已按新指令继续运行",
+      result.mode === "replied"
+        ? "已回复子代理，正在原上下文继续执行"
+        : result.mode === "steered"
+          ? "纠偏指令已入队，将在子代理下一步生效"
+          : "子代理已按新指令继续运行",
       "success",
     );
     return result;

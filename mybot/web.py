@@ -29,6 +29,9 @@ from .image import CATEGORY_LABELS as IMAGE_CATEGORIES
 from .image import build_tools as image_tools
 from .image import preview_image
 from .mcp_tools import MCPManager
+from .memory import CATEGORY_LABELS as MEMORY_CATEGORIES
+from .memory import MemoryCategory, MemoryService, MemoryUnavailable
+from .memory import build_tools as memory_tools
 from .napcat import MediaReader, NapCatError, NapCatHub, action_coverage
 from .napcat import build_tools as napcat_tools
 from .napcat.tools import CATEGORY_LABELS as NAPCAT_CATEGORIES
@@ -36,6 +39,18 @@ from .registry import ToolRegistry
 from .runtime import AgentRuntime, SessionBusy
 from .settings import validate_subagent_timeout
 from .skills import CATEGORY_LABELS as SKILLS_CATEGORIES
+from .skills import (
+    SkillSource,
+    delete_learned_skill,
+    discover_skills,
+    list_deleted_learned_skills_with_history,
+    list_skill_versions,
+    read_skill_detail_for_web,
+    read_skill_version,
+    rollback_learned_skill,
+    save_learned_skill,
+    save_learned_skill_file_for_web,
+)
 from .skills import build_tools as skills_tools
 from .subagent import CATEGORY_LABELS as SUBAGENT_CATEGORIES
 from .subagent import (
@@ -85,6 +100,32 @@ class SaveFile(Model):
     content: str
     # None 表示只新建文件；同名文件已存在时返回冲突而不是覆盖。
     sha: str | None
+
+
+class SaveMemoryEntryRequest(Model):
+    scope_kind: Literal["group", "private"]
+    peer_id: str = Field(min_length=1, max_length=64)
+    id: str | None = Field(default=None, max_length=80)
+    raw: str | None = Field(default=None, max_length=80_000)
+    title: str | None = Field(default=None, max_length=160)
+    category: MemoryCategory | None = None
+    tags: list[str] | None = None
+    source_message_ids: list[str] | None = None
+    content: str | None = Field(default=None, max_length=60_000)
+    sha: str | None = None
+
+
+class SaveLearnedSkillRequest(Model):
+    name: str = Field(min_length=1, max_length=80)
+    content: str = Field(max_length=120_000)
+    file: str | None = Field(default=None, max_length=256)
+    sha: str | None = None
+    reason: str = Field(default="", max_length=300)
+
+
+class RollbackSkillRequest(Model):
+    name: str = Field(min_length=1, max_length=80)
+    version_id: str = Field(min_length=1, max_length=64)
 
 
 class CancelTurn(Model):
@@ -193,19 +234,38 @@ def create_app(config_path: Path, *, connect_mcp: bool = True) -> FastAPI:
     startup = store.settings.model_copy(deep=True)
     registry = ToolRegistry(lambda: store.settings)
     registry.describe_categories(NAPCAT_CATEGORIES)
+    registry.describe_categories(MEMORY_CATEGORIES)
     registry.describe_categories(IMAGE_CATEGORIES)
     registry.describe_categories(VIDEO_CATEGORIES)
     registry.describe_categories(WORKSPACE_CATEGORIES)
     registry.describe_categories(SKILLS_CATEGORIES)
     registry.describe_categories(SUBAGENT_CATEGORIES)
     registry.describe_categories(TIMER_CATEGORIES)
-    for tool in napcat_tools(startup.napcat):
-        registry.add(tool)
     hub = NapCatHub(startup.napcat)
     workspace_service = WorkspaceService(lambda: store.settings.workspace, config_root=store.root)
+
+    def _workspace_root_if_enabled() -> Path | None:
+        if not store.settings.workspace.enabled:
+            return None
+        try:
+            return workspace_service.workspace().root
+        except (WorkspaceUnavailable, OSError, ValueError):
+            return None
+
+    memory_service = MemoryService(
+        lambda: store.settings,
+        workspace_root_fn=_workspace_root_if_enabled,
+        config_root=store.root,
+    )
+    runtime = AgentRuntime(store, registry, hub)
+    runtime.memory = memory_service
+    runtime.workspace_root_fn = _workspace_root_if_enabled
+    for tool in napcat_tools(startup.napcat, on_sent=lambda msg: runtime._schedule_archive([msg])):
+        registry.add(tool)
+    for tool in memory_tools(memory_service):
+        registry.add(tool)
     for tool in workspace_tools(workspace_service):
         registry.add(tool)
-    runtime = AgentRuntime(store, registry, hub)
     runtime.provider_coordinator.sync_providers(store.settings.providers)
     runtime.read_workspace = workspace_service.read_file
     runtime.write_workspace = workspace_service.write_bytes
@@ -224,13 +284,15 @@ def create_app(config_path: Path, *, connect_mcp: bool = True) -> FastAPI:
         get_parent_cache_session_id=runtime.cache_session_id_for,
         provider_coordinator=runtime.provider_coordinator,
         workspace_inspector=workspace_service,
+        read_media=media.read_many,
+        workspace_root_fn=_workspace_root_if_enabled,
     )
     runtime.subagents = subagents
     for tool in image_tools(lambda: store.settings.image, startup.napcat, reader=media):
         registry.add(tool)
     for tool in video_tools(lambda: store.settings.video, startup.napcat, reader=media):
         registry.add(tool)
-    for tool in skills_tools(lambda: store):
+    for tool in skills_tools(lambda: store, workspace_root_fn=_workspace_root_if_enabled):
         registry.add(tool)
     for tool in subagent_tools(subagents):
         registry.add(tool)
@@ -300,6 +362,7 @@ def create_app(config_path: Path, *, connect_mcp: bool = True) -> FastAPI:
     app.state.registry = registry
     app.state.hub = hub
     app.state.workspace = workspace_service
+    app.state.memory = memory_service
     app.state.timers = timers
     app.state.subagents = subagents
     app.state.shutdown = None
@@ -367,6 +430,10 @@ def create_app(config_path: Path, *, connect_mcp: bool = True) -> FastAPI:
 
     @app.exception_handler(WorkspaceUnavailable)
     async def workspace_unavailable(_request: Request, error: WorkspaceUnavailable) -> JSONResponse:
+        return JSONResponse({"detail": str(error)}, status_code=503)
+
+    @app.exception_handler(MemoryUnavailable)
+    async def memory_unavailable(_request: Request, error: MemoryUnavailable) -> JSONResponse:
         return JSONResponse({"detail": str(error)}, status_code=503)
 
     @app.exception_handler(httpx.HTTPError)
@@ -492,6 +559,220 @@ def create_app(config_path: Path, *, connect_mcp: bool = True) -> FastAPI:
     @app.put("/api/files")
     async def write_file(request: SaveFile) -> JsonObject:
         return store.save_file(request.path, request.content, request.sha)
+
+    @app.get("/api/memory/scopes")
+    async def memory_scopes() -> JsonObject:
+        ok, reason = memory_service.is_available()
+        if not ok:
+            return {"available": False, "reason": reason, "scopes": []}
+        scopes = await asyncio.to_thread(
+            memory_service.list_scopes, list(store.settings.groups.keys())
+        )
+        return {"available": True, "reason": "", "scopes": [item for item in scopes]}
+
+    @app.get("/api/memory/entries")
+    async def memory_entries(
+        scope_kind: Literal["group", "private"],
+        peer_id: str = Query(min_length=1, max_length=64),
+        query: str = "",
+        category: str = "",
+        tag: str = "",
+        limit: int = Query(default=50, ge=1, le=100),
+        offset: int = Query(default=0, ge=0),
+    ) -> JsonObject:
+        tags = [tag] if tag.strip() else []
+        return await asyncio.to_thread(
+            memory_service.search_memories,
+            scope_kind,
+            peer_id,
+            query=query,
+            category=category or None,
+            tags=tags,
+            limit=limit,
+            offset=offset,
+        )
+
+    @app.get("/api/memory/entry")
+    async def memory_entry(
+        scope_kind: Literal["group", "private"],
+        peer_id: str = Query(min_length=1, max_length=64),
+        id: str = Query(min_length=1, max_length=80),
+    ) -> JsonObject:
+        return await asyncio.to_thread(memory_service.read_entry_for_web, scope_kind, peer_id, id)
+
+    @app.put("/api/memory/entry")
+    async def save_memory_entry(request: SaveMemoryEntryRequest) -> JsonObject:
+        if request.raw is not None:
+            entry_id = (request.id or "").strip()
+            if not entry_id:
+                raise ValueError("保存原始 Markdown 时必须提供记忆 id")
+            return await asyncio.to_thread(
+                memory_service.save_raw_markdown_for_web,
+                request.scope_kind,
+                request.peer_id,
+                entry_id=entry_id,
+                raw_content=request.raw,
+                expected_sha=request.sha,
+            )
+        result = await asyncio.to_thread(
+            memory_service.write_memory,
+            request.scope_kind,
+            request.peer_id,
+            entry_id=request.id,
+            title=request.title,
+            content=request.content,
+            category=request.category,
+            tags=request.tags,
+            source_message_ids=request.source_message_ids,
+            author="operator",
+            expected_sha=request.sha,
+            require_sha=True,
+            replace_source_ids=True,
+        )
+        saved_id = str(result["id"])
+        return await asyncio.to_thread(
+            memory_service.read_entry_for_web, request.scope_kind, request.peer_id, saved_id
+        )
+
+    @app.delete("/api/memory/entry")
+    async def delete_memory_entry(
+        scope_kind: Literal["group", "private"],
+        peer_id: str = Query(min_length=1, max_length=64),
+        id: str = Query(min_length=1, max_length=80),
+    ) -> JsonObject:
+        return await asyncio.to_thread(memory_service.delete_memory, scope_kind, peer_id, id)
+
+    def _require_workspace_root() -> Path:
+        ws_root = _workspace_root_if_enabled()
+        if ws_root is None:
+            raise WorkspaceUnavailable("尚未启用共享工作区，无法管理自建技能")
+        return ws_root
+
+    @app.get("/api/skills")
+    async def list_all_skills() -> JsonObject:
+        ws_root = _workspace_root_if_enabled()
+
+        def _collect() -> JsonObject:
+            catalog = discover_skills(store, workspace_root=ws_root)
+            items: list[JsonValue] = []
+            for s in catalog:
+                versions = (
+                    list_skill_versions(ws_root, s.name) if s.source == "learned" else []
+                )
+                items.append(
+                    {
+                        "name": s.name,
+                        "source": s.source,
+                        "description": s.description,
+                        "path": s.relative_path,
+                        "files": [f for f in s.files],
+                        "updated_at": round(s.updated_at, 3),
+                        "version_count": len(versions),
+                    }
+                )
+            deleted = list_deleted_learned_skills_with_history(store, ws_root)
+            return {
+                "workspace_enabled": ws_root is not None,
+                "skills": items,
+                "deleted_learned": [d for d in deleted],
+            }
+
+        return await asyncio.to_thread(_collect)
+
+    @app.get("/api/skills/detail")
+    async def skill_detail(
+        name: str = Query(min_length=1, max_length=80),
+        source: SkillSource | None = None,
+        file: str | None = None,
+    ) -> JsonObject:
+        ws_root = _workspace_root_if_enabled()
+        return await asyncio.to_thread(
+            read_skill_detail_for_web,
+            store,
+            ws_root,
+            name=name,
+            source=source,
+            file=file,
+        )
+
+    @app.put("/api/skills/learned")
+    async def save_learned_skill_api(request: SaveLearnedSkillRequest) -> JsonObject:
+        ws_root = _require_workspace_root()
+        sub_file = (request.file or "").strip()
+        if sub_file:
+            return await asyncio.to_thread(
+                save_learned_skill_file_for_web,
+                store,
+                ws_root,
+                name=request.name,
+                file=sub_file,
+                content=request.content,
+                expected_sha=request.sha,
+                reason=request.reason,
+                author="operator",
+            )
+        await asyncio.to_thread(
+            save_learned_skill,
+            store,
+            ws_root,
+            name=request.name,
+            description="",
+            instructions="",
+            reason=request.reason,
+            author="operator",
+            raw_override=request.content,
+            expected_sha=request.sha,
+            require_sha=True,
+        )
+        return await asyncio.to_thread(
+            read_skill_detail_for_web,
+            store,
+            ws_root,
+            name=request.name,
+            source="learned",
+        )
+
+    @app.delete("/api/skills/learned")
+    async def delete_learned_skill_api(
+        name: str = Query(min_length=1, max_length=80),
+        reason: str = "",
+    ) -> JsonObject:
+        ws_root = _require_workspace_root()
+        return await asyncio.to_thread(
+            delete_learned_skill,
+            store,
+            ws_root,
+            name=name,
+            reason=reason,
+            author="operator",
+        )
+
+    @app.get("/api/skills/versions")
+    async def skill_versions_api(name: str = Query(min_length=1, max_length=80)) -> JsonObject:
+        ws_root = _require_workspace_root()
+        versions = await asyncio.to_thread(list_skill_versions, ws_root, name)
+        return {"name": name, "versions": [v for v in versions]}
+
+    @app.get("/api/skills/version")
+    async def skill_version_content_api(
+        name: str = Query(min_length=1, max_length=80),
+        version_id: str = Query(min_length=1, max_length=64),
+        file: str | None = None,
+    ) -> JsonObject:
+        ws_root = _require_workspace_root()
+        return await asyncio.to_thread(read_skill_version, ws_root, name, version_id, file=file)
+
+    @app.post("/api/skills/rollback")
+    async def rollback_skill_api(request: RollbackSkillRequest) -> JsonObject:
+        ws_root = _require_workspace_root()
+        return await asyncio.to_thread(
+            rollback_learned_skill,
+            store,
+            ws_root,
+            name=request.name,
+            version_id=request.version_id,
+            author="operator",
+        )
 
     @app.get("/api/tools")
     async def tools(kind: Literal["group", "private"] = "group", peer_id: str = "") -> JsonObject:

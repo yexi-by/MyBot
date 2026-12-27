@@ -166,6 +166,7 @@ export type SubagentState =
   | "running"
   | "retrying"
   | "compacting"
+  | "waiting_input"
   | "completed"
   | "failed"
   | "cancelled";
@@ -213,6 +214,9 @@ export interface SubagentSummary {
   current_tool_started_at: number | null;
   last_tool: string;
   live_execution?: LiveExecution | null;
+  work_dir?: string;
+  artifacts?: string[];
+  waiting_question?: string;
   model: string;
   context: TurnContext;
   generated_ids: string[];
@@ -396,6 +400,106 @@ export interface Coverage {
   source_url: string;
   aliases: string;
   actions: CoverageAction[];
+}
+
+export type MemoryCategory = "fact" | "preference" | "event" | "project" | "person" | "general";
+
+export interface MemoryScopeSummary {
+  scope_kind: "group" | "private";
+  peer_id: string;
+  count: number;
+  updated_at: number;
+}
+
+export interface MemoryScopesEnvelope {
+  available: boolean;
+  reason: string;
+  scopes: MemoryScopeSummary[];
+}
+
+export interface MemoryEntrySummary {
+  id: string;
+  scope_kind: "group" | "private";
+  peer_id: string;
+  title: string;
+  category: MemoryCategory;
+  tags: string[];
+  created_at: string;
+  updated_at: string;
+  updated_ts: number;
+  source_message_ids: string[];
+  author: string;
+  snippet?: string;
+}
+
+export interface MemoryEntriesEnvelope {
+  scope_kind: "group" | "private";
+  peer_id: string;
+  items: MemoryEntrySummary[];
+  total: number;
+  next_offset: number | null;
+}
+
+export interface MemoryEntryDetail extends MemoryEntrySummary {
+  content: string;
+  raw: string;
+  sha: string;
+}
+
+export type SkillSource = "preset" | "learned";
+
+export interface SkillItem {
+  name: string;
+  source: SkillSource;
+  description: string;
+  path: string;
+  files: string[];
+  updated_at: number;
+  version_count: number;
+}
+
+export interface DeletedSkillItem {
+  name: string;
+  description: string;
+  version_count: number;
+  updated_at: number;
+  last_action: string;
+}
+
+export interface SkillsEnvelope {
+  workspace_enabled: boolean;
+  skills: SkillItem[];
+  deleted_learned: DeletedSkillItem[];
+}
+
+export interface SkillDetail {
+  name: string;
+  source: SkillSource;
+  description: string;
+  path: string;
+  file: string;
+  files: string[];
+  content: string;
+  sha: string;
+  updated_at: number;
+  version_count?: number;
+}
+
+export interface SkillVersionMeta {
+  version_id: string;
+  name: string;
+  description?: string;
+  action: string;
+  reason: string;
+  author: string;
+  created_at: number;
+  created_iso: string;
+  files: string[];
+}
+
+export interface SkillVersionContent extends SkillVersionMeta {
+  file: string;
+  content: string;
 }
 
 export function object(value: Json | undefined): ObjectValue {

@@ -47,7 +47,7 @@ import type { RuntimeEnvelope } from "../lib/types";
 import { useMediaQuery } from "../lib/ui";
 import { settingsSections } from "../routes";
 import type { SettingsSection } from "../routes";
-import { napcatSection, runtimeSection, serverSection } from "../schema/fields";
+import { memorySection, napcatSection, runtimeSection, serverSection } from "../schema/fields";
 import type { SectionDef } from "../schema/fields";
 import { napcatAddress } from "./Overview";
 import "../styles/providers-settings.css";
@@ -242,6 +242,7 @@ function RuntimeSettings({ runtime }: { runtime: RuntimeEnvelope | null }) {
           </div>
         }
       />
+      <ConfigSection def={memorySection} base={["memory"]} />
     </div>
   );
 }

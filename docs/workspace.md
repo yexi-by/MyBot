@@ -12,6 +12,8 @@ MyBot 采用单容器持久化共享工作区（`[workspace]`），为开放了 
   - `.scratch/`：`qq__save_media_to_workspace` 省略目标路径时的临时媒体落盘区。
   - `.outputs/`：命令输出超出 `output_limit` 时的完整日志溢出文件（自动保留最新 64 份或 256 MiB 以内）。
   - `.tmp/`：每次 `workspace__exec` 独占创建 `.tmp/exec-<id>` 作为 `TMPDIR`/`TMP`/`TEMP`，命令结束后自动清理，服务重启时也会清扫残留目录。
+  - `.memory/`：默认的长期记忆与本地历史消息索引目录（可通过 `[memory].root` 覆写到工作区外独立路径）；受内部边界保护，禁止经 `workspace__*` 文件或命令工具直接读写、搜索、删除或设为执行目录，且从「清空全部」清理操作中豁免。
+  - `.skill_history/` 与 `skills/`：模型自建技能及其历史版本快照目录；`.skill_history/` 同样受内部边界保护，且两者均从「清空全部」清理操作中豁免。
 
 ## 工具清单（`workspace` 分类）
 

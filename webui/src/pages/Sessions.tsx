@@ -173,7 +173,11 @@ function rowsOf(data: RuntimeEnvelope | null): Row[] {
 }
 
 const stateTone = (state: string): Tone =>
-  state === "running" ? "accent" : state === "compacting" || state === "retrying" ? "warning" : "neutral";
+  state === "running"
+    ? "accent"
+    : state === "compacting" || state === "retrying" || state === "waiting_input"
+      ? "warning"
+      : "neutral";
 
 /* ---------- 通用内联二次确认按钮（用于应急停止，减少模态打断） ---------- */
 
@@ -2992,6 +2996,7 @@ function SubagentComposerBar({
   onSubmitted: () => void;
 }) {
   const active = isSubagentActive(detail.state);
+  const waitingInput = detail.state === "waiting_input";
   const [message, setMessage] = useState("");
   const [extraStepsText, setExtraStepsText] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -3035,7 +3040,11 @@ function SubagentComposerBar({
   const modKey = modKeyLabel();
 
   return (
-    <div className="subagent-composer" role="region" aria-label={active ? "发送纠偏指令" : "续跑子代理"}>
+    <div
+      className="subagent-composer"
+      role="region"
+      aria-label={waitingInput ? "回复子代理" : active ? "发送纠偏指令" : "续跑子代理"}
+    >
       <div className="subagent-composer-inner">
         <textarea
           ref={textareaRef}
@@ -3044,11 +3053,13 @@ function SubagentComposerBar({
           value={message}
           disabled={submitting}
           placeholder={
-            active
-              ? "输入纠偏或补充要求，当前工具批结束后注入…"
-              : "输入续跑指令，保留原上下文继续执行…"
+            waitingInput
+              ? "输入补充信息或确认答复，子代理将在原上下文无缝续跑…"
+              : active
+                ? "输入纠偏或补充要求，当前工具批结束后注入…"
+                : "输入续跑指令，保留原上下文继续执行…"
           }
-          aria-label={active ? "纠偏指令" : "续跑指令"}
+          aria-label={waitingInput ? "回复子代理" : active ? "纠偏指令" : "续跑指令"}
           onChange={(event) => setMessage(event.target.value)}
           onKeyDown={(event) => {
             if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
@@ -3085,7 +3096,7 @@ function SubagentComposerBar({
             disabled={!message.trim()}
             onClick={() => void submit()}
           >
-            {active ? "发送纠偏" : "续跑"}
+            {waitingInput ? "回复并续跑" : active ? "发送纠偏" : "续跑"}
           </Button>
         </div>
       </div>
@@ -3229,8 +3240,13 @@ function SubagentView({
     Boolean(detail.last_request_error) &&
     (!detail.error || !detail.error.includes(detail.last_request_error ?? ""));
   const hasReport = Boolean(detail.report?.trim());
-  const hasAuxiliary = childrenSubagents.length > 0 || detail.generated_ids.length > 0;
-  const timelineMarker = `${detail.subagent_id}:${detail.version}:${detail.queued_steers.length}:${detail.live_execution?.execution_id ?? ""}:${detail.live_execution?.state ?? ""}`;
+  const artifacts = detail.artifacts ?? [];
+  const hasAuxiliary =
+    childrenSubagents.length > 0 ||
+    detail.generated_ids.length > 0 ||
+    Boolean(detail.work_dir) ||
+    artifacts.length > 0;
+  const timelineMarker = `${detail.subagent_id}:${detail.version}:${detail.queued_steers.length}:${detail.live_execution?.execution_id ?? ""}:${detail.live_execution?.state ?? ""}:${detail.waiting_question ?? ""}`;
 
   return (
     <div className="subagent-detail-shell">
@@ -3283,6 +3299,11 @@ function SubagentView({
           />
         }
       >
+        {detail.state === "waiting_input" && detail.waiting_question && (
+          <Banner tone="warning" icon={CircleAlert} title="子代理正在等待回复">
+            {detail.waiting_question}
+          </Banner>
+        )}
         {detail.error && (
           <Banner tone={detail.state === "failed" ? "danger" : "warning"} icon={CircleAlert}>
             {detail.error}
@@ -3346,6 +3367,24 @@ function SubagentView({
                     );
                   })}
                 </div>
+              </div>
+            )}
+            {detail.work_dir && (
+              <div className="subagent-aux-group">
+                <span className="tiny muted nowrap">工作目录</span>
+                <span className="chip mono">{detail.work_dir}</span>
+              </div>
+            )}
+            {artifacts.length > 0 && (
+              <div className="subagent-aux-group">
+                <span className="tiny muted nowrap">阶段产物</span>
+                <span className="chips">
+                  {artifacts.map((art) => (
+                    <span key={art} className="chip mono">
+                      {art}
+                    </span>
+                  ))}
+                </span>
               </div>
             )}
             {detail.generated_ids.length > 0 && (

@@ -19,6 +19,7 @@ import {
   formatSubagentSteps,
   isSubagentActive,
   isSubagentExecuting,
+  sendSubagentInstruction,
   sessionRoute,
   stopSubagent,
   subagentRoute,
@@ -43,7 +44,11 @@ interface SubagentTreeNode {
 const MAX_INDENT_LEVEL = 3;
 
 const stateTone = (state: string): Tone =>
-  state === "running" ? "accent" : state === "compacting" || state === "retrying" ? "warning" : "neutral";
+  state === "running"
+    ? "accent"
+    : state === "compacting" || state === "retrying" || state === "waiting_input"
+      ? "warning"
+      : "neutral";
 
 /** 按 parent_subagent_id 构建嵌套树；缺失父节点自动提升为根，并防御循环引用。 */
 function buildSubagentTrees(items: SubagentSummary[]): SubagentTreeNode[] {
@@ -247,6 +252,26 @@ function AsideSubagentCard({
   const currentToolLabel = item.current_tool
     ? toolTitles.get(item.current_tool) ?? item.current_tool
     : "";
+  const isWaitingInput = item.state === "waiting_input";
+  const [replyOpen, setReplyOpen] = useState(false);
+  const [replyText, setReplyText] = useState("");
+  const [replying, setReplying] = useState(false);
+
+  const submitQuickReply = async () => {
+    const trimmed = replyText.trim();
+    if (!trimmed || replying) return;
+    setReplying(true);
+    try {
+      const res = await sendSubagentInstruction(item.subagent_id, trimmed);
+      if (res) {
+        setReplyText("");
+        setReplyOpen(false);
+        onSubagentChanged?.();
+      }
+    } finally {
+      setReplying(false);
+    }
+  };
 
   return (
     <div
@@ -331,6 +356,11 @@ function AsideSubagentCard({
           {executing && item.timeout_notice_sent && <Badge tone="warning">超时提醒</Badge>}
           {executing && item.step_notice_sent && <Badge tone="warning">步数提醒</Badge>}
           {item.depth > 0 && <span className="aside-tag aside-depth-tag">L{item.depth}</span>}
+          {item.work_dir && (
+            <span className="aside-tag mono truncate" title={`工作目录：${item.work_dir}`}>
+              {item.work_dir}
+            </span>
+          )}
           {(consecRetries > 0 || retryCount > 0) && (
             <Badge tone="warning">
               {consecRetries > 0 ? `连试 ${consecRetries}` : `重试 ${retryCount}`}
@@ -373,6 +403,54 @@ function AsideSubagentCard({
           <span className="truncate">{currentToolLabel || "模型推理中"}</span>
         </div>
       ) : null}
+
+      {isWaitingInput && (
+        <div
+          className="aside-waiting-box"
+          onClick={(event) => event.stopPropagation()}
+        >
+          {item.waiting_question && (
+            <p className="aside-waiting-question tiny">{item.waiting_question}</p>
+          )}
+          {replyOpen ? (
+            <div className="aside-waiting-reply">
+              <input
+                className="input input-sm"
+                value={replyText}
+                disabled={replying}
+                placeholder="输入回复并恢复子代理…"
+                onChange={(event) => setReplyText(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                    event.preventDefault();
+                    void submitQuickReply();
+                  } else if (event.key === "Escape") {
+                    event.stopPropagation();
+                    setReplyOpen(false);
+                  }
+                }}
+              />
+              <Button
+                size="sm"
+                variant="primary"
+                loading={replying}
+                disabled={!replyText.trim()}
+                onClick={() => void submitQuickReply()}
+              >
+                回复
+              </Button>
+            </div>
+          ) : (
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => setReplyOpen(true)}
+            >
+              一键回复
+            </Button>
+          )}
+        </div>
+      )}
 
       {errorText && (
         <p className={"aside-sub-error tiny" + (item.state === "failed" ? " is-danger" : "")}>

@@ -66,7 +66,6 @@ REMOVED_SUMMARY_KEYS = {
     "check_in_seconds",
     "retained_bytes",
     "progress",
-    "artifacts",
 }
 
 
@@ -215,6 +214,7 @@ async def test_async_spawn_suspend_interrupt_by_at_and_auto_wake(tmp_path: Path)
             "subagent__list",
             "subagent__inspect",
             "subagent__send",
+            "subagent__notify_parent",
             "subagent__cancel",
         ]
         for t in defs:

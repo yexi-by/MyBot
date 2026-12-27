@@ -1,4 +1,5 @@
 import {
+  Brain,
   FileText,
   FolderOpen,
   LayoutDashboard,
@@ -38,7 +39,8 @@ export type Route =
       id: string;
     }
   | { page: "providers"; id: string }
-  | { page: "prompts"; path: string }
+  | { page: "prompts"; path: string; skill?: string; source?: "preset" | "learned" }
+  | { page: "memory"; kind: "group" | "private" | ""; peer: string; id: string }
   | { page: "tools"; view: "catalog" | "image" | "video" | "mcp" | "napcat"; id: string; tool: string }
   | { page: "workspace"; view: "overview" | "settings" }
   | { page: "settings"; section: SettingsSection }
@@ -72,8 +74,26 @@ export function parseRoute(location: string): Route {
     if (!second) return { page: "conversations", kind: null, id: "" };
   }
   if (head === "providers" && parts.length <= 2) return { page: "providers", id: decode(second) };
-  if (head === "prompts" && parts.length === 1)
-    return { page: "prompts", path: query.get("path") ?? "" };
+  if (head === "prompts" && parts.length === 1) {
+    const rawSource = query.get("source");
+    const source = rawSource === "learned" || rawSource === "preset" ? rawSource : undefined;
+    return {
+      page: "prompts",
+      path: query.get("path") ?? "",
+      skill: query.get("skill") ?? "",
+      source,
+    };
+  }
+  if (head === "memory" && parts.length === 1) {
+    const rawKind = query.get("kind");
+    const kind = rawKind === "group" || rawKind === "private" ? rawKind : "";
+    return {
+      page: "memory",
+      kind,
+      peer: query.get("peer") ?? "",
+      id: query.get("id") ?? "",
+    };
+  }
   if (head === "tools") {
     const tool = query.get("tool") ?? "";
     if (!second) return { page: "tools", view: "catalog", id: "", tool };
@@ -109,6 +129,7 @@ export const navItems: NavItem[] = [
   { path: "/conversations", label: "群与私聊", icon: MessagesSquare, page: "conversations" },
   { path: "/providers", label: "服务商", icon: Sparkles, page: "providers" },
   { path: "/prompts", label: "提示词", icon: FileText, page: "prompts" },
+  { path: "/memory", label: "长期记忆", icon: Brain, page: "memory" },
   { path: "/tools", label: "工具", icon: Wrench, page: "tools" },
   { path: "/workspace", label: "工作区", icon: FolderOpen, page: "workspace" },
   { path: "/settings", label: "设置", icon: Settings, page: "settings" },

@@ -2883,10 +2883,37 @@ button.save-danger:hover {
     display: none;
   }
 }
-.input.textarea {
+.input.textarea,
+.input.textarea-input {
   height: auto;
   min-height: 76px;
   padding: 8px 10px;
   line-height: 1.5;
   resize: vertical;
+}
+.aside-waiting-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+  padding: 8px;
+  border: 1px solid color-mix(in srgb, var(--warning) 40%, transparent);
+  border-radius: var(--r-sm);
+  background: var(--warning-soft);
+}
+.aside-waiting-question {
+  color: var(--text);
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.aside-waiting-reply {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.aside-waiting-reply > .input {
+  flex: 1;
+  height: 28px;
+  font-size: var(--fs-sm);
 }

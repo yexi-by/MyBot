@@ -343,6 +343,18 @@ class ToolRegistry:
             return False, "当前会话未启用"
         if tool.name.startswith("workspace__") and not self.settings().workspace.enabled:
             return False, "尚未启用共享工作区"
+        if tool.name.startswith("memory__"):
+            mem = self.settings().memory
+            if not mem.enabled:
+                return False, "尚未启用长期记忆"
+            if not mem.root.strip() and not self.settings().workspace.enabled:
+                return False, "尚未启用共享工作区且未配置独立记忆目录"
+        if tool.name == "qq__search_history":
+            mem = self.settings().memory
+            if not mem.enabled or not mem.archive_messages:
+                return False, "尚未启用本地历史消息归档检索"
+            if not mem.root.strip() and not self.settings().workspace.enabled:
+                return False, "尚未启用共享工作区且未配置独立记忆目录"
         if tool.name.startswith("image__"):
             image = self.settings().image
             if not image.enabled:

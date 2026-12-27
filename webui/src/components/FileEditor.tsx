@@ -59,60 +59,161 @@ interface CompareLine {
 }
 
 const MAX_DIFF_LINES = 1500;
+const MAX_LCS_CELLS = 1_500_000;
 
-function buildCompareLines(primary: string, other: string): {
-  lines: CompareLine[];
-  changedCount: number;
+function buildDiffPair(
+  localText: string,
+  externalText: string,
+): {
+  local: { lines: CompareLine[]; changedCount: number };
+  external: { lines: CompareLine[]; changedCount: number };
 } {
-  const a = primary ? primary.split("\n") : [];
-  const b = other ? other.split("\n") : [];
+  const a = localText ? localText.split("\n") : [];
+  const b = externalText ? externalText.split("\n") : [];
   if (a.length > MAX_DIFF_LINES || b.length > MAX_DIFF_LINES) {
     return {
-      lines: a.map((text, index) => ({ no: index + 1, text, changed: false })),
-      changedCount: 0,
+      local: {
+        lines: a.map((text, index) => ({ no: index + 1, text, changed: false })),
+        changedCount: 0,
+      },
+      external: {
+        lines: b.map((text, index) => ({ no: index + 1, text, changed: false })),
+        changedCount: 0,
+      },
     };
   }
-  const otherCounts = new Map<string, number>();
-  for (const line of b) otherCounts.set(line, (otherCounts.get(line) ?? 0) + 1);
-  let changedCount = 0;
-  const lines = a.map((text, index) => {
-    const remaining = otherCounts.get(text) ?? 0;
-    if (remaining > 0) {
-      otherCounts.set(text, remaining - 1);
-      return { no: index + 1, text, changed: false };
+
+  let prefix = 0;
+  const minLen = Math.min(a.length, b.length);
+  while (prefix < minLen && a[prefix] === b[prefix]) prefix++;
+
+  let suffix = 0;
+  while (
+    suffix < minLen - prefix &&
+    a[a.length - 1 - suffix] === b[b.length - 1 - suffix]
+  ) {
+    suffix++;
+  }
+
+  const aMatched = new Uint8Array(a.length);
+  const bMatched = new Uint8Array(b.length);
+  for (let i = 0; i < prefix; i++) {
+    aMatched[i] = 1;
+    bMatched[i] = 1;
+  }
+  for (let i = 0; i < suffix; i++) {
+    aMatched[a.length - 1 - i] = 1;
+    bMatched[b.length - 1 - i] = 1;
+  }
+
+  const m = a.length - prefix - suffix;
+  const n = b.length - prefix - suffix;
+  if (m > 0 && n > 0) {
+    if (m * n <= MAX_LCS_CELLS) {
+      const cols = n + 1;
+      const dp = new Int32Array((m + 1) * cols);
+      for (let i = m - 1; i >= 0; i--) {
+        const ai = a[prefix + i];
+        const row = i * cols;
+        const nextRow = (i + 1) * cols;
+        for (let j = n - 1; j >= 0; j--) {
+          if (ai === b[prefix + j]) {
+            dp[row + j] = dp[nextRow + j + 1] + 1;
+          } else {
+            const down = dp[nextRow + j];
+            const right = dp[row + j + 1];
+            dp[row + j] = down >= right ? down : right;
+          }
+        }
+      }
+      let i = 0;
+      let j = 0;
+      while (i < m && j < n) {
+        if (a[prefix + i] === b[prefix + j]) {
+          aMatched[prefix + i] = 1;
+          bMatched[prefix + j] = 1;
+          i++;
+          j++;
+        } else if (dp[(i + 1) * cols + j] >= dp[i * cols + j + 1]) {
+          i++;
+        } else {
+          j++;
+        }
+      }
+    } else {
+      const bCounts = new Map<string, number>();
+      for (let j = 0; j < n; j++) {
+        const line = b[prefix + j];
+        bCounts.set(line, (bCounts.get(line) ?? 0) + 1);
+      }
+      for (let i = 0; i < m; i++) {
+        const line = a[prefix + i];
+        const rem = bCounts.get(line) ?? 0;
+        if (rem > 0) {
+          bCounts.set(line, rem - 1);
+          aMatched[prefix + i] = 1;
+        }
+      }
+      const aCounts = new Map<string, number>();
+      for (let i = 0; i < m; i++) {
+        const line = a[prefix + i];
+        aCounts.set(line, (aCounts.get(line) ?? 0) + 1);
+      }
+      for (let j = 0; j < n; j++) {
+        const line = b[prefix + j];
+        const rem = aCounts.get(line) ?? 0;
+        if (rem > 0) {
+          aCounts.set(line, rem - 1);
+          bMatched[prefix + j] = 1;
+        }
+      }
     }
-    changedCount++;
-    return { no: index + 1, text, changed: true };
+  }
+
+  let localChanged = 0;
+  const localLines = a.map((text, index) => {
+    const changed = aMatched[index] === 0;
+    if (changed) localChanged++;
+    return { no: index + 1, text, changed };
   });
-  return { lines, changedCount };
+  let externalChanged = 0;
+  const externalLines = b.map((text, index) => {
+    const changed = bMatched[index] === 0;
+    if (changed) externalChanged++;
+    return { no: index + 1, text, changed };
+  });
+  return {
+    local: { lines: localLines, changedCount: localChanged },
+    external: { lines: externalLines, changedCount: externalChanged },
+  };
 }
 
-function ConflictCompare({
+export function ConflictCompare({
   localContent,
   externalContent,
+  localLabel = "本地内容",
+  externalLabel = "外部最新",
 }: {
   localContent: string;
   externalContent: string;
+  localLabel?: string;
+  externalLabel?: string;
 }) {
-  const local = useMemo(
-    () => buildCompareLines(localContent, externalContent),
+  const { local, external } = useMemo(
+    () => buildDiffPair(localContent, externalContent),
     [localContent, externalContent],
-  );
-  const external = useMemo(
-    () => buildCompareLines(externalContent, localContent),
-    [externalContent, localContent],
   );
 
   return (
     <div className="conflict-compare">
-      <section className="conflict-pane is-local" aria-label="本地内容">
+      <section className="conflict-pane is-local" aria-label={localLabel}>
         <header className="conflict-pane-head">
-          <span className="conflict-pane-title">本地内容</span>
+          <span className="conflict-pane-title">{localLabel}</span>
           <span className="conflict-pane-meta num">
             {formatNumber(local.lines.length)} 行 · {formatNumber(localContent.length)} 字符
             {local.changedCount > 0 ? ` · ${formatNumber(local.changedCount)} 行差异` : ""}
           </span>
-          <CopyButton text={localContent} label="复制本地内容" size="sm" />
+          <CopyButton text={localContent} label={"复制" + localLabel} size="sm" />
         </header>
         <div className="conflict-pane-body mono">
           {local.lines.length ? (
@@ -130,14 +231,14 @@ function ConflictCompare({
           )}
         </div>
       </section>
-      <section className="conflict-pane is-external" aria-label="外部最新内容">
+      <section className="conflict-pane is-external" aria-label={externalLabel}>
         <header className="conflict-pane-head">
-          <span className="conflict-pane-title">外部最新</span>
+          <span className="conflict-pane-title">{externalLabel}</span>
           <span className="conflict-pane-meta num">
             {formatNumber(external.lines.length)} 行 · {formatNumber(externalContent.length)} 字符
             {external.changedCount > 0 ? ` · ${formatNumber(external.changedCount)} 行差异` : ""}
           </span>
-          <CopyButton text={externalContent} label="复制外部内容" size="sm" />
+          <CopyButton text={externalContent} label={"复制" + externalLabel} size="sm" />
         </header>
         <div className="conflict-pane-body mono">
           {external.lines.length ? (

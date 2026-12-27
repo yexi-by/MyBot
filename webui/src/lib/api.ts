@@ -207,6 +207,7 @@ export const post = <T>(url: string, body: Json = {}) =>
   request<T>(url, { method: "POST", body: JSON.stringify(body) });
 export const put = <T>(url: string, body: Json) =>
   request<T>(url, { method: "PUT", body: JSON.stringify(body) });
+export const del = <T>(url: string) => request<T>(url, { method: "DELETE" });
 
 export interface WorkspaceFilesQuery {
   path?: string;

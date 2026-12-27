@@ -320,6 +320,39 @@ export function TextInput({
   );
 }
 
+export function TextareaInput({
+  id,
+  value,
+  onChange,
+  placeholder,
+  nullable = false,
+  invalid = false,
+  rows = 3,
+}: {
+  id: string;
+  value: Json | undefined;
+  onChange: (value: Json) => void;
+  placeholder?: string;
+  nullable?: boolean;
+  invalid?: boolean;
+  rows?: number;
+}) {
+  return (
+    <textarea
+      id={id}
+      className="input textarea-input"
+      rows={rows}
+      value={typeof value === "string" ? value : ""}
+      placeholder={placeholder}
+      aria-invalid={invalid || undefined}
+      autoComplete="off"
+      onChange={(event) =>
+        onChange(nullable && !event.target.value ? null : event.target.value)
+      }
+    />
+  );
+}
+
 function randomSecret() {
   const bytes = crypto.getRandomValues(new Uint8Array(32));
   return btoa(String.fromCharCode(...bytes))
@@ -1787,11 +1820,13 @@ export function ChecksInput({
   value,
   onChange,
   options,
+  nullable = false,
 }: {
   id: string;
   value: Json | undefined;
   onChange: (value: Json) => void;
   options: Option[];
+  nullable?: boolean;
 }) {
   const selected = new Set(Array.isArray(value) ? value.map(String) : []);
   return (
@@ -1808,11 +1843,10 @@ export function ChecksInput({
               const next = new Set(selected);
               if (on) next.delete(option.value);
               else next.add(option.value);
-              onChange(
-                options
-                  .map((item) => item.value)
-                  .filter((item) => next.has(item)),
-              );
+              const ordered = options
+                .map((item) => item.value)
+                .filter((item) => next.has(item));
+              onChange(nullable && ordered.length === 0 ? null : ordered);
             }}
           >
             {on && <Check size={14} aria-hidden="true" />}
@@ -2270,6 +2304,7 @@ export function ConfigField({
           value={value}
           onChange={update}
           options={def.options ?? []}
+          nullable={def.nullable}
         />,
       );
     case "map":
@@ -2318,6 +2353,17 @@ export function ConfigField({
         />,
       );
     }
+    case "textarea":
+      return shell(
+        <TextareaInput
+          id={id}
+          value={value}
+          onChange={update}
+          placeholder={def.placeholder}
+          nullable={def.nullable}
+          invalid={!!error}
+        />,
+      );
     default:
       return shell(
         <TextInput

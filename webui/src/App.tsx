@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { Suspense, lazy, useEffect, useState } from "react";
 import { CircleAlert, KeyRound, LogOut, Menu, Monitor, Moon, Search, Settings, Sun, X } from "lucide-react";
 import { CommandPalette } from "./components/CommandPalette";
 import { GlobalDialog, Toasts } from "./components/Overlays";
@@ -32,6 +32,8 @@ import { ToolsPage } from "./pages/Tools";
 import { WorkspacePage } from "./pages/Workspace";
 import { navItems, parseRoute } from "./routes";
 import type { Route } from "./routes";
+
+const MemoryPage = lazy(() => import("./pages/Memory"));
 
 function isTyping(target: EventTarget | null) {
   return (
@@ -450,7 +452,25 @@ function Page({ route }: { route: Route }) {
     case "providers":
       return <ProvidersPage id={route.id} />;
     case "prompts":
-      return <PromptsPage path={route.path} />;
+      return (
+        <PromptsPage
+          path={route.path}
+          skill={route.skill}
+          skillSource={route.source}
+        />
+      );
+    case "memory":
+      return (
+        <Suspense
+          fallback={
+            <div className="page-center">
+              <Spinner label="正在加载长期记忆…" />
+            </div>
+          }
+        >
+          <MemoryPage kind={route.kind} peer={route.peer} id={route.id} />
+        </Suspense>
+      );
     case "tools":
       return <ToolsPage route={route} />;
     case "workspace":

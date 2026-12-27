@@ -18,10 +18,11 @@ from ..contracts import (
     Model,
     NapCatConnection,
 )
-from ..providers import ModelSession
+from ..providers import MediaInput, ModelSession
 from ..session_view import project
 from ..settings import ReasoningEffort, validate_subagent_timeout
 from ..spill import OutputSpillStore
+from ..workspace.storage import check_relative_path, reject_protected_internal
 
 CATEGORY_LABELS = {"subagent": "子任务委派"}
 DEFAULT_MAX_STEPS, MIN_MAX_STEPS, MAX_MAX_STEPS = 80, 0, 10_000
@@ -32,21 +33,50 @@ MAX_PARALLEL_READ_TOOLS = 16
 REPEAT_BLOCK_THRESHOLD = 10
 DEFAULT_REPORT_LIMIT, MAX_REPORT_LIMIT = 32_000, 128_000
 MAX_INSPECT_ENTRY_CHARS, MAX_INSPECT_TOTAL_CHARS = 12_000, 64_000
+MAX_REPLY_CHAIN_DEPTH = 3
+MAX_RECENT_RESUMABLE_IN_ACTIONS = 5
 
 SubagentState = Literal[
-    "queued", "running", "retrying", "compacting",
+    "queued", "running", "retrying", "compacting", "waiting_input",
     "completed", "failed", "cancelled",
 ]
 SteerSource = Literal["main_agent", "operator", "subagent"]
 CancelSource = Literal["main_agent", "operator", "subagent", "system"]
 EXECUTING_STATES = frozenset({"running", "retrying", "compacting"})
-LIVE_STATES = frozenset({"queued", "running", "retrying", "compacting"})
+LIVE_STATES = frozenset({"queued", "running", "retrying", "compacting", "waiting_input"})
 _EVENT_LABELS = {
     "completed": "已完成",
     "step_limit": "已达步数阈值（仍在运行）",
     "timeout": "已超时限阈值（仍在运行）",
+    "progress": "阶段进展汇报",
+    "need_input": "请求补充信息（已暂停等待回复）",
     "failed": "运行失败",
 }
+
+
+def _clean_rel_path(value: str, *, allow_empty: bool = False) -> str:
+    cleaned = check_relative_path(value.strip().rstrip("/"), allow_empty=allow_empty)
+    if cleaned:
+        reject_protected_internal(cleaned)
+    return cleaned
+
+
+def _clean_rel_paths(values: list[str]) -> list[str]:
+    result: list[str] = []
+    for raw in values:
+        item = _clean_rel_path(raw)
+        if item not in result:
+            result.append(item)
+    return result
+
+
+def _clean_id_list(values: list[str]) -> list[str]:
+    result: list[str] = []
+    for raw in values:
+        item = raw.strip()
+        if item and item not in result:
+            result.append(item)
+    return result
 
 
 class SubagentNotFound(LookupError):
@@ -61,6 +91,30 @@ class SpawnSubagentInput(Model):
     task: str = Field(min_length=1, max_length=20_000, description="任务目标、输入与产出要求")
     title: str = Field(default="", max_length=80, description="简短标题；留空从 task 截取")
     context_hint: str = Field(default="", max_length=8_000, description="补充背景（可选）")
+    work_dir: str = Field(
+        default="",
+        max_length=256,
+        description="关联的工作区项目子目录相对路径（可选，便于后续任务续跑定位）",
+    )
+    message_ids: list[str] = Field(
+        default_factory=list,
+        max_length=20,
+        description="无损交接的当前会话原始消息 ID 列表（可选）",
+    )
+    include_reply_chain: bool = Field(
+        default=True,
+        description="是否自动沿 reply 消息段回溯展开被引用消息链（最多 3 层）",
+    )
+    workspace_paths: list[str] = Field(
+        default_factory=list,
+        max_length=20,
+        description="关联的工作区文件或目录相对路径列表（可选）",
+    )
+    generated_ids: list[str] = Field(
+        default_factory=list,
+        max_length=12,
+        description="需要同步给子代理的会话生成媒体 ID 列表（可选）",
+    )
     reasoning_effort: ReasoningEffort | None = Field(default=None, description="思考等级覆盖")
     max_steps: int | None = Field(
         default=None,
@@ -80,6 +134,21 @@ class SpawnSubagentInput(Model):
     def _check_timeout(cls, value: float | None) -> float | None:
         return None if value is None else validate_subagent_timeout(value)
 
+    @field_validator("work_dir")
+    @classmethod
+    def _check_work_dir(cls, value: str) -> str:
+        return _clean_rel_path(value, allow_empty=True)
+
+    @field_validator("workspace_paths")
+    @classmethod
+    def _check_workspace_paths(cls, value: list[str]) -> list[str]:
+        return _clean_rel_paths(value)
+
+    @field_validator("message_ids", "generated_ids")
+    @classmethod
+    def _check_ids(cls, value: list[str]) -> list[str]:
+        return _clean_id_list(value)
+
 
 class ListSubagentsInput(Model):
     include_finished: bool = Field(default=True, description="是否包含近期已结束的子代理")
@@ -96,7 +165,26 @@ class InspectSubagentInput(Model):
 
 class SendSubagentInput(Model):
     subagent_id: str = Field(min_length=1, max_length=64, description="目标子代理 ID")
-    message: str = Field(min_length=1, max_length=12_000, description="消息或续跑指令")
+    message: str = Field(min_length=1, max_length=12_000, description="消息、答复或续跑指令")
+    message_ids: list[str] = Field(
+        default_factory=list,
+        max_length=20,
+        description="附带无损交接的当前会话原始消息 ID 列表（可选）",
+    )
+    include_reply_chain: bool = Field(
+        default=True,
+        description="是否自动沿 reply 消息段展开被引用消息链（最多 3 层）",
+    )
+    workspace_paths: list[str] = Field(
+        default_factory=list,
+        max_length=20,
+        description="附带关联的工作区文件或目录相对路径列表（可选）",
+    )
+    generated_ids: list[str] = Field(
+        default_factory=list,
+        max_length=12,
+        description="附带同步给子代理的会话生成媒体 ID 列表（可选）",
+    )
     extra_steps: int | None = Field(
         default=None,
         ge=MIN_MAX_STEPS,
@@ -114,6 +202,38 @@ class SendSubagentInput(Model):
     @classmethod
     def _check_timeout(cls, value: float | None) -> float | None:
         return None if value is None else validate_subagent_timeout(value)
+
+    @field_validator("workspace_paths")
+    @classmethod
+    def _check_workspace_paths(cls, value: list[str]) -> list[str]:
+        return _clean_rel_paths(value)
+
+    @field_validator("message_ids", "generated_ids")
+    @classmethod
+    def _check_ids(cls, value: list[str]) -> list[str]:
+        return _clean_id_list(value)
+
+
+class NotifyParentInput(Model):
+    message: str = Field(
+        min_length=1,
+        max_length=12_000,
+        description="向父代理汇报的阶段进展、成果说明或需要澄清的问题",
+    )
+    wait_for_reply: bool = Field(
+        default=False,
+        description="true 挂起等待父代理通过 subagent__send 回复后原上下文续跑；false 非阻塞汇报并继续执行",
+    )
+    artifacts: list[str] = Field(
+        default_factory=list,
+        max_length=20,
+        description="阶段性产出的工作区相对路径列表（可选）",
+    )
+
+    @field_validator("artifacts")
+    @classmethod
+    def _check_artifacts(cls, value: list[str]) -> list[str]:
+        return _clean_rel_paths(value)
 
 
 class CancelSubagentInput(Model):
@@ -201,6 +321,20 @@ class SubagentRecord:
     parent_subagent_id: str = ""
     depth: int = 0
     reasoning_effort: ReasoningEffort | None = None
+    work_dir: str = ""
+    artifacts: list[str] = field(default_factory=list)
+    handoff_messages: list[JsonObject] = field(default_factory=list)
+    handoff_workspace_paths: list[str] = field(default_factory=list)
+    handoff_media: list[MediaInput] = field(default_factory=list)
+    handoff_generated: list[GeneratedMedia] = field(default_factory=list)
+    generated_media: OrderedDict[str, GeneratedMedia] = field(default_factory=OrderedDict)
+    pending_handoff_media: deque[list[MediaInput]] = field(default_factory=deque)
+    pending_handoff_generated: deque[GeneratedMedia] = field(default_factory=deque)
+    waiting_question: str = ""
+    wait_for_reply_requested: bool = False
+    in_open_turn: bool = False
+    paused_at: float | None = None
+    learned_skills_snapshot: tuple[tuple[str, str], ...] | None = None
     spill_store: OutputSpillStore = field(default_factory=OutputSpillStore)
     read_workspace: Callable[[str], Awaitable[bytes]] | None = None
     write_workspace: Callable[..., Awaitable[None]] | None = None
@@ -242,10 +376,15 @@ class SubagentRecord:
         return ts
 
     def elapsed(self, now: float | None = None) -> float:
-        if self.state == "queued" and self.total_steps == 0:
+        if self.state == "queued" and not self.in_open_turn:
             return 0.0
         ref = time.time() if now is None else now
-        end = self.finished_at if (not self.executing and self.finished_at is not None) else ref
+        if self.state in ("waiting_input", "queued") and self.paused_at is not None:
+            end = self.paused_at
+        elif not self.executing and self.finished_at is not None:
+            end = self.finished_at
+        else:
+            end = ref
         return round(max(0.0, end - self.started_at), 1)
 
     def idle_seconds(self, now: float | None = None) -> float:
@@ -270,6 +409,9 @@ class SubagentRecord:
             "timeout_notice_sent": self.timeout_notice_sent,
             "current_tool": self.current_tool, "current_tool_started_at": self.current_tool_started_at,
             "last_tool": self.last_tool, "live_execution": live_execution,
+            "work_dir": self.work_dir,
+            "artifacts": [p for p in self.artifacts],
+            "waiting_question": self.waiting_question,
             "model": m.settings.model if m else "", "context": m.context_state if m else {},
             "generated_ids": list(self.generated_ids), "pending_steers": len(self.inbox),
             "retry_count": self.retry_count, "consecutive_retries": self.consecutive_retries,
@@ -284,6 +426,14 @@ class SubagentRecord:
         }
         if self.parent_subagent_id:
             out["parent_subagent_id"], out["depth"] = self.parent_subagent_id, self.depth
+        if self.work_dir:
+            out["work_dir"] = self.work_dir
+        if self.artifacts:
+            out["artifacts"] = [p for p in self.artifacts[:10]]
+        if self.waiting_question:
+            out["waiting_question"] = _clip(self.waiting_question, 300)
+        if not self.active and self.model is not None:
+            out["can_resume"] = True
         if self.current_tool:
             out["current_tool"] = self.current_tool
         elif self.last_tool:
@@ -324,6 +474,7 @@ def format_wakeup(
     event_type: str,
     *,
     live_execution: JsonObject | None = None,
+    body: str = "",
 ) -> str:
     limit_txt = "∞" if record.max_steps == 0 else str(record.max_steps)
     meta = [
@@ -331,6 +482,8 @@ def format_wakeup(
         f"步数：{record.steps}/{limit_txt}（累计 {record.total_steps}）",
         f"耗时：{record.elapsed()} 秒",
     ]
+    if record.work_dir:
+        meta.append(f"工作目录：{record.work_dir}")
     if event_type in ("step_limit", "timeout"):
         if event_type == "timeout" and record.timeout_seconds > 0:
             meta.append(f"时限阈值：{_fmt_seconds(record.timeout_seconds)} 秒")
@@ -348,6 +501,8 @@ def format_wakeup(
         meta.append(f"父任务：{record.parent_subagent_id}")
     if record.retry_count > 0:
         meta.append(f"重试：{record.retry_count} 次")
+    if record.artifacts:
+        meta.append("产物：" + "、".join(record.artifacts[:10]))
     if record.generated_ids:
         meta.append("生成媒体：" + "、".join(record.generated_ids))
     lines = [
@@ -366,19 +521,28 @@ def format_wakeup(
             "请按需调用 subagent__inspect 检查进展、subagent__send 纠偏或重设下次提醒（可传 extra_steps / timeout_seconds，0=关闭）、"
             "subagent__cancel 终止任务；若确认健康运行可无需操作，等待完成回执。"
         )
+    elif event_type == "progress":
+        lines.append("说明：阶段进展汇报（子代理仍在后台继续执行）。")
+    elif event_type == "need_input":
+        lines.append(
+            "说明：子代理已暂停执行并释放并发槽位（状态 waiting_input），正在等待你的答复。"
+            f'请通过 subagent__send(subagent_id="{record.id}", message=...) 回复补充信息（也可附带 message_ids / workspace_paths），子代理将在原上下文无缝续跑。'
+        )
     elif event_type == "failed":
         lines.append(f"原因：{record.error or '未知错误'}")
         if record.last_request_error and record.last_request_error not in record.error:
             lines.append(f"最近模型错误：{record.last_request_error}")
-    if report := record.report.strip():
-        if len(report) > DEFAULT_REPORT_LIMIT:
-            lines.append(f"汇报内容：\n{report[:DEFAULT_REPORT_LIMIT]}")
+    text_body = body.strip() if body.strip() else record.report.strip()
+    if text_body:
+        heading = "提问/补充请求" if event_type == "need_input" else "汇报内容"
+        if len(text_body) > DEFAULT_REPORT_LIMIT:
+            lines.append(f"{heading}：\n{text_body[:DEFAULT_REPORT_LIMIT]}")
             lines.append(
-                f"[共 {len(report)} 字，已显示前 {DEFAULT_REPORT_LIMIT} 字；"
+                f"[共 {len(text_body)} 字，已显示前 {DEFAULT_REPORT_LIMIT} 字；"
                 f'后续请调用 subagent__inspect(subagent_id="{record.id}", report_offset={DEFAULT_REPORT_LIMIT})]'
             )
         else:
-            lines.append(f"汇报内容：\n{report}")
+            lines.append(f"{heading}：\n{text_body}")
     elif event_type == "completed":
         lines.append("汇报内容：（未输出正文报告）")
     return "\n".join(lines)

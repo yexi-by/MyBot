@@ -1643,7 +1643,9 @@ function ActiveSubagentsCard({
               const route = subagentRoute(item.scope_key, item.subagent_id);
               const scopeTitle = scopeLabel(item.scope_key, groups);
               const dotClass = active
-                ? item.state === "retrying" || item.state === "compacting"
+                ? item.state === "retrying" ||
+                  item.state === "compacting" ||
+                  item.state === "waiting_input"
                   ? "is-warning has-pulse"
                   : "is-busy has-pulse"
                 : st.tone === "success"

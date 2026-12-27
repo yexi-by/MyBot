@@ -50,6 +50,7 @@ const subagentStates: Record<string, Label> = {
   running: { text: "运行中", tone: "accent" },
   retrying: { text: "重试中", tone: "warning" },
   compacting: { text: "压缩中", tone: "warning" },
+  waiting_input: { text: "等待回复", tone: "warning" },
   completed: { text: "已完成", tone: "success" },
   failed: { text: "失败", tone: "danger" },
   cancelled: { text: "已停止", tone: "neutral" },

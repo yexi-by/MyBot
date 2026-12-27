@@ -4,6 +4,7 @@ import type { Json, ObjectValue, Path } from "../lib/types";
 
 export type FieldType =
   | "text"
+  | "textarea"
   | "secret"
   | "number"
   | "duration"
@@ -702,8 +703,16 @@ const ownSubagentModelOff = (config: ObjectValue, base: Path) =>
 export const subagentSection: SectionDef = {
   id: "subagent",
   title: "子代理调度",
-  tooltip: "控制该会话后台子代理的并发额度、嵌套深度与默认提醒预算，保存后立即生效。",
+  tooltip: "控制该会话后台子代理的能力说明、并发额度、嵌套深度与默认提醒预算，保存后立即生效。",
   fields: [
+    {
+      key: "capability_note",
+      label: "能力说明",
+      type: "textarea",
+      defaultValue: "",
+      placeholder: "例如：独立工程模型，擅长架构设计、多文件编程、脚本排错与自动化测试；输入支持文本与图片。",
+      tooltip: "静态注入主会话系统提示，让主代理准确了解后台子代理的工程强项、工具专长与边界，不影响前缀缓存。",
+    },
     {
       key: "max_active",
       label: "单会话并行子代理上限",
@@ -757,13 +766,21 @@ export const subagentSection: SectionDef = {
       summary: "仅提醒，开启须≥30秒",
       tooltip: "派发子代理未显式指定 timeout_seconds 时的提醒阈值（默认 30 分钟），到达后仅提醒主控而不终止。",
     },
+    {
+      key: "inherit_session_fallbacks",
+      label: "追加主会话回落链",
+      type: "toggle",
+      advanced: true,
+      defaultValue: false,
+      tooltip: "配置了独立子代理模型后，是否在子代理专属回落链耗尽时继续回落到主会话的备用模型（默认关闭，避免工程子代理落回聊天模型）。",
+    },
   ],
 };
 
 export const subagentModelSection: SectionDef = {
   id: "subagent-model",
   title: "子代理模型",
-  tooltip: "可选为后台子代理单独指定模型与思考等级；留空则沿用当前会话模型。",
+  tooltip: "可选为后台子代理单独指定模型、思考等级与输入模态；留空则沿用当前会话模型。",
   fields: [
     {
       key: "provider",
@@ -784,6 +801,22 @@ export const subagentModelSection: SectionDef = {
       defaultValue: 400_000,
       presets: contextTokenPresets,
       tooltip: "子代理独立上下文长度预算，按当前会话上下文触发阈值自动轮内压缩（默认 400K）。",
+      hidden: ownSubagentModelOff,
+    },
+    {
+      key: "modalities",
+      label: "支持的输入类型",
+      type: "checks",
+      nullable: true,
+      options: [
+        { value: "text", label: "文本" },
+        { value: "image", label: "图片" },
+        { value: "audio", label: "音频" },
+        { value: "video", label: "视频" },
+        { value: "file", label: "文件" },
+      ],
+      summary: "全部不勾选则继承主会话设置",
+      tooltip: "按子代理模型真实支持的输入模态勾选；全部取消勾选将继承当前主会话的输入类型设置。",
       hidden: ownSubagentModelOff,
     },
   ],
@@ -1310,6 +1343,68 @@ export const workspaceSection: SectionDef = {
   ],
 };
 
+export const memorySection: SectionDef = {
+  id: "memory",
+  title: "长期记忆与历史归档",
+  tooltip: "按群聊与私聊隔离的持久化记忆与本地聊天记录归档设置，保存后立即生效。",
+  fields: [
+    {
+      key: "enabled",
+      label: "启用长期记忆",
+      type: "toggle",
+      defaultValue: true,
+      tooltip: "允许各已授权会话按群/私聊隔离读写持久化长期记忆与本地历史归档。",
+    },
+    {
+      key: "root",
+      label: "独立记忆目录",
+      type: "text",
+      defaultValue: "",
+      placeholder: "留空则存入 <工作区>/.memory",
+      tooltip: "可选配置工作区外的独立目录路径；多群开启命令执行且互不信任时可实现 OS 级物理隔离。",
+    },
+    {
+      key: "archive_messages",
+      label: "归档本地聊天记录",
+      type: "toggle",
+      defaultValue: true,
+      tooltip: "旁路归档已启用会话的收发纯文本与媒体摘要（不存原始 base64），用于关键词与时间范围检索。",
+    },
+    {
+      key: "archive_max_days",
+      label: "归档保留天数",
+      type: "number",
+      min: 1,
+      max: 3650,
+      integer: true,
+      unit: "天",
+      advanced: true,
+      defaultValue: 180,
+    },
+    {
+      key: "archive_max_bytes",
+      label: "索引库容量上限",
+      type: "bytes",
+      bytes: "decimal",
+      min: 1_000_000,
+      integer: true,
+      advanced: true,
+      defaultValue: 500_000_000,
+    },
+    {
+      key: "max_entries_per_scope",
+      label: "单会话记忆上限",
+      type: "number",
+      min: 10,
+      max: 50_000,
+      integer: true,
+      unit: "条",
+      advanced: true,
+      defaultValue: 2000,
+    },
+  ],
+};
+
 export function defaultPolicy(): ObjectValue {
   return {
     categories: {
@@ -1357,6 +1452,8 @@ export function defaultContext(): ObjectValue {
 }
 export function defaultSubagent(): ObjectValue {
   return {
+    capability_note: "",
+    inherit_session_fallbacks: false,
     max_active: 8,
     max_depth: 2,
     default_max_steps: 80,
@@ -1438,6 +1535,7 @@ export function fieldInstances(config: ObjectValue, includeHidden = false): Fiel
     });
   add(napcatSection, ["napcat"], "/settings/napcat");
   add(runtimeSection, ["runtime"], "/settings/runtime");
+  add(memorySection, ["memory"], "/settings/runtime");
   add(serverSection, ["server"], "/settings/server");
   add(workspaceSection, ["workspace"], "/workspace/settings");
   add(imageConnectionSection, ["image"], "/tools/image");
@@ -1482,6 +1580,7 @@ export function routeForPath(path: Path): string {
   if (head === "video") return "/tools/video";
   if (head === "mcp" && id !== undefined) return "/tools/mcp/" + enc(String(id));
   if (head === "workspace") return "/workspace/settings";
+  if (head === "memory") return "/settings/runtime";
   if (head === "napcat") return "/settings/napcat";
   if (head === "runtime") return "/settings/runtime";
   if (head === "server") return "/settings/server";
@@ -1559,6 +1658,7 @@ export function fieldLabel(config: ObjectValue, path: Path): string {
   if (head === "image") return scoped("图像生成", path.slice(1), name);
   if (head === "video") return scoped("视频生成", path.slice(1), name);
   if (head === "workspace") return name ? "工作区 · " + name : "工作区";
+  if (head === "memory") return name ? "长期记忆 · " + name : "长期记忆";
   if (head === "mcp") return scoped("MCP " + id, path.slice(2), name);
   if (name) return name;
   return path.join(".");

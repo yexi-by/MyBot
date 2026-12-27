@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 
 from pydantic import Field, JsonValue, field_validator, model_validator
 
-from .contracts import ConversationScope, Model
+from .contracts import ConversationScope, JsonObject, Model
 
 
 class ParameterRule(Model):
@@ -137,10 +137,12 @@ def validate_subagent_timeout(value: float) -> float:
 
 
 class SubagentSettings(Model):
-    """子代理专属模型、回落链与并发调度参数；model 留空时继承当前会话模型。"""
+    """子代理专属模型、回落链、能力说明与并发调度参数；model 留空时继承当前会话模型。"""
 
     model: ModelChoice = Field(default_factory=ModelChoice)
     fallback_models: list[ModelChoice] = Field(default_factory=list)
+    capability_note: str = Field(default="", max_length=1000)
+    inherit_session_fallbacks: bool = False
     max_active: int = Field(default=8, ge=1, le=32)
     default_max_steps: int = Field(default=80, ge=0, le=10_000)
     default_timeout_seconds: float = Field(default=1800.0, ge=0.0, le=86_400.0)
@@ -413,6 +415,17 @@ class VideoSettings(Model):
         return headers
 
 
+class MemorySettings(Model):
+    """按群聊与私聊隔离的持久化长期记忆与本地历史消息归档配置。"""
+
+    enabled: bool = True
+    root: str = ""
+    max_entries_per_scope: int = Field(default=2000, ge=10, le=50_000)
+    archive_messages: bool = True
+    archive_max_days: int = Field(default=180, ge=1, le=3650)
+    archive_max_bytes: int = Field(default=500_000_000, ge=1_000_000, le=100_000_000_000)
+
+
 class ServerSettings(Model):
     host: str = "0.0.0.0"
     port: int = Field(default=6055, ge=1, le=65535)
@@ -428,6 +441,7 @@ class MyBotSettings(Model):
     private: ConversationSettings = Field(default_factory=ConversationSettings)
     mcp: dict[str, MCPSettings] = Field(default_factory=dict)
     workspace: WorkspaceSettings = Field(default_factory=WorkspaceSettings)
+    memory: MemorySettings = Field(default_factory=MemorySettings)
     image: ImageSettings = Field(default_factory=ImageSettings)
     video: VideoSettings = Field(default_factory=VideoSettings)
 
@@ -534,28 +548,33 @@ class MyBotSettings(Model):
         *,
         reasoning_effort: ReasoningEffort | None = None,
     ) -> list[ModelEndpoint]:
-        """子代理模型链：优先独立子代理模型及其回落链，留空时继承会话模型链。"""
+        """子代理模型链：优先独立子代理模型及其回落链，留空时整体继承会话模型链。"""
         conversation = self.conversation(scope)
         ctx = conversation.context
-        modalities = list(conversation.model.modalities)
+        session_modalities = list(conversation.model.modalities)
         sub = conversation.subagent
         resolved: list[ModelEndpoint] = []
         primary = self._endpoint_from_choice(
             sub.model,
             context=ctx,
-            modalities=modalities,
+            modalities=session_modalities,
             reasoning_override=reasoning_effort,
         )
         if primary is not None:
             resolved.append(primary)
+            # 子代理回落模型未显式指定 modalities 时，优先继承子代理首选模型模态（否则已继承主会话模态）。
+            sub_modalities = list(primary.modalities)
             for fb in sub.fallback_models:
-                endpoint = self._endpoint_from_choice(fb, context=ctx, modalities=modalities)
+                endpoint = self._endpoint_from_choice(fb, context=ctx, modalities=sub_modalities)
                 if endpoint is not None:
                     resolved.append(endpoint)
-            for fb in conversation.fallback_models:
-                endpoint = self._endpoint_from_choice(fb, context=ctx, modalities=modalities)
-                if endpoint is not None:
-                    resolved.append(endpoint)
+            if sub.inherit_session_fallbacks:
+                for fb in conversation.fallback_models:
+                    endpoint = self._endpoint_from_choice(
+                        fb, context=ctx, modalities=session_modalities
+                    )
+                    if endpoint is not None:
+                        resolved.append(endpoint)
             return self._dedupe_endpoints(resolved)
         inherited = self.session_endpoints(scope)
         if not inherited:
@@ -572,3 +591,25 @@ class MyBotSettings(Model):
     ) -> ModelEndpoint | None:
         endpoints = self.subagent_endpoints(scope, reasoning_effort=reasoning_effort)
         return endpoints[0] if endpoints else None
+
+    def subagent_profile(self, scope: ConversationScope) -> JsonObject | None:
+        """解析当前会话子代理的静态能力摘要，用于主会话系统提示感知。"""
+        endpoints = self.subagent_endpoints(scope)
+        if not endpoints:
+            return None
+        primary = endpoints[0]
+        sub = self.conversation(scope).subagent
+        independent = bool(sub.model.provider and sub.model.name.strip())
+        profile: JsonObject = {
+            "模型": primary.model,
+            "独立配置": independent,
+            "输入模态": [m for m in primary.modalities],
+            "最大嵌套深度": sub.max_depth,
+        }
+        if primary.reasoning_effort:
+            profile["思考等级"] = primary.reasoning_effort
+        if len(endpoints) > 1:
+            profile["备用模型数"] = len(endpoints) - 1
+        if note := sub.capability_note.strip():
+            profile["能力说明"] = note
+        return profile

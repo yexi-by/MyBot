@@ -15,7 +15,6 @@ DEPRECATED_SUBAGENT_KEYS = (
     "check_in_seconds",
     "retained_bytes",
     "progress",
-    "artifacts",
     "checkpoints",
     "blackboard",
     "stall_warning",

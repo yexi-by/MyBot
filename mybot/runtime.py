@@ -11,9 +11,13 @@ from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
 from functools import partial
-from typing import Protocol
+from pathlib import Path
+from typing import TYPE_CHECKING, Protocol
 
 from .configuration import ConfigStore
+
+if TYPE_CHECKING:
+    from .memory import MemoryService
 from .contracts import (
     ConversationScope,
     GeneratedMedia,
@@ -22,6 +26,7 @@ from .contracts import (
     Message,
     NapCatConnection,
     ToolContext,
+    ToolDefinition,
     ToolResult,
     remember_generated,
 )
@@ -61,6 +66,10 @@ MAX_EMPTY_TRUNCATION_CONTINUES = 1
 WAKE_REPLY_LOOKUP_TIMEOUT = 10.0
 
 
+def _main_tool_filter(tool: ToolDefinition) -> bool:
+    return tool.name != "subagent__notify_parent"
+
+
 class SessionBusy(RuntimeError):
     """会话仍在处理或停止期间又被唤醒，不能重置上下文。"""
 
@@ -76,6 +85,7 @@ class ConversationSession:
     generated_media: OrderedDict[str, GeneratedMedia] = field(default_factory=OrderedDict)
     spill_store: OutputSpillStore = field(default_factory=OutputSpillStore)
     knowledge: list[tuple[str, str]] = field(default_factory=list)
+    learned_skills_snapshot: tuple[tuple[str, str], ...] | None = None
     updated_at: float = 0
     outcome: str = ""
     retained_bytes: int = 0
@@ -145,6 +155,9 @@ class AgentRuntime:
         self.rejected_messages = 0
         self.closing = False
         self.subagents: SubagentHost | None = None
+        self.memory: MemoryService | None = None
+        self.workspace_root_fn: Callable[[], Path | None] | None = None
+        self._archive_tasks: set[asyncio.Task[None]] = set()
         self.read_workspace: Callable[[str], Awaitable[bytes]] | None = None
         self.write_workspace: Callable[..., Awaitable[None]] | None = None
         self.read_media: (
@@ -403,6 +416,29 @@ class AgentRuntime:
                 status="completed",
             )
 
+    def _schedule_archive(self, messages: list[Message]) -> None:
+        """旁路异步归档已启用会话消息，不阻塞实时唤醒分发。"""
+        memory = self.memory
+        if memory is None or self.closing or not messages:
+            return
+        mem_cfg = self.store.settings.memory
+        if not mem_cfg.enabled or not mem_cfg.archive_messages:
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _worker() -> None:
+            try:
+                await asyncio.to_thread(memory.archive_messages, messages)
+            except Exception:
+                logger.debug("background_archive_failed", exc_info=True)
+
+        task = asyncio.create_task(_worker())
+        self._archive_tasks.add(task)
+        task.add_done_callback(self._archive_tasks.discard)
+
     async def should_wake(self, message: Message) -> bool:
         config = self.store.settings.conversation(message.scope)
         if not config.enabled or message.sender_id == message.scope.bot_id:
@@ -425,6 +461,14 @@ class AgentRuntime:
                     reply_ids.append(reply_id)
         lookup_timeout = min(WAKE_REPLY_LOOKUP_TIMEOUT, self.store.settings.napcat.action_timeout)
         for reply_id in reply_ids:
+            if self.memory is not None:
+                local_sender = await asyncio.to_thread(
+                    self.memory.lookup_message_sender, message.scope, reply_id
+                )
+                if local_sender is not None:
+                    if local_sender == message.scope.bot_id:
+                        return True
+                    continue
             try:
                 response = await self.hub.bot_connection(message.scope.bot_id).call(
                     "get_msg", {"message_id": reply_id}, timeout=lookup_timeout
@@ -475,7 +519,11 @@ class AgentRuntime:
         return True
 
     async def receive(self, message: Message) -> None:
-        if self.closing or not await self.should_wake(message):
+        if self.closing:
+            return
+        if self.store.settings.conversation(message.scope).enabled:
+            self._schedule_archive([message])
+        if not await self.should_wake(message):
             return
         self._enqueue_message(message)
 
@@ -554,6 +602,8 @@ class AgentRuntime:
                 "completed": "已完成并唤醒主会话",
                 "step_limit": "已达步数阈值并提醒主会话",
                 "timeout": "已超时限阈值并提醒主会话",
+                "progress": "汇报阶段进展并唤醒主会话",
+                "need_input": "请求补充信息并唤醒主会话",
                 "failed": "失败并唤醒主会话",
             }.get(event_type, "事件唤醒主会话")
             self.record(scope.key, "wake", f"子代理「{title}」{label}", status="ok")
@@ -734,8 +784,10 @@ class AgentRuntime:
         exec_hooks = ExecutionHooks(
             is_cancelled=context.cancelled,
             on_result=record_completed,
+            tool_filter=_main_tool_filter,
             on_exclusive_start=on_exclusive_start,
             on_exclusive_end=on_exclusive_end,
+            denied_message="当前主会话不允许调用该工具",
         )
 
         turn_started = False
@@ -749,14 +801,20 @@ class AgentRuntime:
                 m.model_dump(mode="json", exclude={"scope"}) for m in batch
             ]
             conversation = json.dumps(wake_payload, ensure_ascii=False)
-            system_prompt = self._compose_system_prompt(scope, config)
             if retained is None or retained.model is None:
+                learned_snap = self._snapshot_learned_skills(scope, config)
+                system_prompt = self._compose_system_prompt(
+                    scope, config, frozen_learned=learned_snap
+                )
                 session = self.session_factory(endpoint, system_prompt, conversation)
                 if retained is None:
-                    retained = ConversationSession(session, scope)
+                    retained = ConversationSession(
+                        session, scope, learned_skills_snapshot=learned_snap
+                    )
                     self.sessions[key] = retained
                 else:
                     retained.model = session
+                    retained.learned_skills_snapshot = learned_snap
                 session.spill_store = retained.spill_store
                 context.generated_media = retained.generated_media
                 context.spill_store = retained.spill_store
@@ -764,6 +822,12 @@ class AgentRuntime:
             else:
                 session = retained.model
                 session.spill_store = retained.spill_store
+                # 热会话保持初始化时冻结的自建技能快照，避免运行期新建/删除自建技能改写 system 破坏缓存。
+                if retained.learned_skills_snapshot is None:
+                    retained.learned_skills_snapshot = self._snapshot_learned_skills(scope, config)
+                system_prompt = self._compose_system_prompt(
+                    scope, config, frozen_learned=retained.learned_skills_snapshot
+                )
                 await session.configure(endpoint, system_prompt)
                 session.begin_turn(conversation)
                 turn_started = True
@@ -821,7 +885,7 @@ class AgentRuntime:
                     )
 
                 round_number += 1
-                definitions = self.registry.definitions(context)
+                definitions = self.registry.definitions(context, tool_filter=_main_tool_filter)
                 self._update_actions(session, context)
                 self.turns[key]["rounds"] = max(session.request_count, round_number)
                 session.fallback_endpoints = self.store.settings.session_endpoints(scope)
@@ -974,9 +1038,9 @@ class AgentRuntime:
             action_state["sent_receipts"] = receipts
             action_state["send_attempts"] = context.send_attempts
         if self.subagents is not None:
-            active_subs = self.subagents.action_summary(context.scope)
-            if active_subs:
-                action_state["active_subagents"] = active_subs
+            sub_summaries = self.subagents.action_summary(context.scope)
+            if sub_summaries:
+                action_state["subagents"] = sub_summaries
         session.action_state = action_state
 
     def _context_event(self, key: str, session: ModelSession, event: JsonObject) -> None:
@@ -1027,25 +1091,77 @@ class AgentRuntime:
         except TimeoutError, ConnectionError, ValueError, OSError:
             history = []
             history_error = "历史消息读取失败，本轮仅包含当前收到的消息。"
+        if history:
+            self._schedule_archive(history)
         return history, history_error
 
-    def _compose_system_prompt(self, scope: ConversationScope, config: MyBotSettings) -> str:
+    def _workspace_root(self, config: MyBotSettings) -> Path | None:
+        if self.workspace_root_fn is not None:
+            return self.workspace_root_fn()
+        if not config.workspace.enabled:
+            return None
+        candidate = Path(config.workspace.root.strip() or "./workspace")
+        if not candidate.is_absolute():
+            candidate = self.store.root.parent / candidate
+        return candidate.resolve()
+
+    def _snapshot_learned_skills(
+        self, scope: ConversationScope, config: MyBotSettings
+    ) -> tuple[tuple[str, str], ...]:
+        skill_tool = self.registry.tools.get(SKILL_TOOL_NAME)
+        if skill_tool is None or not self.registry.permitted(scope, skill_tool)[0]:
+            return ()
+        ws_root = self._workspace_root(config)
+        if ws_root is None:
+            return ()
+        return tuple(
+            (item.name, item.description)
+            for item in discover_skills(self.store, workspace_root=ws_root)
+            if item.source == "learned"
+        )
+
+    def _compose_system_prompt(
+        self,
+        scope: ConversationScope,
+        config: MyBotSettings,
+        *,
+        frozen_learned: tuple[tuple[str, str], ...] | None = None,
+    ) -> str:
         persona = self.store.resolve_file(config.conversation(scope).persona_file).read_text(
             encoding="utf-8"
         )
         skill_tool = self.registry.tools.get(SKILL_TOOL_NAME)
-        skills = (
-            [(item.name, item.description) for item in discover_skills(self.store)]
-            if skill_tool is not None and self.registry.permitted(scope, skill_tool)[0]
-            else []
+        skills: list[tuple[str, str, str]] = []
+        if skill_tool is not None and self.registry.permitted(scope, skill_tool)[0]:
+            if frozen_learned is None:
+                ws_root = self._workspace_root(config)
+                skills = [
+                    (item.name, item.description, item.source)
+                    for item in discover_skills(self.store, workspace_root=ws_root)
+                ]
+            else:
+                presets = discover_skills(self.store)
+                preset_keys = {item.name.casefold() for item in presets}
+                skills = [(item.name, item.description, "preset") for item in presets]
+                for name, desc in frozen_learned:
+                    if name.casefold() not in preset_keys:
+                        skills.append((name, desc, "learned"))
+        spawn_tool = self.registry.tools.get("subagent__spawn")
+        subagent_profile = (
+            config.subagent_profile(scope)
+            if spawn_tool is not None and self.registry.permitted(scope, spawn_tool)[0]
+            else None
         )
-        deferred_builtin = self.registry.deferred_builtin_summary(scope)
-        deferred_mcp = self.registry.deferred_mcp_summary(scope)
+        deferred_builtin = self.registry.deferred_builtin_summary(
+            scope, tool_filter=_main_tool_filter
+        )
+        deferred_mcp = self.registry.deferred_mcp_summary(scope, tool_filter=_main_tool_filter)
         return append_static_catalogs(
             compose_prompt(persona),
             skills=skills,
             deferred_builtin=deferred_builtin,
             deferred_mcp=deferred_mcp,
+            subagent_profile=subagent_profile,
         )
 
     def _new_history(
@@ -1210,6 +1326,7 @@ class AgentRuntime:
         model, retained.model = retained.model, None
         retained.session_id = uuid.uuid4().hex
         retained.knowledge = []
+        retained.learned_skills_snapshot = None
         retained.generated_media.clear()
         retained.spill_store.clear()
         retained.message_ids.clear()
@@ -1225,6 +1342,9 @@ class AgentRuntime:
         self.closing = True
         await asyncio.gather(*(self._await_cancel_pre_expiry(key) for key in list(self.pre_expiry_tasks)))
         await asyncio.gather(*(self.cancel(key) for key in list(self.workers)))
+        if self._archive_tasks:
+            await asyncio.gather(*list(self._archive_tasks), return_exceptions=True)
+            self._archive_tasks.clear()
         sessions, self.sessions = self.sessions, OrderedDict()
         await asyncio.gather(
             *(retained.model.close() for retained in sessions.values() if retained.model)

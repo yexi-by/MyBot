@@ -4,6 +4,8 @@ import base64
 import hashlib
 import mimetypes
 import re
+import time
+from collections.abc import Callable
 from dataclasses import KW_ONLY, dataclass
 from datetime import datetime, timedelta
 from pathlib import PurePosixPath
@@ -14,6 +16,7 @@ from pydantic import BaseModel, JsonValue
 
 from ..contracts import (
     JsonObject,
+    Message,
     ToolBinding,
     ToolContext,
     ToolDefinition,
@@ -874,7 +877,11 @@ def _format_beijing(ts: int) -> str:
     return datetime.fromtimestamp(ts, BEIJING).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def build_tools(settings: NapCatSettings | None = None) -> list[ToolDefinition]:
+def build_tools(
+    settings: NapCatSettings | None = None,
+    *,
+    on_sent: Callable[[Message], None] | None = None,
+) -> list[ToolDefinition]:
     reader = MediaReader(settings)
     tools = [action_tool(spec) for spec in ACTION_SPECS]
 
@@ -1098,7 +1105,7 @@ def build_tools(settings: NapCatSettings | None = None) -> list[ToolDefinition]:
         return ToolResult.success(payload)
 
     async def send(context: ToolContext, request: a.SendMessage) -> ToolResult:
-        return await send_message(context, request, reader)
+        return await send_message(context, request, reader, on_sent=on_sent)
 
     async def add_request(context: ToolContext, request: a.GroupRequest) -> ToolResult:
         raw = await context.napcat.call("get_group_system_msg", {})
@@ -1238,8 +1245,36 @@ def _action_digest(params: JsonObject) -> JsonObject:
     return {"sha256": hasher.hexdigest()}
 
 
+def _safe_archive_segments(raw_segments: object) -> list[JsonObject]:
+    """将发送段清洗为无 base64 载荷的轻量消息段，供本地历史归档记录。"""
+    if not isinstance(raw_segments, list):
+        return []
+    cleaned: list[JsonObject] = []
+    for seg in raw_segments:
+        if not isinstance(seg, dict):
+            continue
+        seg_type = str(seg.get("type") or "")
+        data = seg.get("data")
+        seg_data = data if isinstance(data, dict) else {}
+        if seg_type in ("text", "at", "reply", "face"):
+            cleaned.append({"type": seg_type, "data": dict(seg_data)})
+        elif seg_type in ("image", "record", "video", "file"):
+            safe_data: JsonObject = {}
+            for key in ("summary", "name", "sub_type"):
+                if key in seg_data:
+                    safe_data[key] = seg_data[key]
+            cleaned.append({"type": seg_type, "data": safe_data})
+        elif seg_type:
+            cleaned.append({"type": seg_type, "data": {}})
+    return cleaned
+
+
 async def send_message(
-    context: ToolContext, request: a.SendMessage, reader: MediaReader
+    context: ToolContext,
+    request: a.SendMessage,
+    reader: MediaReader,
+    *,
+    on_sent: Callable[[Message], None] | None = None,
 ) -> ToolResult:
     request_payload = request.model_dump(mode="json")
     if (context.target.key, request_payload) in context.unknown_sends:
@@ -1405,6 +1440,26 @@ async def send_message(
         receipts.append(receipt)
         if result.status in ("ok", "unknown"):
             context.sent_messages.append(receipt)
+        if (
+            result.status == "ok"
+            and on_sent is not None
+            and action in ("send_group_msg", "send_private_msg")
+            and isinstance(result.data, dict)
+            and isinstance(msg_id := result.data.get("message_id"), (str, int))
+        ):
+            try:
+                on_sent(
+                    Message(
+                        scope=target,
+                        message_id=str(msg_id),
+                        sender_id=target.bot_id,
+                        sender_name="机器人",
+                        time=int(time.time()),
+                        segments=_safe_archive_segments(params.get("message")),
+                    )
+                )
+            except Exception:
+                pass
         if result.status == "unknown":
             if (context.target.key, request_payload) not in context.unknown_sends:
                 context.unknown_sends.append((context.target.key, request_payload))

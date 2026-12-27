@@ -24,8 +24,15 @@ FileSortField = Literal["name", "mtime", "size"]
 SortOrder = Literal["asc", "desc"]
 UsageBucket = Literal["user_bytes", "cache_bytes", "temp_bytes"]
 
-SYSTEM_DIRS = frozenset({".cache", ".tmp", ".outputs", ".scratch", ".home", ".venv", ".pydeps"})
-RESERVED_ROOTS = frozenset({".home", ".cache", ".tmp", ".outputs", ".scratch"})
+SYSTEM_DIRS = frozenset(
+    {".cache", ".tmp", ".outputs", ".scratch", ".home", ".venv", ".pydeps", ".memory", ".skill_history"}
+)
+RESERVED_ROOTS = frozenset(
+    {".home", ".cache", ".tmp", ".outputs", ".scratch", ".memory", ".skill_history"}
+)
+_AUTO_PREPARE_ROOTS = frozenset({".home", ".cache", ".tmp", ".outputs", ".scratch"})
+_PROTECTED_INTERNAL_ROOTS = frozenset({".memory", ".skill_history"})
+_CLEANUP_ALL_EXEMPT = frozenset({".memory", ".skill_history", "skills"})
 _CACHE_DIRS = frozenset({".cache"})
 _TEMP_DIRS = frozenset({".tmp", ".outputs", ".scratch"})
 PREVIEW_MAX_TEXT_BYTES = 512 * 1024
@@ -204,6 +211,8 @@ SKIP_SEARCH_DIRS = frozenset(
         ".venv",
         "venv",
         ".pydeps",
+        ".memory",
+        ".skill_history",
         ".git",
         "node_modules",
         "__pycache__",
@@ -252,6 +261,20 @@ class _FileEntry:
     is_dir: bool
     is_symlink: bool
     is_system: bool
+
+
+def is_protected_internal(relative: str) -> bool:
+    parts = PurePosixPath(relative).parts
+    return bool(parts) and parts[0] in _PROTECTED_INTERNAL_ROOTS
+
+
+def reject_protected_internal(relative: str) -> None:
+    if is_protected_internal(relative):
+        raise ValueError("长期记忆与技能快照内部目录受保护，请使用专用 memory__* 或 skill__* 工具访问")
+
+
+_is_protected_internal = is_protected_internal
+_reject_protected_internal = reject_protected_internal
 
 
 def check_relative_path(relative: str, *, allow_empty: bool = False) -> str:
@@ -661,9 +684,15 @@ class Workspace:
             raise ValueError("不支持的排序字段")
         if order is not None and order not in ("asc", "desc"):
             raise ValueError("不支持的排序方向")
+        _reject_protected_internal(relative)
         safe_offset = max(0, offset)
         safe_limit = max(1, limit)
         folder = self.path(relative, allow_root=True)
+        resolved_folder = _resolve_safe(folder)
+        if resolved_folder != self.root and _is_protected_internal(
+            resolved_folder.relative_to(self.root).as_posix()
+        ):
+            raise ValueError("长期记忆与技能快照内部目录受保护，请使用专用 memory__* 或 skill__* 工具访问")
         if not folder.exists():
             if folder == self.root:
                 return {
@@ -747,10 +776,13 @@ class Workspace:
 
     def resolve_regular_file(self, relative: str) -> tuple[Path, os.stat_result]:
         """严格校验工作区路径并解析为工作区内的普通文件，拒绝目录、设备与外部符号链接。"""
+        _reject_protected_internal(relative)
         path = self.path(relative, allow_root=False, allow_leaf_symlink=False)
         resolved = _resolve_safe(path)
         if not resolved.is_relative_to(self.root) or resolved == self.root:
             raise ValueError("路径不能逃逸共享工作区")
+        if _is_protected_internal(resolved.relative_to(self.root).as_posix()):
+            raise ValueError("长期记忆与技能快照内部目录受保护，不能通过工作区文件接口访问")
         st = resolved.stat()
         if stat.S_ISDIR(st.st_mode):
             raise ValueError("不能预览或下载目录")
@@ -850,7 +882,11 @@ class Workspace:
         start_line: int | None = None,
         end_line: int | None = None,
     ) -> JsonObject:
+        _reject_protected_internal(relative)
         path = self.path(relative)
+        resolved = _resolve_safe(path)
+        if resolved != self.root and _is_protected_internal(resolved.relative_to(self.root).as_posix()):
+            raise ValueError("长期记忆与技能快照内部目录受保护，请使用专用工具访问")
         st = path.stat()
         if not stat.S_ISREG(st.st_mode):
             raise ValueError("只能读取普通文件")
@@ -965,7 +1001,11 @@ class Workspace:
         return result
 
     def read(self, relative: str, max_bytes: int = 50_000_000) -> bytes:
+        _reject_protected_internal(relative)
         path = self.path(relative)
+        resolved = _resolve_safe(path)
+        if resolved != self.root and _is_protected_internal(resolved.relative_to(self.root).as_posix()):
+            raise ValueError("长期记忆与技能快照内部目录受保护，请使用专用工具访问")
         if not stat.S_ISREG(path.stat().st_mode):
             raise ValueError("只能读取普通文件，不能读取管道、设备或目录")
         with path.open("rb") as stream:
@@ -998,6 +1038,7 @@ class Workspace:
     def write(
         self, relative: str, content: bytes, *, overwrite: bool = False, append: bool = False
     ) -> None:
+        _reject_protected_internal(relative)
         self.root.mkdir(parents=True, exist_ok=True)
         path = self.path(relative)
         if path.is_symlink() and not overwrite and not append:
@@ -1005,6 +1046,8 @@ class Workspace:
         target = _resolve_safe(path)
         if not target.is_relative_to(self.root) or target == self.root:
             raise ValueError("路径不能逃逸共享工作区")
+        if _is_protected_internal(target.relative_to(self.root).as_posix()):
+            raise ValueError("长期记忆与技能快照内部目录受保护，请使用专用工具写入")
         old_size = 0
         if target.exists():
             st = target.lstat()
@@ -1021,11 +1064,16 @@ class Workspace:
         self.adjust_usage(delta, target.relative_to(self.root).as_posix())
 
     def open_exclusive_binary(self, relative: str) -> BinaryIO:
+        _reject_protected_internal(relative)
         self.root.mkdir(parents=True, exist_ok=True)
         path = self.path(relative)
         if path.is_symlink():
             raise FileExistsError(errno.EEXIST, "目标文件已存在", relative)
         target = _resolve_safe(path)
+        if not target.is_relative_to(self.root) or target == self.root:
+            raise ValueError("路径不能逃逸共享工作区")
+        if _is_protected_internal(target.relative_to(self.root).as_posix()):
+            raise ValueError("长期记忆与技能快照内部目录受保护，请使用专用工具写入")
         self.make_parents(relative)
         flags = (
             os.O_WRONLY
@@ -1092,7 +1140,13 @@ class Workspace:
         include_hidden: bool = False,
         max_results: int = 100,
     ) -> JsonObject:
+        _reject_protected_internal(relative)
         base = self.path(relative, allow_root=True)
+        base_resolved = _resolve_safe(base)
+        if base_resolved != self.root and _is_protected_internal(
+            base_resolved.relative_to(self.root).as_posix()
+        ):
+            raise ValueError("长期记忆与技能快照内部目录受保护，请使用专用工具检索")
         if not base.exists() and base == self.root:
             return {
                 "mode": "content" if query else "files",
@@ -1156,15 +1210,18 @@ class Workspace:
             str(MAX_SEARCH_FILE_BYTES),
             "--case-sensitive" if case_sensitive else "--ignore-case",
         ]
+        if not regex:
+            cmd.append("--fixed-strings")
+        # 先附加用户 glob，再附加负向排除规则，确保受保护目录在 ripgrep 规则求值中始终优先排除。
+        if pattern_text != "*":
+            cmd.extend(["--glob" if case_sensitive else "--iglob", pattern_text])
         if include_hidden:
             cmd.append("--hidden")
+            for protected_dir in sorted(_PROTECTED_INTERNAL_ROOTS):
+                cmd.extend(["--glob", f"!{protected_dir}/**", "--glob", f"!**/{protected_dir}/**"])
         else:
             for skip_dir in sorted(SKIP_SEARCH_DIRS):
                 cmd.extend(["--glob", f"!{skip_dir}/**", "--glob", f"!**/{skip_dir}/**"])
-        if not regex:
-            cmd.append("--fixed-strings")
-        if pattern_text != "*":
-            cmd.extend(["--glob" if case_sensitive else "--iglob", pattern_text])
         cmd.extend(["--", query, "."])
 
         try:
@@ -1200,6 +1257,8 @@ class Workspace:
                 if not rel_text:
                     continue
                 rel_root = (base_resolved / rel_text).relative_to(self.root).as_posix()
+                if _is_protected_internal(rel_root):
+                    continue
                 lineno = data.get("line_number")
                 line_text = _rg_text(data.get("lines")).rstrip("\r\n")
                 matches.append(
@@ -1257,6 +1316,7 @@ class Workspace:
                 dname
                 for dname in sorted(dirnames)
                 if not (current_dir / dname).is_symlink()
+                and dname not in _PROTECTED_INTERNAL_ROOTS
                 and (include_hidden or (not dname.startswith(".") and dname not in SKIP_SEARCH_DIRS))
             ]
             for fname in sorted(filenames):
@@ -1356,6 +1416,7 @@ class Workspace:
         return JSON_OBJECT.validate_python(payload)
 
     def delete(self, relative: str, *, recursive: bool = False) -> JsonObject:
+        _reject_protected_internal(relative)
         normalized = PurePosixPath(relative).as_posix()
         if normalized in RESERVED_ROOTS:
             raise ValueError("不能删除系统保留的基础目录本身")
@@ -1364,8 +1425,11 @@ class Workspace:
             target.unlink()
             return {"removed": normalized}
         resolved = _resolve_safe(target)
-        if resolved == self.root or resolved.relative_to(self.root).as_posix() in RESERVED_ROOTS:
+        rel_resolved = resolved.relative_to(self.root).as_posix() if resolved != self.root else ""
+        if resolved == self.root or rel_resolved in RESERVED_ROOTS:
             raise ValueError("不能删除系统保留的基础目录本身")
+        if _is_protected_internal(rel_resolved):
+            raise ValueError("长期记忆与技能快照内部目录受保护，请使用专用工具删除")
         if not target.exists():
             raise FileNotFoundError(errno.ENOENT, "文件或目录不存在", relative)
         if target.is_dir():
@@ -1444,12 +1508,24 @@ class Workspace:
         elif mode == "cache":
             targets = [".cache"]
         elif mode == "all":
-            targets = [p.name for p in self.root.iterdir()]
+            targets = [p.name for p in self.root.iterdir() if p.name not in _CLEANUP_ALL_EXEMPT]
         elif mode == "selected":
+            for path_item in paths:
+                _reject_protected_internal(path_item)
             targets = paths
         else:
             raise ValueError("未知清理范围")
         checked = [(name, self.path(name, allow_leaf_symlink=True)) for name in targets]
+        if mode == "selected":
+            for _name, path in checked:
+                if path.is_symlink():
+                    continue
+                resolved = _resolve_safe(path)
+                rel_resolved = (
+                    resolved.relative_to(self.root).as_posix() if resolved != self.root else ""
+                )
+                if resolved == self.root or _is_protected_internal(rel_resolved):
+                    raise ValueError("长期记忆与技能快照内部目录受保护，不能通过工作区清理删除")
         removed: list[str] = []
         for name, path in checked:
             if path.is_symlink():
@@ -1467,7 +1543,7 @@ class Workspace:
 
     def prepare_dirs(self) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
-        for relative in RESERVED_ROOTS:
+        for relative in _AUTO_PREPARE_ROOTS:
             path = self.path(relative)
             path.mkdir(mode=0o700, exist_ok=True)
 
